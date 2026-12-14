@@ -1,0 +1,7 @@
+#!/bin/sh
+# apple-cryptokit-rs 0.2.1 looks for libcryptokit.a in SwiftPM's pre-Swift 6.4 layout.
+if [ "${CARGO_PKG_NAME:-}" = apple-cryptokit-rs ] && [ "$1" = build ]; then
+    shift
+    exec /usr/bin/swift build --build-system native "$@"
+fi
+exec /usr/bin/swift "$@"

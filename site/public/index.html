@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Shedbell: your agent needs a human</title>
+  <meta name="description" content="When Claude Code or Codex hits a sign-in, a 2FA code or a permission prompt on your Mac, Shedbell rings your iPhone and opens that window live. Fix it, tap Done, the agent carries on.">
+  <link rel="canonical" href="https://shedbell.com/">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Shedbell">
+  <meta property="og:title" content="Shedbell">
+  <meta property="og:description" content="Your agent needs a human. Take over from your phone.">
+  <meta property="og:url" content="https://shedbell.com/">
+  <meta property="og:image" content="https://shedbell.com/assets/img/og.png">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <link rel="stylesheet" href="/assets/site.css?v=4">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <svg class="sprite" width="0" height="0" aria-hidden="true">
+    <symbol id="mark" viewBox="0 0 100 100">
+      <path d="M18 50 L68 34 L68 80 L18 80 Z" fill="currentColor" stroke="currentColor" stroke-width="8" stroke-linejoin="round"/>
+      <circle cx="72" cy="27" r="10.5" fill="currentColor"/>
+    </symbol>
+  </svg>
+
+  <header class="wrap">
+    <nav class="nav" aria-label="Main">
+      <a class="brand" href="/" aria-label="Shedbell home">
+        <svg class="mark" aria-hidden="true"><use href="#mark"/></svg>
+        Shedbell
+      </a>
+      <ul class="nav-links">
+        <li class="hide-sm"><a href="#how">How it works</a></li>
+        <li class="hide-sm"><a href="#agents">Agents</a></li>
+        <li class="hide-sm"><a href="#private">Privacy</a></li>
+        <li><a class="btn" href="/download">Download</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="wrap hero-top" aria-labelledby="h">
+      <h1 id="h">Your agent needs a&nbsp;human. Take over from your&nbsp;phone.</h1>
+      <p class="lede">When Claude Code or Codex hits a sign-in, a 2FA code or a permission prompt on your Mac, Shedbell rings your iPhone and opens that window live. Fix it, tap Done, and the agent carries on.</p>
+      <div class="actions" id="actions">
+        <a class="btn btn-lg" id="get-mac" href="/download">Download for Mac</a>
+        <a class="btn btn-lg btn-secondary" id="get-iphone" href="https://apps.apple.com/app/shedbell/id6823181219">Get the iPhone app</a>
+      </div>
+      <p class="fineprint">Free. Needs macOS 14 on Apple silicon, iOS 17, and Tailscale on both.</p>
+
+      <!-- The session, as one shot: the agent's Chrome window and terminal on the Mac, the push on
+           the iPhone, the window driven from the phone. Rendered with Remotion (site/hero-video);
+           home.js picks the variant for the viewport and colour scheme and honours reduced motion. -->
+      <div class="reel">
+        <video id="v" data-loop="hero" muted autoplay loop playsinline preload="auto" disablepictureinpicture
+               poster="/media/hero-desktop-light.webp?v=4"
+               aria-label="A sign-in page open in Chrome on your Mac; in the terminal, Claude is waiting for you. Your iPhone gets a push: an agent needs you. One tap opens the same window in Shedbell. You move the pointer and click Sign in, then Authorize; the Mac cursor and the Mac window follow at the same moment. You tap Done, and the agent continues."></video>
+      </div>
+    </section>
+
+    <section class="section" id="how" aria-labelledby="how-h">
+      <div class="wrap">
+        <div class="head">
+          <h2 id="how-h">From push to Done in under a minute.</h2>
+          <p>Your agent keeps working on the Mac. When it needs you, it asks Shedbell, and Shedbell brings that one window to your phone.</p>
+        </div>
+        <ol class="flow">
+          <li>
+            <div class="screen"><picture><source srcset="/assets/img/app/inbox-dark.webp" media="(prefers-color-scheme: dark)"><img src="/assets/img/app/inbox-light.webp" width="660" height="1435" loading="lazy" alt="The Shedbell inbox on iPhone with one request: Quarry sign-in needs you to push the fix, from Claude Code in checkout-service, Google Chrome."></picture></div>
+            <h3>Your phone rings</h3>
+            <p>The push says an agent needs you. The request says what for, in one line from the agent.</p>
+          </li>
+          <li>
+            <div class="screen"><img src="/assets/img/app/live-window.webp" width="660" height="1435" loading="lazy" alt="The live Mac window on iPhone, zoomed into an Authorize Claude Code consent page with the pointer on Authorize, and Can't fix, keyboard and Done buttons below."></div>
+            <h3>The Mac window opens, live</h3>
+            <p>Drag to move the pointer, tap to click, type, scroll, pinch to zoom. The Mac follows as you go.</p>
+          </li>
+          <li>
+            <div class="screen"><picture><source srcset="/assets/img/app/done-dark.webp" media="(prefers-color-scheme: dark)"><img src="/assets/img/app/done-light.webp" width="660" height="1435" loading="lazy" alt="The inbox after tapping Done: All quiet in the shed, no agent needs you right now, and a Marked as done notice with an Undo button."></picture></div>
+            <h3>Tap Done</h3>
+            <p>The agent hears back at once and carries on. Can't fix tells it to stop waiting and try another way.</p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="section" id="code" aria-labelledby="code-h">
+      <div class="wrap">
+        <div class="head">
+          <h2 id="code-h">When the agent needs a code, it gets one.</h2>
+          <p>Allow the login on the live page and copy the code there, on the Mac. Tap <b>Use copied text</b>, then Done: the code goes back to the agent as your answer, and it types it in itself.</p>
+        </div>
+        <!-- Same stage as the hero, second story (site/hero-video, CodeDesktop/CodeMobile). home.js
+             loads it only when it comes near the viewport and plays it only while it's visible. -->
+        <div class="reel">
+          <video id="v-code" data-loop="code" muted loop playsinline preload="none" disablepictureinpicture
+                 poster="/media/code-desktop-light.webp?v=4"
+                 aria-label="Codex is waiting for a one-time code in the terminal. Your iPhone gets a push and opens the Nimbus device login that's open in Chrome on the Mac. You click Allow, then Copy code; the Mac shows Copied. On the phone you tap Use copied text, and the code K7QM-4TXD fills the answer. You tap Done, and the terminal prints: got K7QM-4TXD, signed in to Nimbus."></video>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="cases" aria-labelledby="cases-h">
+      <div class="wrap">
+        <div class="head">
+          <h2 id="cases-h">Anything only you can do.</h2>
+          <p>Agents get stuck on the same few things. Here is how each one looks in your inbox, and what you do about it.</p>
+        </div>
+        <ul class="cases">
+          <li class="case">
+            <div class="req"><span class="req-title">Approve the GitHub device login and send me the code</span><span class="req-time">now</span><span class="req-meta">Codex, infra, Google Chrome</span></div>
+            <p>Approve it on the live page, press ⌘C on the code, and tap <b>Use copied text</b>. The code goes back to the agent as your answer.</p>
+          </li>
+          <li class="case">
+            <div class="req"><span class="req-title">Microsoft 365 sign-in for the invoice sync</span><span class="req-time">2m</span><span class="req-meta">Claude Code, accounting, Google Chrome</span></div>
+            <p>Tap the password field and <b>fill it from your iPhone</b>. iCloud Keychain and 1Password offer the login for the site that's open on the Mac.</p>
+          </li>
+          <li class="case">
+            <div class="req"><span class="req-title">Claude needs your permission to use Bash</span><span class="req-time">12m</span><span class="req-meta">Claude Code, release, Terminal</span></div>
+            <p>Permission prompts and questions ring too. If you <b>answer at the Mac</b> instead, the request withdraws itself, and it stays quiet while you're using the Mac.</p>
+          </li>
+          <li class="case">
+            <div class="req is-done"><span class="req-title">Passkey sign-in for the Cloudflare dashboard</span><span class="req-time">9:30</span><span class="req-meta">Claude Code, site, Google Chrome</span></div>
+            <p>When Chrome shows a passkey QR code, Shedbell <b>hands it to your iPhone</b>. Passkeys need the phone within Bluetooth range of the Mac.</p>
+          </li>
+          <li class="case">
+            <div class="req is-done"><span class="req-title">Authorize Claude Code for Quarry</span><span class="req-time">9:26</span><span class="req-meta">Claude Code, checkout-service, Google Chrome</span></div>
+            <p>Read the consent screen, tap <b>Authorize</b>, tap Done. The agent picks up its token and continues.</p>
+          </li>
+          <li class="case">
+            <div class="req is-done"><span class="req-title">CAPTCHA on the supplier portal</span><span class="req-time">Mon</span><span class="req-meta">Codex, orders, Google Chrome</span></div>
+            <p>Solve it with your finger. <b>Anything a person can click</b> on the Mac, you can click from the phone.</p>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section" id="agents" aria-labelledby="agents-h">
+      <div class="wrap split">
+        <div class="head">
+          <h2 id="agents-h">Works with the agents you already run.</h2>
+          <p>Click Connect in the Mac app. Shedbell sets up the agent and saves a backup of every file it changes.</p>
+          <figure class="agent-call">
+<pre><code>request_human({
+  reason: <span class="s">"GitHub device login needs you"</span>,
+  app:    <span class="s">"Google Chrome"</span>,
+  ask:    <span class="s">"The code, if one appears"</span>
+})
+
+<span class="c">// You tapped Done. Answer: "K7QM-4TXD"</span></code></pre>
+            <figcaption>What the agent calls, and what it gets back.</figcaption>
+          </figure>
+        </div>
+        <dl class="facts">
+          <div>
+            <dt>Claude Code</dt>
+            <dd>Connect adds the Shedbell MCP server, hooks that ring on permission prompts and questions, and a rule in CLAUDE.md that tells Claude when to call you.</dd>
+          </div>
+          <div>
+            <dt>Codex</dt>
+            <dd>Connect adds the MCP server and the same rule to AGENTS.md.</dd>
+          </div>
+          <div>
+            <dt>T3 Code</dt>
+            <dd>Uses the Claude Code and Codex connections. Prompts that T3 Code already shows you don't ring a second time.</dd>
+          </div>
+          <div>
+            <dt>Any other MCP client</dt>
+            <dd>One stdio server with three tools: <code>request_human</code>, <code>wait_for_human</code> and <code>cancel_human_request</code>. <a href="/download#manual">Manual setup</a>.</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="section" id="smooth" aria-labelledby="smooth-h">
+      <div class="wrap split">
+        <div class="head">
+          <h2 id="smooth-h">Smooth enough to type a password on.</h2>
+          <p>Shedbell streams video, not screenshots, and was built around one number: how long it takes your tap to show up on the Mac.</p>
+        </div>
+        <dl class="facts">
+          <div>
+            <dt>About 45 ms from the Mac's screen to yours</dt>
+            <dd>Median, measured from a Mac mini on weak Wi-Fi to an iPhone 15 Pro. Less on a good link.</dd>
+          </div>
+          <div>
+            <dt>60 frames a second</dt>
+            <dd>Hardware encoding on the Mac, native decoding on the iPhone, no browser in between.</dd>
+          </div>
+          <div>
+            <dt>Softer, not slower</dt>
+            <dd>On a weak connection the picture loses detail before it loses frames.</dd>
+          </div>
+          <div>
+            <dt>Home Wi-Fi or Tailscale</dt>
+            <dd>On the same network the iPhone reaches the Mac directly, even when Tailscale on the phone is slow to wake or off. Away from home it runs over your tailnet.</dd>
+          </div>
+          <div>
+            <dt>A pointer that keeps up with your finger</dt>
+            <dd>The phone draws the pointer itself, so it never waits for the network.</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="section" id="private" aria-labelledby="private-h">
+      <div class="wrap split">
+        <div class="head">
+          <h2 id="private-h">Your screen never leaves your devices.</h2>
+          <p>There is no Shedbell cloud. The Mac and the iPhone talk to each other and to nothing else.</p>
+        </div>
+        <dl class="facts">
+          <div>
+            <dt>Mac to iPhone, directly</dt>
+            <dd>Video, taps and typing travel over Tailscale or your home Wi-Fi, encrypted the whole way. Nothing is recorded.</dd>
+          </div>
+          <div>
+            <dt>Only you can connect</dt>
+            <dd>The Mac accepts a connection only from its owner's Tailscale identity or from a phone you paired with it.</dd>
+          </div>
+          <div>
+            <dt>No account</dt>
+            <dd>No sign-up, and no analytics in the apps or on this site.</dd>
+          </div>
+          <div>
+            <dt>A push that knows nothing</dt>
+            <dd>It says “An agent needs you.” The relay that sends it sees a random request id and stores nothing. <a href="/privacy">Privacy policy</a>.</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="section" aria-label="Where the idea comes from">
+      <div class="wrap">
+        <figure class="quote">
+          <blockquote cite="https://x.com/dhh/status/2106755814421565495">“Every developer needs an AI shed: an always-on machine running on their tailscale network where the majority of their herdr agents are running.”</blockquote>
+          <figcaption><a href="https://x.com/dhh/status/2106755814421565495">DHH</a>. Shedbell is the bell on that shed.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="faq" aria-labelledby="faq-h">
+      <div class="wrap split">
+        <div class="head">
+          <h2 id="faq-h">Questions.</h2>
+          <p>Something missing? Write to <a href="mailto:hello@shedbell.com">hello@shedbell.com</a>.</p>
+        </div>
+        <div class="faq">
+          <details>
+            <summary>What does it cost?</summary>
+            <p>Nothing. Both apps are free, with no account and no in-app purchases.</p>
+          </details>
+          <details>
+            <summary>Do I need Tailscale?</summary>
+            <p>Yes, on the Mac and the iPhone, signed in to the same account. It decides who may connect and carries the stream when you're away from home. On your home network the phone can also reach the Mac directly, so a stuck Tailscale doesn't stop you.</p>
+          </details>
+          <details>
+            <summary>Can I try it without a Mac?</summary>
+            <p>Yes. The iPhone app has a demo with a simulated Mac window: open it and tap Try the Demo.</p>
+          </details>
+          <details>
+            <summary>What if I don't answer?</summary>
+            <p>The request waits in your inbox. The agent waits up to ten minutes, then hears that you haven't answered yet and can wait again or try something else.</p>
+          </details>
+          <details>
+            <summary>Will it ring while I'm sitting at the Mac?</summary>
+            <p>Not for permission prompts and questions: those stay quiet if you used the Mac in the last two minutes. When an agent asks for you directly, it rings.</p>
+          </details>
+          <details>
+            <summary>Can I use more than one Mac?</summary>
+            <p>Yes. Pair as many as you like. Their requests land in one inbox, and tapping a push opens the request on the Mac it came from.</p>
+          </details>
+          <details>
+            <summary>What about system dialogs?</summary>
+            <p>The agent can share the whole screen instead of one window, so macOS prompts and other apps' dialogs work the same way. Shedbell keeps the display awake while a request waits, and tells you if the Mac is locked.</p>
+          </details>
+          <details>
+            <summary>Does it run on Linux, Windows or Android?</summary>
+            <p>A Linux shed for Hyprland is in early access: write to <a href="mailto:hello@shedbell.com">hello@shedbell.com</a>. Windows and Android aren't supported yet.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section class="section closing" aria-labelledby="closing-h">
+      <div class="wrap">
+        <svg class="mark" aria-hidden="true"><use href="#mark"/></svg>
+        <h2 id="closing-h">Go for a walk. The shed will ring.</h2>
+        <div class="actions">
+          <a class="btn btn-lg" href="/download">Download for Mac</a>
+          <a class="btn btn-lg btn-secondary" href="https://apps.apple.com/app/shedbell/id6823181219">Get the iPhone app</a>
+        </div>
+        <p class="fineprint">Setup takes about five minutes. <a href="/download#setup">See the steps</a>.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap">
+      <ul>
+        <li><a href="/download">Download</a></li>
+        <li><a href="https://apps.apple.com/app/shedbell/id6823181219">iPhone app</a></li>
+        <li><a href="/privacy">Privacy</a></li>
+        <li><a href="/imprint">Imprint</a></li>
+        <li><a href="mailto:hello@shedbell.com">hello@shedbell.com</a></li>
+      </ul>
+      <p>© 2026 Josua Sievers</p>
+    </div>
+  </footer>
+
+  <script src="/assets/home.js?v=4" defer></script>
+</body>
+</html>

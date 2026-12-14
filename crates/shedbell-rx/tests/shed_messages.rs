@@ -1,0 +1,86 @@
+//! Messages the shed sends on the `input` channel reach the app as `SB_STATE_MESSAGE`.
+//! A minimal str0m "shed" on loopback answers the core's offer and sends a clipboard note.
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::net::UdpSocket;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use shedbell_rx::{
+    SB_STATE_MESSAGE, sb_client_free, sb_client_new, sb_client_start, sb_string_free,
+};
+use str0m::change::SdpOffer;
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event, Input, Output, RtcConfig};
+
+const NOTE: &str = r#"{"t":"clipboard","len":46}"#;
+
+static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+extern "C" fn on_frame(_: *mut c_void, _: *const u8, _: usize, _: bool, _: f64, _: f64) {}
+
+extern "C" fn on_state(_: *mut c_void, state: i32, detail: *const c_char) {
+    if state == SB_STATE_MESSAGE {
+        let text = unsafe { CStr::from_ptr(detail) }.to_string_lossy().into_owned();
+        MESSAGES.lock().unwrap().push(text);
+    }
+}
+
+#[test]
+fn clipboard_note_reaches_the_app() {
+    let host = CString::new("127.0.0.1").unwrap();
+    let mut offer_ptr: *mut c_char = std::ptr::null_mut();
+    let client = unsafe {
+        sb_client_new(host.as_ptr(), std::ptr::null_mut(), on_frame, on_state, &mut offer_ptr)
+    };
+    assert!(!client.is_null());
+    let offer = unsafe { CStr::from_ptr(offer_ptr) }.to_string_lossy().into_owned();
+    unsafe { sb_string_free(offer_ptr) };
+    let offer: SdpOffer = serde_json::from_str(&offer).unwrap();
+
+    // The shed side.
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = socket.local_addr().unwrap();
+    let mut rtc = RtcConfig::new().clear_codecs().enable_h264(true).build(Instant::now());
+    rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
+    let answer = rtc.sdp_api().accept_offer(offer).unwrap();
+    let answer = CString::new(serde_json::to_string(&answer).unwrap()).unwrap();
+    assert!(unsafe { sb_client_start(client, answer.as_ptr()) });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut buf = vec![0u8; 2000];
+    while Instant::now() < deadline && MESSAGES.lock().unwrap().is_empty() {
+        let timeout = match rtc.poll_output().unwrap() {
+            Output::Timeout(t) => t,
+            Output::Transmit(t) => {
+                socket.send_to(&t.contents, t.destination).unwrap();
+                continue;
+            }
+            Output::Event(Event::ChannelOpen(id, label)) if label == "input" => {
+                rtc.channel(id).unwrap().write(false, NOTE.as_bytes()).unwrap();
+                continue;
+            }
+            Output::Event(_) => continue,
+        };
+        let wait = timeout
+            .saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(1), Duration::from_millis(50));
+        socket.set_read_timeout(Some(wait)).unwrap();
+        let input = match socket.recv_from(&mut buf) {
+            Ok((n, source)) => Input::Receive(
+                Instant::now(),
+                Receive {
+                    proto: Protocol::Udp,
+                    source,
+                    destination: local,
+                    contents: buf[..n].try_into().unwrap(),
+                },
+            ),
+            Err(_) => Input::Timeout(Instant::now()),
+        };
+        let _ = rtc.handle_input(input);
+    }
+
+    unsafe { sb_client_free(client) };
+    assert_eq!(MESSAGES.lock().unwrap().as_slice(), [NOTE.to_string()]);
+}

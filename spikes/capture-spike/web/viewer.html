@@ -1,0 +1,133 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shedbell latency viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #e6e6e6; font: 13px ui-monospace, Menlo, monospace; }
+  video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  #hud { position: fixed; top: 8px; left: 8px; padding: 8px 10px; background: rgba(0,0,0,.72); border-radius: 6px; white-space: pre; }
+</style>
+</head>
+<body>
+<video id="v" autoplay muted playsinline></video>
+<div id="hud">connecting…</div>
+<script>
+const BLOCKS = 34;
+const video = document.getElementById('v');
+const hud = document.getElementById('hud');
+const probe = new OffscreenCanvas(1, 1);
+const pctx = probe.getContext('2d', { willReadFrequently: true });
+
+const all = [];          // every decoded latency sample (ms) since start
+let window1s = [];       // latency samples in the current report interval
+let rxWindow = [];       // network receive -> display, current interval
+let presented = 0, undecodable = 0, lastStats = null;
+
+function checksum(ts24) {
+  return (((ts24 & 0xff) + 3 * ((ts24 >> 8) & 0xff) + 7 * (ts24 >> 16)) & 0xff) ^ 0x5a;
+}
+
+// Reads the barcode row through the middle of the frame and returns the source draw time (epoch ms).
+function decodeTimestamp(width, height, nowEpoch) {
+  if (probe.width !== width) probe.width = width;
+  pctx.drawImage(video, 0, Math.floor(height / 2), width, 1, 0, 0, width, 1);
+  const px = pctx.getImageData(0, 0, width, 1).data;
+  const bit = i => {
+    const x = Math.floor((i + 0.5) * width / BLOCKS) * 4;
+    return (px[x] * 0.299 + px[x + 1] * 0.587 + px[x + 2] * 0.114) > 128;
+  };
+  if (!bit(0) || bit(BLOCKS - 1)) return null;
+  let value = 0;
+  for (let i = 1; i <= 32; i++) value = (value * 2) + (bit(i) ? 1 : 0);
+  const ts24 = Math.floor(value / 256), chk = value % 256;
+  if (checksum(ts24) !== chk) return null;
+  let ms = nowEpoch - (nowEpoch % 0x1000000) + ts24;
+  if (ms > nowEpoch + 1000) ms -= 0x1000000;
+  return ms;
+}
+
+function onFrame(_now, md) {
+  presented++;
+  const displayEpoch = performance.timeOrigin + md.expectedDisplayTime;
+  const src = decodeTimestamp(md.width, md.height, displayEpoch);
+  if (src === null) undecodable++;
+  else { const l = displayEpoch - src; window1s.push(l); all.push(l); }
+  if (md.receiveTime) rxWindow.push(md.expectedDisplayTime - md.receiveTime);
+  video.requestVideoFrameCallback(onFrame);
+}
+
+const pct = (arr, p) => {
+  if (!arr.length) return null;
+  const s = [...arr].sort((a, b) => a - b);
+  return +s[Math.min(s.length - 1, Math.floor(p / 100 * s.length))].toFixed(1);
+};
+
+async function report() {
+  const stats = await pc.getStats();
+  let inbound = null;
+  stats.forEach(s => { if (s.type === 'inbound-rtp' && s.kind === 'video') inbound = s; });
+  const d = (k) => inbound && lastStats ? (inbound[k] ?? 0) - (lastStats[k] ?? 0) : 0;
+  const decoded = d('framesDecoded');
+  const r = {
+    fps: presented,
+    lat_p50: pct(window1s, 50), lat_p95: pct(window1s, 95), lat_max: pct(window1s, 100),
+    undecodable,
+    rx_to_display_p50: pct(rxWindow, 50),
+    decoded, dropped: d('framesDropped'), freezes: d('freezeCount'),
+    jitter_ms: d('jitterBufferEmittedCount') ? +(1000 * d('jitterBufferDelay') / d('jitterBufferEmittedCount')).toFixed(1) : null,
+    decode_ms: decoded ? +(1000 * d('totalDecodeTime') / decoded).toFixed(2) : null,
+    kbps: Math.round(d('bytesReceived') * 8 / 1000),
+    res: inbound ? `${inbound.frameWidth}x${inbound.frameHeight}` : null,
+    decoder: inbound?.decoderImplementation ?? null,
+    all_n: all.length, all_p50: pct(all, 50), all_p95: pct(all, 95), all_p99: pct(all, 99),
+  };
+  lastStats = inbound;
+  presented = 0; undecodable = 0; window1s = []; rxWindow = [];
+  window.__last = r;
+  hud.textContent =
+    `fps ${r.fps}  ${r.res ?? ''}  ${r.kbps} kbps  ${r.decoder ?? ''}\n` +
+    `latency p50 ${r.lat_p50} p95 ${r.lat_p95} max ${r.lat_max} ms\n` +
+    `run p50 ${r.all_p50} p95 ${r.all_p95} p99 ${r.all_p99} (n=${r.all_n})\n` +
+    `jitter buf ${r.jitter_ms} ms  decode ${r.decode_ms} ms  dropped ${r.dropped}  freezes ${r.freezes}`;
+  fetch('/report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(r) });
+}
+
+const pc = new RTCPeerConnection();
+const tr = pc.addTransceiver('video', { direction: 'recvonly' });
+const caps = RTCRtpReceiver.getCapabilities('video');
+if (caps && tr.setCodecPreferences) {
+  tr.setCodecPreferences(caps.codecs.filter(c =>
+    (c.mimeType === 'video/H264' && (c.sdpFmtpLine || '').includes('packetization-mode=1')) ||
+    c.mimeType === 'video/rtx'));
+}
+pc.ontrack = (e) => {
+  if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
+  if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
+  video.srcObject = new MediaStream([e.track]);
+  video.requestVideoFrameCallback(onFrame);
+};
+
+// Reconnect whenever the sender restarts, so benchmark runs can be chained.
+const reconnect = () => setTimeout(() => location.reload(), 1000);
+pc.onconnectionstatechange = () => ['failed', 'disconnected', 'closed'].includes(pc.connectionState) && reconnect();
+
+(async () => {
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise(res => {
+    if (pc.iceGatheringState === 'complete') return res();
+    pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && res();
+    setTimeout(res, 1000);
+  });
+  const answer = await fetch('/offer', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(pc.localDescription),
+  }).then(r => r.json()).catch(() => null);
+  if (!answer) return reconnect();
+  await pc.setRemoteDescription(answer);
+  setInterval(report, 1000);
+})();
+</script>
+</body>
+</html>

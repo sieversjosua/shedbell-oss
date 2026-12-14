@@ -1,0 +1,92 @@
+import CoreVideo
+import Foundation
+
+struct DecodedFrame {
+    let pixelBuffer: CVPixelBuffer
+    /// Sender capture clock (ms, arbitrary origin).
+    let rtpMs: Double
+    /// Local wall clock (ms) when the frame's first packet arrived.
+    let receivedMs: Double
+    /// Keyframes are large: their extra transit is serialization, not network jitter.
+    var keyframe = false
+    /// Local wall clock (ms) when decoding finished.
+    let decodedMs: Double
+}
+
+enum WallClock {
+    /// Epoch ms, the same clock the receive core uses for `received_ms`.
+    static func nowMs() -> Double { Date().timeIntervalSince1970 * 1000 }
+}
+
+/// Adaptive playout: each frame is shown at `rtp + base + delay`, where `base` is the fastest recent
+/// transit (sender clock → decoded) and `delay` tracks recent transit jitter. On a calm link `delay`
+/// shrinks towards zero (show as soon as decoded); during bursts it grows so clumped frames are
+/// spread back out to their original spacing instead of flashing past.
+///
+/// Frames are pushed from the receive thread and taken from the display link on the main thread.
+final class PlayoutBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var queue: [DecodedFrame] = []
+    private var transits: [(at: Double, value: Double)] = []
+    private var base = 0.0
+    private var delay = 0.0
+    /// Share of recent transit jitter the delay absorbs. Higher = fewer hitches, a little more
+    /// latency. Overridable for benchmarks with `-playoutPercentile 0.99`.
+    private let percentile: Double = {
+        let value = UserDefaults.standard.double(forKey: "playoutPercentile")
+        return value > 0.5 && value < 1 ? value : 0.99
+    }()
+
+    /// Current adaptive playout delay (ms), for diagnostics.
+    var currentDelay: Double { lock.withLock { delay } }
+    private var lastUpdate = 0.0
+    private var firstFrameMs: Double?
+
+    private let baseWindowMs = 10_000.0
+    private let jitterWindowMs = 2_000.0
+    private let decayPerSecond = 30.0
+    /// Connection setup produces unrepresentative jitter; ignore it.
+    private let warmupMs = 1_000.0
+    private let maxDelay = 150.0
+    private let maxQueued = 8
+    private let smallSample = 50
+
+    func push(_ frame: DecodedFrame) {
+        lock.withLock {
+            let now = frame.decodedMs
+            let start = firstFrameMs ?? now
+            firstFrameMs = start
+            if now - start < warmupMs { transits.removeAll() }
+            if !frame.keyframe {
+                transits.append((now, frame.decodedMs - frame.rtpMs))
+            }
+            transits.removeAll { now - $0.at > baseWindowMs }
+            base = transits.map(\.value).min() ?? 0
+
+            let recent = transits.filter { now - $0.at <= jitterWindowMs }.map { $0.value - base }.sorted()
+            // With few samples (a mostly static page sends a few frames per second) a high percentile
+            // is just the single worst one; cap it at the second worst.
+            let index = min(recent.count - 1, Int(percentile * Double(recent.count)))
+            let target = recent.isEmpty ? 0 : recent[recent.count < smallSample ? max(0, min(index, recent.count - 2)) : index]
+            let elapsed = lastUpdate == 0 ? 0 : (now - lastUpdate) / 1000
+            lastUpdate = now
+            // Fast attack, slow release.
+            delay = target > delay ? target : max(target, delay - decayPerSecond * elapsed)
+            delay = min(delay, maxDelay)
+
+            queue.append(frame)
+            if queue.count > maxQueued { queue.removeFirst(queue.count - 1) }
+        }
+    }
+
+    /// The newest frame scheduled at or before `deadlineMs`; older due frames are skipped.
+    func take(dueBy deadlineMs: Double) -> DecodedFrame? {
+        lock.withLock {
+            var due: DecodedFrame?
+            while let first = queue.first, first.rtpMs + base + delay <= deadlineMs {
+                due = queue.removeFirst()
+            }
+            return due
+        }
+    }
+}

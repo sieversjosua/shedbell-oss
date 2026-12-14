@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sign in to Quarry</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='10' fill='%231f2429'/%3E%3Cpath fill='%23fff' d='M20 10l9 5-9 5-9-5zM11 19.5l2.2-1.2L20 22l6.8-3.7 2.2 1.2-9 5zM11 24l2.2-1.2L20 26.5l6.8-3.7L29 24l-9 5z'/%3E%3C/svg%3E">
+<style>
+  /* Mirrors apps/ios/Shedbell/Demo/DemoRenderer.swift (Quarry, .signIn). Window 480x660 viewport points. */
+  :root {
+    --ink:#1f2429; --secondary:#59636e; --tertiary:#8c949e; --border:#d1d9e0; --bg:#f6f8fa;
+    --link:#0a68d9; --focus:#0a73f2; --success:#1a8038; --hint:#edf0f2;
+  }
+  html,body{margin:0;height:100%;background:var(--bg);}
+  body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Helvetica,Arial,sans-serif;color:var(--ink);-webkit-font-smoothing:antialiased;overflow:hidden;}
+  .page{position:relative;width:480px;height:660px;margin:0 auto;}
+  .abs{position:absolute;}
+  .logo{left:220px;top:4px;width:40px;height:40px;border-radius:10px;background:var(--ink);display:grid;place-items:center;}
+  .logo svg{width:20px;height:20px;display:block}
+  .title{left:20px;top:64px;width:440px;height:30px;text-align:center;font-size:22px;font-weight:600;line-height:30px;}
+  .sub{left:20px;top:98px;width:440px;height:20px;text-align:center;font-size:14px;line-height:20px;color:var(--secondary);}
+  .card{left:60px;top:140px;width:360px;height:252px;background:#fff;border:1px solid var(--border);border-radius:12px;box-sizing:border-box;}
+  .label{left:84px;width:200px;height:18px;font-size:13px;font-weight:600;line-height:18px;}
+  .field{left:84px;width:312px;height:38px;background:#fff;border:1px solid var(--border);border-radius:7px;box-sizing:border-box;padding:0 12px;font-size:14px;line-height:36px;color:var(--ink);}
+  .field.placeholder{color:var(--tertiary);}
+  .field.secure{font-size:16px;letter-spacing:.5px;}
+  .field.focused{border:1.5px solid var(--focus);line-height:35px;padding:0 11.5px;box-shadow:0 0 0 2px rgba(10,115,242,.25);}
+  .field .caret{display:inline-block;width:1.5px;height:18px;background:var(--ink);vertical-align:-4px;margin-left:1px;}
+  .forgot{left:284px;top:241px;width:112px;height:18px;text-align:right;font-size:12px;font-weight:500;line-height:18px;color:var(--link);}
+  .btn{left:84px;top:330px;width:312px;height:38px;border-radius:7px;background:var(--ink);color:#fff;font-size:14px;font-weight:600;line-height:38px;text-align:center;}
+  .btn.pressed{background:#3d3d3d;}
+  .btn.hover{background:#3d3d3d;}
+  .new{left:60px;top:414px;width:176px;height:20px;text-align:right;font-size:13px;line-height:20px;color:var(--secondary);}
+  .create{left:240px;top:413px;width:132px;height:20px;font-size:13px;font-weight:500;line-height:20px;color:var(--link);}
+  .hint{left:60px;width:360px;height:36px;background:var(--hint);border-radius:8px;display:flex;align-items:center;gap:0;}
+  .hint svg{width:12px;height:14px;margin:0 0 0 12px;display:block;flex:none}
+  .hint span{margin-left:8px;font-size:12px;font-weight:500;color:var(--secondary);line-height:17px;}
+  .check{left:214px;top:38px;width:52px;height:52px;border-radius:50%;background:var(--success);display:grid;place-items:center;}
+  .check svg{width:26px;height:26px;display:block}
+  .para{left:60px;top:158px;width:360px;height:44px;text-align:center;font-size:14px;line-height:20px;color:var(--secondary);}
+  .tile{width:40px;height:40px;border-radius:10px;display:grid;place-items:center;}
+  .tile svg{width:20px;height:20px;display:block}
+  .dots{left:222px;top:22px;display:flex;gap:4px}
+  .dots i{width:4px;height:4px;border-radius:50%;background:var(--border);display:block}
+  .card2{left:60px;top:140px;width:360px;height:164px;background:#fff;border:1px solid var(--border);border-radius:12px;box-sizing:border-box;}
+  .perm-title{left:84px;top:158px;width:312px;height:18px;font-size:13px;font-weight:600;line-height:18px;}
+  .perm{left:84px;width:312px;height:18px;font-size:13px;line-height:18px;display:flex;align-items:center;gap:0}
+  .perm svg{width:14px;height:14px;margin:0 7px 0 2px;flex:none}
+  .btn2{left:60px;top:328px;width:172px;height:38px;border-radius:7px;background:#fff;border:1px solid var(--border);box-sizing:border-box;color:var(--ink);font-size:14px;font-weight:600;line-height:36px;text-align:center;}
+  .btn3{left:248px;top:328px;width:172px;height:38px;border-radius:7px;background:var(--ink);color:#fff;font-size:14px;font-weight:600;line-height:38px;text-align:center;}
+  .btn3.pressed{background:#3d3d3d}
+  .redirect{left:60px;top:380px;width:360px;height:16px;text-align:center;font-size:11px;line-height:16px;color:var(--tertiary);}
+  [hidden]{display:none !important;}
+</style>
+</head>
+<body>
+<div class="page" id="page">
+  <!-- state: signin (empty / filled / hover / pressed) -->
+  <div id="signin">
+    <div class="abs logo"><svg viewBox="0 0 20 20" fill="#fff"><path d="M10 2.2l8 4.4-8 4.4-8-4.4zM2.3 10.9l1.9-1.05L10 13.1l5.8-3.25 1.9 1.05-7.7 4.3zM2.3 15.1l1.9-1.05L10 17.3l5.8-3.25 1.9 1.05-7.7 4.3z"/></svg></div>
+    <div class="abs title">Sign in to Quarry</div>
+    <div class="abs sub">to continue to Claude Code</div>
+    <div class="abs card"></div>
+    <div class="abs label" style="top:164px">Email address</div>
+    <div class="abs field placeholder" id="email" style="top:186px">you@example.com</div>
+    <div class="abs label" style="top:240px">Password</div>
+    <div class="abs forgot">Forgot password?</div>
+    <div class="abs field secure" id="password" style="top:262px"></div>
+    <div class="abs btn" id="signinbtn">Sign in</div>
+    <div class="abs new">New to Quarry?</div>
+    <div class="abs create">Create an account</div>
+  </div>
+  <!-- state: authorize -->
+  <div id="authorize" hidden>
+    <div class="abs tile" style="left:166px;top:4px;background:var(--ink)"><svg viewBox="0 0 20 20" fill="#fff"><path d="M10 2.2l8 4.4-8 4.4-8-4.4zM2.3 10.9l1.9-1.05L10 13.1l5.8-3.25 1.9 1.05-7.7 4.3zM2.3 15.1l1.9-1.05L10 17.3l5.8-3.25 1.9 1.05-7.7 4.3z"/></svg></div>
+    <div class="abs dots"><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="abs tile" style="left:274px;top:4px;background:var(--ink)"><svg viewBox="0 0 20 20" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="16" height="14" rx="2" fill="#fff" stroke="none"/><path d="M6 8l3 2.5L6 13M11 13h4" stroke="#1f2429"/></svg></div>
+    <div class="abs title">Authorize Claude Code</div>
+    <div class="abs sub">Signed in as alex@example.com</div>
+    <div class="abs card2"></div>
+    <div class="abs perm-title">Claude Code on MacBook Pro would like to:</div>
+    <div class="abs perm" style="top:192px"><svg viewBox="0 0 14 14" fill="none" stroke="#59636e" stroke-width="1.5"><path d="M3 1.5h8.5v11H3a1.5 1.5 0 0 1 0-3h8.5M3 1.5a1.5 1.5 0 0 0-1.5 1.5v8"/></svg>Read and write your repositories</div>
+    <div class="abs perm" style="top:226px"><svg viewBox="0 0 14 14" fill="none" stroke="#59636e" stroke-width="1.5" stroke-linecap="round"><circle cx="3" cy="3" r="1.6"/><circle cx="3" cy="11" r="1.6"/><circle cx="11" cy="11" r="1.6"/><path d="M3 4.6v4.8M7 3h2.5A1.5 1.5 0 0 1 11 4.5v4.9"/></svg>Open pull requests</div>
+    <div class="abs perm" style="top:260px"><svg viewBox="0 0 14 14" fill="none" stroke="#59636e" stroke-width="1.5"><circle cx="7" cy="7" r="6"/><circle cx="7" cy="5.6" r="2"/><path d="M3.2 11.2c.8-1.6 2.2-2.4 3.8-2.4s3 .8 3.8 2.4"/></svg>Read your profile and email</div>
+    <div class="abs btn2">Cancel</div>
+    <div class="abs btn3" id="authbtn">Authorize</div>
+    <div class="abs redirect">You'll be redirected to http://localhost:54213/callback</div>
+  </div>
+  <!-- state: done -->
+  <div id="done" hidden>
+    <div class="abs check"><svg viewBox="0 0 26 26" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 13.5l5 5 10-11"/></svg></div>
+    <div class="abs title" style="top:120px">You're all set</div>
+    <div class="abs para">Claude Code is connected to your Quarry account. You can close this window and go back to your terminal.</div>
+  </div>
+</div>
+<script>
+  // State is driven from outside: ?s=empty|filled|hover|pressed|authorize|authorize-pressed|done, or polled from /__state (serve.py).
+  const email = document.getElementById('email'), pw = document.getElementById('password'), btn = document.getElementById('signinbtn');
+  function apply(s) {
+    const auth = s === 'authorize' || s === 'authorize-pressed';
+    document.getElementById('signin').hidden = s === 'done' || auth;
+    document.getElementById('done').hidden = s !== 'done';
+    document.getElementById('authorize').hidden = !auth;
+    document.getElementById('authbtn').classList.toggle('pressed', s === 'authorize-pressed');
+    const filled = s !== 'empty';
+    email.textContent = filled ? 'alex@example.com' : 'you@example.com';
+    email.classList.toggle('placeholder', !filled);
+    pw.textContent = filled ? '••••••••' : '';
+    pw.classList.toggle('focused', s === 'filled');
+    if (s === 'filled') { const c = document.createElement('i'); c.className = 'caret'; pw.appendChild(c); }
+    btn.classList.toggle('hover', s === 'hover');
+    btn.classList.toggle('pressed', s === 'pressed');
+  }
+  const q = new URLSearchParams(location.search).get('s');
+  apply(q || 'empty');
+  if (!q) setInterval(() => fetch('/__state', {cache:'no-store'}).then(r => r.text()).then(t => apply(t.trim())).catch(() => {}), 250);
+</script>
+</body>
+</html>

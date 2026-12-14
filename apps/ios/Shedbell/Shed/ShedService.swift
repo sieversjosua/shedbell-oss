@@ -1,0 +1,38 @@
+import Foundation
+
+struct InboxSnapshot: Sendable {
+    let requests: [HelpRequest]
+    /// Absent on older hosts and in the local demo.
+    var revision: UInt64?
+}
+
+/// The shed as the app uses it: requests, a request's clipboard and windows, and live sessions.
+/// `ShedClient` talks to a real shed over the tailnet; `DemoShed` simulates one on this iPhone.
+protocol ShedService: Sendable {
+    /// Stable identity: the host for a real shed. Request ids are only unique per shed.
+    var id: String { get }
+    /// What the human calls it, e.g. "Mac mini".
+    var displayName: String { get }
+
+    /// Pending and recently closed requests, newest first.
+    func inbox(after revision: UInt64?) async throws -> InboxSnapshot
+    func request(id: String) async throws -> HelpRequest
+    func resolve(requestID: String, note: String?, answer: String?) async throws
+    func decline(requestID: String, note: String?) async throws
+    /// Text the human copied on the shed, or nil when nothing usable is copied.
+    func clipboard(requestID: String) async throws -> String?
+    func windows(requestID: String) async throws -> [ShedWindow]
+    /// Points the running session at a window, or the whole screen when `windowID` is nil.
+    func setTarget(requestID: String, windowID: UInt32?) async throws
+
+    /// A fresh transport for one connection attempt to the request's window.
+    @MainActor func makeTransport(requestID: String) -> SessionTransport
+}
+
+extension ShedClient: ShedService {
+    var id: String { host }
+
+    @MainActor func makeTransport(requestID: String) -> SessionTransport {
+        WebRTCTransport(client: self, requestID: requestID)
+    }
+}

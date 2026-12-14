@@ -1,0 +1,30 @@
+[package]
+name = "shedbell"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = "0.8.9"
+jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
+libc = "0.2.190"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { version = "1.53.3", features = ["full"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+accessibility-sys = "0.2.0"
+apple-cf = "0.11"
+core-foundation = "0.10.1"
+core-graphics = { version = "0.25", features = ["highsierra"] }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSRunningApplication", "libc"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
+screencapturekit = { version = "11", features = ["macos_14_0"] }
+str0m = { version = "0.24.1", default-features = false, features = ["apple-crypto"] }
+videotoolbox = "0.21"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+enigo = { version = "0.6.1", default-features = false, features = ["wayland"] }
+str0m = { version = "0.24.1", default-features = false, features = ["rust-crypto"] }

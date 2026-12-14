@@ -1,0 +1,32 @@
+name: ASCapture
+options:
+  bundleIdPrefix: com.shedbell.ascap
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    CODE_SIGNING_ALLOWED: NO
+targets:
+  Host:
+    type: application
+    platform: iOS
+    sources: [Host]
+    info:
+      path: Host/Info.plist
+      properties:
+        UILaunchScreen: {}
+  ASUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [ASUITests]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: Host
+schemes:
+  ASUITests:
+    build:
+      targets: {Host: all, ASUITests: all}
+    test:
+      targets: [ASUITests]

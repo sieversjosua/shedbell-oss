@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- macOS app icon: the mark on a black rounded square on Apple's 824 pt icon grid. -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#000"/>
+  <g transform="translate(512 524) scale(6.1) translate(-50 -48.5)">
+    <path d="M18 50 L68 34 L68 80 L18 80 Z" fill="#fff" stroke="#fff" stroke-width="8" stroke-linejoin="round"/>
+    <circle cx="72" cy="27" r="10.5" fill="#fff" stroke="#000" stroke-width="7"/>
+  </g>
+</svg>

@@ -1,0 +1,15 @@
+[package]
+name = "core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde_json = "1.0.154"
+str0m = { version = "0.24.1", default-features = false, features = ["apple-crypto"] }
+
+[lib]
+name = "shedbell_rx"
+crate-type = ["staticlib"]
+
+[profile.release]
+debug = false

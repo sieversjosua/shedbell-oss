@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy — Shedbell</title>
+  <meta name="description" content="What Shedbell processes, where it stays, and what the push relay sees. No accounts, no analytics, no screen content outside your own devices.">
+  <link rel="canonical" href="https://shedbell.com/privacy">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png">
+  <link rel="stylesheet" href="/assets/site.css?v=4">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <svg class="sprite" width="0" height="0" aria-hidden="true">
+    <symbol id="mark" viewBox="0 0 100 100">
+      <path d="M18 50 L68 34 L68 80 L18 80 Z" fill="currentColor" stroke="currentColor" stroke-width="8" stroke-linejoin="round"/>
+      <circle cx="72" cy="27" r="10.5" fill="currentColor"/>
+    </symbol>
+  </svg>
+
+  <header class="wrap">
+    <nav class="nav" aria-label="Main">
+      <a class="brand" href="/" aria-label="Shedbell home">
+        <svg class="mark" aria-hidden="true"><use href="#mark"/></svg>
+        Shedbell
+      </a>
+      <ul class="nav-links">
+        <li class="hide-sm"><a href="/#how">How it works</a></li>
+        <li class="hide-sm"><a href="/privacy">Privacy</a></li>
+        <li><a class="btn" href="/download">Download</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main id="main" class="wrap page">
+    <div class="page-head">
+      <h1>Privacy Policy</h1>
+      <p>Effective 10 December 2026. Applies to the Shedbell apps for macOS and iOS, the push relay at push.shedbell.com, and this website.</p>
+    </div>
+
+    <div class="prose">
+      <h2>The short version</h2>
+      <ul>
+        <li>Shedbell has no user accounts and no analytics. We don't know who uses it.</li>
+        <li>Everything about a help request, including the screen stream, your input, and the agent's reason, travels only between your Mac and your iPhone: over your own Tailscale network, or directly over your local network when both are on it.</li>
+        <li>The one thing that crosses the public internet is a push notification that says “An agent needs you”. The relay that sends it sees an encrypted token, a short request id, and your Mac's IP address, and stores nothing but short-lived rate-limit counters.</li>
+        <li>The iPhone app stores only what it needs to reach your Mac, and your settings, on the phone.</li>
+      </ul>
+
+      <h2>1. Controller</h2>
+      <p>The controller for the processing described here is:</p>
+      <p>Josua Sievers<br>
+      [Site operator address]<br>
+      <a href="mailto:hello@shedbell.com">hello@shedbell.com</a></p>
+      <p>No data protection officer is required for this activity.</p>
+
+      <h2>2. What Shedbell is</h2>
+      <p>Shedbell connects a Mac that runs coding agents (the “shed”) with your iPhone. When an agent needs a human, the Mac pushes a notification to the phone; you open a live view of the blocked window, fix the problem, and return a short answer. The Mac and the phone communicate only over your own Tailscale network (“tailnet”) or, when both are on the same local network, directly over that network. Shedbell runs no server that holds your data.</p>
+
+      <h2>3. Data that stays on your devices and your own networks</h2>
+      <p>The following data is processed entirely on your own devices or between them over your tailnet or your local network. It never reaches us or the relay.</p>
+      <ul>
+        <li><strong>Help requests:</strong> the agent's reason, the target application and window title, the agent's label, an optional question, your answer or note, timestamps, and status. Stored on the Mac in <code>~/.shedbell/</code> (pending requests and a history file). You can delete these files at any time.</li>
+        <li><strong>The screen stream:</strong> video of the one window the request refers to, encoded on the Mac and decoded on the phone. Sent peer to peer over WebRTC within your tailnet or your local network, encrypted by WebRTC (DTLS-SRTP) and, on the tailnet, additionally by Tailscale (WireGuard). Nothing is recorded.</li>
+        <li><strong>Your input:</strong> taps, scrolls, keystrokes, and pasted text, sent from the phone to the Mac over the same encrypted connection. The Mac's logs never contain typed text.</li>
+        <li><strong>Clipboard text:</strong> only when you tap “Use copied text” on the phone, the Mac sends its current clipboard text (up to 4 KB). Entries that password managers mark as private are never sent. Before you tap, the phone is told only the length of the text.</li>
+        <li><strong>Device registration:</strong> the phone gives the Mac an encrypted push handle (see section 4) and a display name, so the Mac can ring it. Stored on the Mac.</li>
+        <li><strong>Identity check:</strong> for every connection the Mac asks the local Tailscale client who the caller is and accepts only its own owner. Shedbell does not store this.</li>
+        <li><strong>Local network:</strong> on your local network the Mac announces itself over Bonjour under a random id that reveals neither its name nor your Tailscale account. It accepts connections only from private addresses and only from phones it enrolled during pairing; each phone holds a token, and the Mac stores only a hash of it with the phone's name. The connection uses TLS with a certificate the phone pinned during pairing. This path can be turned off on the Mac.</li>
+      </ul>
+
+      <h2>4. The push relay (push.shedbell.com)</h2>
+      <p>Apple delivers push notifications only to servers holding the app's APNs key, which cannot be shipped inside the Mac app. Shedbell therefore sends pushes through a small relay we operate, implemented as a Cloudflare Worker.</p>
+      <h3>What the relay processes</h3>
+      <ul>
+        <li><strong>Push handle:</strong> when the iPhone app registers for notifications, it sends its Apple device token to the relay once and receives an encrypted handle (AES-256-GCM with a key only the relay holds). The phone passes this handle to your Mac. The Mac never sees the raw device token; the handle can only be used to send Shedbell's fixed notification to that one phone.</li>
+        <li><strong>Push requests:</strong> to ring your phone, the Mac sends the handle and a request id (a short random string like <code>r_8f3k2m</code>) to the relay. The relay decrypts the handle and forwards a fixed notification to Apple. The relay never receives the reason, the window, the screen, or your answer, and the request id carries no meaning outside your tailnet.</li>
+        <li><strong>Client IP address:</strong> the relay uses the IP address of the calling device (your Mac, or the phone when it fetches a handle) for rate limiting. IPv6 addresses are reduced to their /64 prefix.</li>
+      </ul>
+      <h3>Storage and retention</h3>
+      <p>The relay stores no request content and no record of who pushed what. For rate limiting it keeps a small counter per hashed device token and per client IP (at most 20 push timestamps per phone and 120 per IP). Each counter deletes itself 10 minutes after its last use; nothing else is retained. Operational logs show at most the last six characters of a handle or token and are retained by Cloudflare for a short period for debugging; they do not contain request content.</p>
+      <h3>Legal basis and processor</h3>
+      <p>Legal basis is Art. 6(1)(b) GDPR (delivering the notification you asked for by pairing your phone) and, for rate limiting and abuse prevention, Art. 6(1)(f) GDPR (our legitimate interest in keeping the relay available). The relay runs on Cloudflare, Inc. (San Francisco, USA) and its EU entity under a data processing agreement; Cloudflare may process the data in its global network, with transfers covered by the EU–US Data Privacy Framework and standard contractual clauses. See <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare's privacy policy</a>.</p>
+      <h3>Self-hosting</h3>
+      <p>If you build the apps yourself, you can run your own relay or push directly from the Mac with your own Apple key, and this section does not apply.</p>
+
+      <h2>5. Apple Push Notification service</h2>
+      <p>Notifications are delivered by Apple's Push Notification service (APNs). Apple receives the device token, the notification payload (“Shedbell — An agent needs you” and the request id), and the usual connection metadata. Apple processes this as described in <a href="https://www.apple.com/legal/privacy/">Apple's privacy policy</a>. Shedbell does not use notification content to track you.</p>
+
+      <h2>6. The iPhone app</h2>
+      <ul>
+        <li><strong>Local storage:</strong> the app stores your Mac's name and its tailnet and local addresses, the Tailscale login name from the pairing code, the Mac's local-network certificate fingerprint and access token, your settings, and the push handle on the phone. Nothing is synced to us.</li>
+        <li><strong>Local network:</strong> iOS asks for permission so the app can find your Mac on the same network. Optional: without it, the app connects over your tailnet only.</li>
+        <li><strong>Camera:</strong> used only while you scan the pairing QR code shown by the Mac app. No images are stored or sent anywhere. You can pair without the camera by typing the address.</li>
+        <li><strong>Notifications:</strong> optional, but without them the phone can't ring. You can revoke the permission in iOS Settings at any time.</li>
+        <li><strong>Network:</strong> the app talks to your Mac over your tailnet or your local network, and to the relay once per registration. It contacts no other server.</li>
+        <li><strong>No tracking:</strong> the app contains no analytics, advertising, or crash-reporting SDKs. Apple's optional crash reports are governed by your iOS settings.</li>
+      </ul>
+
+      <h2>7. The Mac app</h2>
+      <p>The Mac app stores requests, history, device registrations, and a log file in <code>~/.shedbell/</code>. It uses macOS Screen Recording to capture the one window a request refers to, and Accessibility to bring it to the front and deliver your input. It contacts the relay to send pushes and checks nothing else online. The app contains no analytics.</p>
+      <p>When you click Connect next to an agent, the Mac app changes that agent's configuration on your Mac: Claude Code's MCP settings, <code>~/.claude/settings.json</code>, and <code>~/.claude/CLAUDE.md</code>, or Codex's <code>~/.codex/config.toml</code> and <code>~/.codex/AGENTS.md</code>. Before changing one of the files named here it saves a timestamped backup next to it. Removing Shedbell does not undo these changes or delete the backups.</p>
+      <p>For Claude Code, Connect also adds hooks: Claude Code then passes session events to Shedbell on your Mac. Shedbell reads the event's name, session id, working folder, message, and notification type, uses them to ring or withdraw a request, and ignores the rest of the event. Nothing from these events reaches us; a request made this way is handled like any other (see section 3).</p>
+
+      <h2>8. This website</h2>
+      <p>shedbell.com is static and served by Cloudflare. We use no analytics, no cookies, and no third-party scripts or fonts. Cloudflare processes connection data (IP address, user agent, requested URL) to serve the site and defend against abuse, and keeps aggregate traffic statistics; see Cloudflare's privacy policy linked above. Legal basis: Art. 6(1)(f) GDPR, our interest in operating a secure website.</p>
+
+      <h2>9. Third parties you bring</h2>
+      <p>Shedbell relies on Tailscale for networking and identity. Tailscale's coordination server sees your devices' public keys and Tailscale account identity but not your traffic; see <a href="https://tailscale.com/privacy-policy">Tailscale's privacy policy</a>. The agents you connect (Claude Code, Codex, and others) process their own data under their own terms; Shedbell only receives the short request text they send it and, for Claude Code, the hook events described in section 7.</p>
+
+      <h2>10. Your rights</h2>
+      <p>Under the GDPR you have the right to access, rectify, and erase personal data, to restrict or object to processing, to data portability, and to lodge a complaint with a supervisory authority. Because Shedbell keeps no account and the relay keeps no persistent record, there is usually nothing we could look up; in practice, deleting the apps and the <code>~/.shedbell</code> folder removes everything except the agent configuration changes and backups described in section 7. For any request, write to <a href="mailto:hello@shedbell.com">hello@shedbell.com</a>.</p>
+
+      <h2>11. Children</h2>
+      <p>Shedbell is not directed at children under 16 and does not knowingly process their data.</p>
+
+      <h2>12. Changes</h2>
+      <p>We will post changes to this policy on this page with a new effective date. Substantive changes to what the relay processes will also be noted in the app's release notes.</p>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap">
+      <ul>
+        <li><a href="/download">Download</a></li>
+        <li><a href="/privacy">Privacy</a></li>
+        <li><a href="/imprint">Imprint</a></li>
+        <li><a href="mailto:hello@shedbell.com">hello@shedbell.com</a></li>
+      </ul>
+      <p>© 2026 Josua Sievers</p>
+    </div>
+  </footer>
+</body>
+</html>

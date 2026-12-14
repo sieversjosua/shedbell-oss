@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/shedbell", "crates/shedbell-rx"]
+
+[workspace.package]
+edition = "2024"
+version = "0.2.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+str0m = { version = "0.24.1", default-features = false, features = ["apple-crypto"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+debug = false

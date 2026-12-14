@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Download Shedbell — Mac app, iPhone app, and setup</title>
+  <meta name="description" content="Download Shedbell for macOS and iPhone, set up the shed in five minutes, and connect Claude Code, Codex, or any MCP client.">
+  <link rel="canonical" href="https://shedbell.com/download">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png">
+  <link rel="stylesheet" href="/assets/site.css?v=4">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Shedbell">
+  <meta property="og:title" content="Download Shedbell">
+  <meta property="og:description" content="The Mac app, the iPhone app, and a five-minute setup.">
+  <meta property="og:url" content="https://shedbell.com/download">
+  <meta property="og:image" content="https://shedbell.com/assets/img/og.png">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <svg class="sprite" width="0" height="0" aria-hidden="true">
+    <symbol id="mark" viewBox="0 0 100 100">
+      <path d="M18 50 L68 34 L68 80 L18 80 Z" fill="currentColor" stroke="currentColor" stroke-width="8" stroke-linejoin="round"/>
+      <circle cx="72" cy="27" r="10.5" fill="currentColor"/>
+    </symbol>
+  </svg>
+
+  <header class="wrap">
+    <nav class="nav" aria-label="Main">
+      <a class="brand" href="/" aria-label="Shedbell home">
+        <svg class="mark" aria-hidden="true"><use href="#mark"/></svg>
+        Shedbell
+      </a>
+      <ul class="nav-links">
+        <li class="hide-sm"><a href="/#how">How it works</a></li>
+        <li class="hide-sm"><a href="/privacy">Privacy</a></li>
+        <li><a class="btn" href="#mac">Download</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <main id="main" class="wrap page">
+    <div class="page-head">
+      <h1>Download</h1>
+      <p>Two free apps: Shedbell on the Mac that runs your agents (the shed), and Shedbell on the iPhone you carry. Both need Tailscale signed in to the same account. Setup takes about five minutes.</p>
+    </div>
+
+    <div class="dl-grid">
+      <section class="dl-card" id="mac" aria-labelledby="mac-h">
+        <h2 id="mac-h">Mac</h2>
+        <p>Menu-bar app. Streams the window, injects your input, pushes to your phone, and connects your agents.</p>
+        <a class="btn btn-lg" href="/downloads/Shedbell-0.2.0.dmg" download>
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+          Download Shedbell 0.2.0
+        </a>
+        <dl>
+          <dt>Requires</dt><dd>macOS 14 Sonoma or later, Apple silicon</dd>
+          <dt>Format</dt><dd>DMG, 7.0 MB, signed with Developer ID and notarized by Apple</dd>
+          <dt>SHA-256</dt><dd><code>865562091180b5b76b8cbd9e1fdc51b565463793168f6e531534715e41dd7837</code></dd>
+        </dl>
+        <p class="note">Updates are manual for now: download the new DMG and drag Shedbell into Applications again. There is no automatic update or Homebrew cask yet.</p>
+      </section>
+
+      <section class="dl-card" id="iphone" aria-labelledby="iphone-h">
+        <h2 id="iphone-h">iPhone</h2>
+        <p>Native app. Gets the push, shows the live window, sends your taps and typing, and returns your answer to the agent.</p>
+        <a class="btn btn-lg" href="https://apps.apple.com/app/shedbell/id6823181219">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+          Get it on the App Store
+        </a>
+        <dl>
+          <dt>Requires</dt><dd>iOS 17 or later and the <a href="https://apps.apple.com/app/tailscale/id1470499037">Tailscale</a> app</dd>
+          <dt>Price</dt><dd>Free</dd>
+        </dl>
+      </section>
+    </div>
+
+    <section class="dl-linux" id="linux" aria-label="Linux">
+      <p><b>Linux shed, early access.</b> Shedbell also runs on a Linux machine with Hyprland, with the same iPhone app. Write to us if you'd like to try it.</p>
+      <a class="btn btn-secondary" href="mailto:hello@shedbell.com?subject=Linux%20shed">Ask for access</a>
+    </section>
+
+    <div class="prose">
+      <h2 id="setup">Setup</h2>
+      <p>About five minutes. The Mac app shows each step with a live status, so you can also just open it and follow along.</p>
+
+      <ol class="setup-steps">
+        <li>
+          <div>
+            <h3>Tailscale on both devices</h3>
+            <p>Install <a href="https://tailscale.com/download">Tailscale</a> on the Mac and on the iPhone and sign in to the same account. Shedbell uses the Mac's Tailscale identity to decide who may connect: only you.</p>
+          </div>
+        </li>
+        <li>
+          <div>
+            <h3>Install the Mac app</h3>
+            <p>Open the DMG, drag Shedbell into Applications, and start it from there. Agents store the app's path, so Connect refuses to run from the DMG or from Downloads. Shedbell lives in the menu bar. The setup window opens on first launch (later: menu bar icon → Setup…).</p>
+          </div>
+        </li>
+        <li>
+          <div>
+            <h3>Allow Screen Recording and Accessibility</h3>
+            <p>Screen Recording streams the window to your phone; Accessibility brings it to the front and passes on your taps and typing. Click Allow… next to each, then enable Shedbell in System Settings. One grant each, remembered across updates.</p>
+          </div>
+        </li>
+        <li>
+          <div>
+            <h3>Install the iPhone app and pair it</h3>
+            <p>Get <a href="https://apps.apple.com/app/shedbell/id6823181219">Shedbell from the App Store</a> on the iPhone. On the Mac, click Show QR Code… in the setup window (or Pair iPhone… in the menu bar), open Shedbell on the phone, and scan the code (the Camera app works too). The code holds the Mac's tailnet address and name and your Tailscale login; the phone must be signed in to the same Tailscale account to connect.</p>
+          </div>
+        </li>
+        <li>
+          <div>
+            <h3>Connect agents</h3>
+            <p>Click Connect next to Claude Code or Codex. T3 Code uses those connections and needs no step of its own. For anything else, see the manual setup below.</p>
+            <p><strong>Claude Code:</strong> Connect adds the Shedbell MCP server, hooks in <code>~/.claude/settings.json</code>, and a rule in <code>~/.claude/CLAUDE.md</code> that tells the agent when to call you. The hooks ring your phone when a session waits on a permission prompt or a question, and withdraw the request once the session moves on. They stay quiet if you used the Mac in the last two minutes, and in T3 Code, which shows those prompts itself.</p>
+            <p><strong>Codex:</strong> Connect adds the MCP server to <code>~/.codex/config.toml</code> and the same rule to <code>~/.codex/AGENTS.md</code>. Codex gets no hooks.</p>
+            <p>Before Shedbell changes one of these files, it saves a timestamped copy next to it, with <code>.bak-shedbell-</code> in the name. If a row shows Update later, click it to bring the connection up to date.</p>
+          </div>
+        </li>
+        <li>
+          <div>
+            <h3>Ring it once</h3>
+            <p>From a terminal on the Mac:</p>
+            <div class="snippet"><pre><code>/Applications/Shedbell.app/Contents/Helpers/shedbell \
+  request "Hello from the shed"</code></pre><button class="copy" type="button" data-copy>Copy</button></div>
+            <p>Your phone should ring within a few seconds. Tap the notification, look around, tap Done.</p>
+          </div>
+        </li>
+      </ol>
+
+      <h2 id="manual">Manual agent setup</h2>
+      <p>The MCP server is <code>/Applications/Shedbell.app/Contents/Helpers/shedbell mcp</code> (stdio). It exposes three tools: <code>request_human</code>, <code>wait_for_human</code>, and <code>cancel_human_request</code>. The optional <code>SHEDBELL_AGENT</code> environment variable labels requests on your phone.</p>
+      <p>Manual setup adds the MCP server and nothing else. The hooks and the rule come from Connect, so without them, permission prompts won't ring and you have to tell your agent when to call <code>request_human</code>.</p>
+
+      <h3>Claude Code</h3>
+      <div class="snippet"><pre><code>claude mcp add shedbell --scope user \
+  --env "SHEDBELL_AGENT=Claude Code" -- \
+  /Applications/Shedbell.app/Contents/Helpers/shedbell mcp</code></pre><button class="copy" type="button" data-copy>Copy</button></div>
+
+      <h3>Codex</h3>
+      <p>Add to <code>~/.codex/config.toml</code>. The timeout must exceed the longest wait (600 s).</p>
+      <div class="snippet"><pre><code>[mcp_servers.shedbell]
+command = "/Applications/Shedbell.app/Contents/Helpers/shedbell"
+args = ["mcp"]
+tool_timeout_sec = 660
+
+[mcp_servers.shedbell.env]
+SHEDBELL_AGENT = "Codex"</code></pre><button class="copy" type="button" data-copy>Copy</button></div>
+
+      <h3>Other MCP clients</h3>
+      <p>Most clients accept this JSON shape:</p>
+      <div class="snippet"><pre><code>{
+  "mcpServers": {
+    "shedbell": {
+      "command": "/Applications/Shedbell.app/Contents/Helpers/shedbell",
+      "args": ["mcp"],
+      "env": { "SHEDBELL_AGENT": "My agent" }
+    }
+  }
+}</code></pre><button class="copy" type="button" data-copy>Copy</button></div>
+
+      <h3>What the agent sees</h3>
+      <p><code>request_human({reason, app?, title?, ask?, wait_seconds?})</code> creates a request, pushes to your phone, and waits (default 300 s, at most 600 s). <code>reason</code> is one line for you, like “GitHub login needed in Chrome”. <code>app</code> and <code>title</code> pick the window; without them Shedbell uses the window that appeared most recently, then the frontmost one. Set <code>ask</code> only when the flow will show a code the agent has to type back, and say what to do if none appears. The result is a short text that says whether you handled it or declined, plus any note or answer from you; if the request is still pending after the wait, it tells the agent to call <code>wait_for_human</code> or <code>cancel_human_request</code>.</p>
+
+      <h2 id="tips">Good to know</h2>
+      <ul>
+        <li><strong>Wire the shed.</strong> The Mac's uplink decides how smooth the stream is. Ethernet is best; a weak Wi-Fi link still works, at lower quality.</li>
+        <li><strong>At home, a stuck Tailscale doesn't stop you.</strong> On the same network the iPhone also finds the Mac directly. Allow Local Network when iOS asks.</li>
+        <li><strong>Keep the Mac logged in and unlocked.</strong> A locked screen can't be streamed; Shedbell keeps the display awake while a request is pending and tells you if the screen is locked.</li>
+        <li><strong>Run agents in the GUI session.</strong> A CLI started over SSH can't write to the login keychain, so logins may look successful and not stick. Use Terminal, T3 Code, or a GUI app on the Mac itself.</li>
+        <li><strong>Passkeys:</strong> a passkey QR shown on the Mac is handed to iOS automatically; the hybrid flow needs the phone within Bluetooth range of the Mac.</li>
+        <li><strong>Saved passwords:</strong> tap a password field in the session and fill it from iCloud Keychain or 1Password on the iPhone.</li>
+        <li><strong>Several Macs:</strong> pair each one the same way. Their requests share one inbox.</li>
+        <li><strong>Codes on the Mac's screen:</strong> press ⌘C on the Mac through the phone and tap “Use copied text” to paste it into the answer field.</li>
+      </ul>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap">
+      <ul>
+        <li><a href="/download">Download</a></li>
+        <li><a href="/privacy">Privacy</a></li>
+        <li><a href="/imprint">Imprint</a></li>
+        <li><a href="mailto:hello@shedbell.com">hello@shedbell.com</a></li>
+      </ul>
+      <p>© 2026 Josua Sievers</p>
+    </div>
+  </footer>
+
+  <script src="/assets/copy.js" defer></script>
+</body>
+</html>

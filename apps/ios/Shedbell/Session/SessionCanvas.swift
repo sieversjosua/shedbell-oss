@@ -1,0 +1,170 @@
+import SwiftUI
+import UIKit
+
+/// UIKit host for the session: video, touch input, local zoom, and the hidden keyboard input.
+final class SessionCanvasView: UIView {
+    let video = VideoLayerView()
+    let keyInput = KeyInputView()
+    let passkeyQR = PasskeyQRDetector()
+    /// Holds the video and takes the touches: this view minus what the shed keyboard covers. Moved
+    /// here, in the keyboard's own animation, because SwiftUI's keyboard safe area jumps: it counts
+    /// the accessory bar until the keyboard has left, then corrects itself without animating.
+    private let stage = UIView()
+    private(set) lazy var input = InputController(canvas: stage, video: video)
+    /// How far the shed keyboard reaches into this view.
+    var onKeyboardOverlap: @MainActor (CGFloat) -> Void = { _ in }
+
+    /// Top of the shed keyboard in window coordinates, nil while it's away.
+    private var keyboardTop: CGFloat?
+    private var reportedOverlap: CGFloat = 0
+
+    init() {
+        super.init(frame: .zero)
+        backgroundColor = .black
+        clipsToBounds = true
+        stage.clipsToBounds = true
+        stage.isMultipleTouchEnabled = true
+        // VoiceOver passes touches through, so the trackpad keeps working.
+        video.isAccessibilityElement = true
+        video.accessibilityLabel = "Shed window"
+        video.accessibilityTraits = .allowsDirectInteraction
+        video.accessibilityIdentifier = "sessionCanvas"
+        stage.addSubview(video)
+        addSubview(stage)
+        // Draws nothing; a real (tiny) frame keeps it in the accessibility tree.
+        keyInput.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        addSubview(keyInput)
+        _ = input
+        let detector = passkeyQR
+        video.onFrameShown = { detector.offer($0) }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(keyboardWillChangeFrame(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let visible = keyboardTop.map { min(max($0 - convert(CGPoint.zero, to: nil).y, 0), bounds.height) } ?? bounds.height
+        stage.frame = CGRect(x: 0, y: 0, width: bounds.width, height: visible)
+        // The video carries the zoom transform, so set bounds/center rather than frame.
+        let size = stage.bounds.size
+        if video.bounds.size != size {
+            video.bounds = CGRect(origin: .zero, size: size)
+            video.center = CGPoint(x: stage.bounds.midX, y: stage.bounds.midY)
+            input.boundsDidChange()
+        }
+        let overlap = bounds.height - visible
+        if overlap != reportedOverlap {
+            reportedOverlap = overlap
+            onKeyboardOverlap(overlap)
+        }
+    }
+
+    /// The answer field's keyboard stays with SwiftUI (see `SessionView`).
+    @objc private func keyboardWillChangeFrame(_ notification: Notification) {
+        guard keyInput.isFirstResponder || keyboardTop != nil, let window,
+              let info = notification.userInfo,
+              let end = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+        else { return }
+        keyboardTop = end.intersects(window.bounds) ? end.minY : nil
+        setNeedsLayout()
+        let duration = info[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+        let curve = info[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt ?? 7
+        UIView.animate(
+            withDuration: duration, delay: 0,
+            options: [.beginFromCurrentState, UIView.AnimationOptions(rawValue: curve << 16)]
+        ) { self.layoutIfNeeded() }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { input.stop() }
+    }
+}
+
+struct SessionCanvas: UIViewRepresentable {
+    let playout: PlayoutBuffer?
+    /// What the keyboard's login button offers.
+    let loginOffer: LoginFill.Offer?
+    let onLogin: @MainActor () -> Void
+    @Binding var keyboardActive: Bool
+    /// Bump to animate the zoom back to fit.
+    let resetZoomToken: Int
+    let onInput: @MainActor (InputEvent) -> Void
+    let onFirstFrame: @MainActor () -> Void
+    let onZoomChange: @MainActor (Bool) -> Void
+    let onKeyboardOverlap: @MainActor (CGFloat) -> Void
+    let onPasskeyLink: @MainActor (URL?) -> Void
+    var diagnostics: Diagnostics?
+
+    final class Coordinator {
+        var resetZoomToken = 0
+        var keyboardActive = false
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> SessionCanvasView {
+        context.coordinator.resetZoomToken = resetZoomToken
+        return SessionCanvasView()
+    }
+
+    func updateUIView(_ view: SessionCanvasView, context: Context) {
+        view.video.source = playout
+        view.video.onFirstFrame = onFirstFrame
+        view.passkeyQR.onChange = onPasskeyLink
+        if let diagnostics, let playout {
+            view.video.onFrameTiming = { frame, showMs in
+                MainActor.assumeIsolated {
+                    diagnostics.record(frame, showMs: showMs, playoutDelay: playout.currentDelay)
+                }
+            }
+        }
+        view.input.send = onInput
+        view.input.onZoomChange = { zoomed in
+            // Reported from inside gesture/layout callbacks; defer the SwiftUI state change.
+            DispatchQueue.main.async { MainActor.assumeIsolated { onZoomChange(zoomed) } }
+        }
+
+        view.onKeyboardOverlap = { overlap in
+            // Reported from layout; defer the SwiftUI state change.
+            DispatchQueue.main.async { MainActor.assumeIsolated { onKeyboardOverlap(overlap) } }
+        }
+
+        let onInput = onInput
+        view.keyInput.onText = { onInput(.text($0)) }
+        view.keyInput.onPaste = { onInput(.paste($0)) }
+        view.keyInput.onKey = { onInput(.key($0)) }
+        view.keyInput.onLogin = onLogin
+        view.keyInput.loginOffer = loginOffer
+        let keyboard = $keyboardActive
+        view.keyInput.onFocusChange = { focused in
+            DispatchQueue.main.async {
+                if keyboard.wrappedValue != focused { keyboard.wrappedValue = focused }
+            }
+        }
+
+        // On change only: the keyboard leaves before `keyboardActive` hears of it, and an update in
+        // that gap must not call it back.
+        if keyboardActive != context.coordinator.keyboardActive {
+            context.coordinator.keyboardActive = keyboardActive
+            if keyboardActive {
+                _ = view.keyInput.becomeFirstResponder()
+            } else if view.keyInput.isFirstResponder {
+                _ = view.keyInput.resignFirstResponder()
+            }
+        }
+
+        if resetZoomToken != context.coordinator.resetZoomToken {
+            context.coordinator.resetZoomToken = resetZoomToken
+            view.input.resetZoom(animated: true)
+        }
+    }
+
+    static func dismantleUIView(_ view: SessionCanvasView, coordinator: Coordinator) {
+        view.input.stop()
+    }
+}

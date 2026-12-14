@@ -1,0 +1,72 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Shedbell latency source</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1d22; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// Renders a timestamp barcode across the vertical middle of the window every frame, plus moving
+// content so the encoder sees realistic change. Layout contract with viewer.html:
+// 34 equal-width blocks spanning the full width: [white][32 data bits, MSB first][black].
+// Data = (ms & 0xffffff) << 8 | checksum.
+const BLOCKS = 34;
+const BAND_HEIGHT = 160;
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const lines = Array.from({ length: 60 }, (_, i) =>
+  `${String(i).padStart(2, '0')}  Sign in to GitHub — Username or email address — Password — Forgot password?`);
+
+function checksum(ts24) {
+  return (((ts24 & 0xff) + 3 * ((ts24 >> 8) & 0xff) + 7 * (ts24 >> 16)) & 0xff) ^ 0x5a;
+}
+
+function resize() {
+  const dpr = devicePixelRatio;
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener('resize', resize);
+resize();
+
+function draw(t) {
+  const w = innerWidth, h = innerHeight;
+  ctx.fillStyle = '#1b1d22';
+  ctx.fillRect(0, 0, w, h);
+
+  // Scrolling text and a bouncing box stand in for real page content.
+  ctx.fillStyle = '#c9d1d9';
+  ctx.font = '15px ui-monospace, Menlo, monospace';
+  const scroll = (t / 20) % 22;
+  for (let i = 0; i < lines.length; i++) {
+    ctx.fillText(lines[(i + Math.floor(t / 440)) % lines.length], 24, 30 + i * 22 - scroll);
+  }
+  const x = (Math.sin(t / 700) * 0.5 + 0.5) * (w - 120);
+  ctx.fillStyle = '#e8a33d';
+  ctx.fillRect(x, h * 0.18, 120, 120);
+
+  const ms = Math.round(performance.timeOrigin + performance.now());
+  const ts24 = ms & 0xffffff;
+  const value = ((ts24 << 8) | checksum(ts24)) >>> 0;
+  const y = Math.round(h / 2 - BAND_HEIGHT / 2);
+  const bw = w / BLOCKS;
+  for (let i = 0; i < BLOCKS; i++) {
+    let on;
+    if (i === 0) on = true;
+    else if (i === BLOCKS - 1) on = false;
+    else on = ((value >>> (31 - (i - 1))) & 1) === 1;
+    ctx.fillStyle = on ? '#ffffff' : '#000000';
+    ctx.fillRect(Math.floor(i * bw), y, Math.ceil(bw), BAND_HEIGHT);
+  }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>

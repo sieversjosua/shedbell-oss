@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <!-- Shedbell mark (variant B): lean-to shed with a notification dot cut into its high corner. -->
+  <path d="M18 50 L68 34 L68 80 L18 80 Z" fill="currentColor" stroke="currentColor" stroke-width="8" stroke-linejoin="round"/>
+  <circle cx="72" cy="27" r="10.5" fill="currentColor"/>
+</svg>

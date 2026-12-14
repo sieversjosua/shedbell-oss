@@ -1,0 +1,14 @@
+target/
+build/
+*.xcodeproj/
+dist/
+*.dmg
+.DS_Store
+.env
+.env.*
+.dev.vars
+.wrangler/
+node_modules/
+*.p8
+*.p12
+*.mobileprovision

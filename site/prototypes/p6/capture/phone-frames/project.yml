@@ -1,0 +1,32 @@
+name: P6Capture
+options:
+  bundleIdPrefix: com.shedbell.p6
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    CODE_SIGNING_ALLOWED: NO
+targets:
+  Host:
+    type: application
+    platform: iOS
+    sources: [Host]
+    info:
+      path: Host/Info.plist
+      properties:
+        UILaunchScreen: {}
+  P6UITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [P6UITests]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: Host
+schemes:
+  P6UITests:
+    build:
+      targets: {Host: all, P6UITests: all}
+    test:
+      targets: [P6UITests]

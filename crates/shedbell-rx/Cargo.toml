@@ -1,0 +1,15 @@
+[package]
+name = "shedbell-rx"
+description = "Receive side of a Shedbell session, compiled into the iOS app as a static library."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "shedbell_rx"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+str0m.workspace = true
+serde_json.workspace = true
+libc = "0.2.190"

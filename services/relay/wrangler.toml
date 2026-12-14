@@ -1,0 +1,22 @@
+# Shedbell push relay. Deploy steps: README.md. Secrets (never in this file):
+#   APNS_KEY_P8, APNS_KEY_ID, APNS_TEAM_ID, HANDLE_KEY
+name = "shedbell-relay"
+main = "src/index.ts"
+compatibility_date = "2026-10-01"
+workers_dev = false
+
+routes = [{ pattern = "push.shedbell.com", custom_domain = true }]
+
+[vars]
+APNS_TOPIC = "com.shedbell.app"
+
+[observability]
+enabled = true
+
+[[durable_objects.bindings]]
+name = "RATE_LIMITER"
+class_name = "RateLimiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RateLimiter"]

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Device login · Nimbus</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='10' fill='%233352d1'/%3E%3Cpath fill='%23fff' d='M14.5 28a5.5 5.5 0 0 1-.6-11 7.5 7.5 0 0 1 14.3 1.6A4.8 4.8 0 0 1 27.2 28z'/%3E%3C/svg%3E">
+<style>
+  /* Mirrors apps/ios/Shedbell/Demo/DemoRenderer.swift (Nimbus, .confirm and .code). Page y minus 40 = top here. */
+  :root {
+    --ink:#1f2429; --secondary:#59636e; --tertiary:#8c949e; --border:#d1d9e0; --bg:#f6f8fa;
+    --accent:#3352d1; --accent-hover:#2942b3; --selection:#b5d6ff;
+  }
+  html,body{margin:0;height:100%;background:var(--bg);}
+  body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Helvetica,Arial,sans-serif;color:var(--ink);-webkit-font-smoothing:antialiased;overflow:hidden;}
+  .page{position:relative;width:480px;height:660px;margin:0 auto;}
+  .abs{position:absolute;}
+  .logo{left:220px;top:4px;width:40px;height:40px;border-radius:10px;background:var(--accent);display:grid;place-items:center;}
+  .logo svg{width:22px;height:22px;display:block}
+  .title{left:20px;top:64px;width:440px;height:30px;text-align:center;font-size:22px;font-weight:600;line-height:30px;}
+  .sub{left:20px;top:98px;width:440px;height:20px;text-align:center;font-size:14px;line-height:20px;color:var(--secondary);}
+  .card{left:60px;top:140px;width:360px;height:148px;background:#fff;border:1px solid var(--border);border-radius:12px;box-sizing:border-box;}
+  .row{left:84px;width:312px;height:18px;font-size:13px;line-height:18px;display:flex;justify-content:space-between;}
+  .row span{color:var(--secondary)}
+  .row b{font-weight:500}
+  .rule{left:84px;width:312px;height:0;border-top:.5px solid rgba(209,217,224,.6);}
+  .btn{height:38px;border-radius:7px;box-sizing:border-box;font-size:14px;font-weight:600;text-align:center;display:flex;align-items:center;justify-content:center;gap:8px;overflow:hidden;}
+  .btn.secondary{left:60px;top:312px;width:172px;background:#fff;border:1px solid var(--border);color:var(--ink);}
+  .btn.primary{background:var(--accent);color:#fff;}
+  .btn.hover{background:var(--accent-hover);}
+  .btn.pressed{box-shadow:inset 0 0 0 40px rgba(0,0,0,.12);}
+  .btn svg{width:13px;height:13px;display:block;flex:none}
+  #allow{left:248px;top:312px;width:172px;}
+  .code{left:60px;top:140px;width:360px;height:76px;background:#fff;border:1px solid var(--border);border-radius:10px;box-sizing:border-box;display:grid;place-items:center;}
+  .code span{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:30px;font-weight:600;letter-spacing:4px;padding:0 2px 0 6px;border-radius:3px;}
+  #copy{left:60px;top:232px;width:360px;}
+  .fine{left:60px;top:282px;width:360px;height:16px;text-align:center;font-size:11px;line-height:16px;color:var(--tertiary);}
+  [hidden]{display:none !important;}
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="abs logo"><svg viewBox="0 0 22 22" fill="#fff"><path d="M6.2 17.5a4.2 4.2 0 0 1-.5-8.4 5.8 5.8 0 0 1 11 1.3 3.6 3.6 0 0 1-.6 7.1z"/></svg></div>
+  <!-- state: confirm, confirm-pressed -->
+  <div id="confirm">
+    <div class="abs title">Allow this device to sign in?</div>
+    <div class="abs sub">Signed in to Nimbus as alex@example.com</div>
+    <div class="abs card"></div>
+    <div class="abs row" style="top:169px"><span>Device</span><b>Codex CLI on MacBook Pro</b></div>
+    <div class="abs rule" style="top:196px"></div>
+    <div class="abs row" style="top:205px"><span>Location</span><b>Near Berlin, Germany</b></div>
+    <div class="abs rule" style="top:232px"></div>
+    <div class="abs row" style="top:241px"><span>Requested</span><b>Just now</b></div>
+    <div class="abs btn secondary">Deny</div>
+    <div class="abs btn primary" id="allow">Allow</div>
+  </div>
+  <!-- state: code, code-pressed, copied -->
+  <div id="codepage" hidden>
+    <div class="abs title">Your one-time code</div>
+    <div class="abs sub">Enter it in your terminal to finish signing in.</div>
+    <div class="abs code"><span>K7QM-4TXD</span></div>
+    <div class="abs btn primary" id="copy"></div>
+    <div class="abs fine">Expires in 10 minutes. Only enter it on a device you trust.</div>
+  </div>
+</div>
+<script>
+  // State is driven from outside: ?s=confirm|confirm-pressed|code|code-pressed|copied, or polled from /__state (serve.py).
+  const COPY = '<svg viewBox="0 0 13 13" fill="none" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"><rect x="4" y="4" width="7.5" height="7.5" rx="1.5"/><path d="M9 4V2.5A1 1 0 0 0 8 1.5H2.5a1 1 0 0 0-1 1V8a1 1 0 0 0 1 1H4"/></svg>Copy code';
+  const COPIED = '<svg viewBox="0 0 13 13" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 7l3 3 6-7"/></svg>Copied';
+  function apply(s) {
+    const code = s.startsWith('code') || s === 'copied';
+    document.getElementById('confirm').hidden = code;
+    document.getElementById('codepage').hidden = !code;
+    const allow = document.getElementById('allow');
+    allow.classList.toggle('hover', s === 'confirm-pressed');
+    allow.classList.toggle('pressed', s === 'confirm-pressed');
+    const copy = document.getElementById('copy');
+    copy.innerHTML = s === 'copied' ? COPIED : COPY;
+    copy.classList.toggle('hover', s === 'code-pressed' || s === 'copied');
+    copy.classList.toggle('pressed', s === 'code-pressed');
+  }
+  const q = new URLSearchParams(location.search).get('s');
+  apply(q || 'confirm');
+  if (!q) setInterval(() => fetch('/__state', {cache:'no-store'}).then(r => r.text()).then(t => apply(t.trim())).catch(() => {}), 250);
+</script>
+</body>
+</html>

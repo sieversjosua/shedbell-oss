@@ -1,0 +1,12 @@
+{
+  "name": "shedbell-site",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "shots": "python3 -I scripts/shots.py"
+  },
+  "devDependencies": {
+    "wrangler": "^4.151.0"
+  }
+}

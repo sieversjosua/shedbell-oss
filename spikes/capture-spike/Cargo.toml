@@ -1,0 +1,14 @@
+[package]
+name = "capture-spike"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+apple-cf = "0.11"
+axum = "0.8.9"
+screencapturekit = "11.0.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+str0m = { version = "0.24.1", default-features = false, features = ["apple-crypto"] }
+tokio = { version = "1.53.3", features = ["full"] }
+videotoolbox = "0.21.0"

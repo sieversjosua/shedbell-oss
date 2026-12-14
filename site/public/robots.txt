@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://shedbell.com/sitemap.xml

@@ -1,0 +1,18 @@
+# shedbell.com: static site served by Cloudflare Workers static assets (no Worker script, no JS at the edge).
+# The push relay is a separate Worker (`shedbell-relay`, services/relay) on push.shedbell.com; this file never touches it.
+# Deploy steps: README.md.
+name = "shedbell-site"
+compatibility_date = "2026-10-01"
+workers_dev = false
+
+routes = [
+  { pattern = "shedbell.com", custom_domain = true },
+  { pattern = "www.shedbell.com", custom_domain = true },
+]
+
+[assets]
+directory = "./public"
+# /download serves download.html, /privacy serves privacy.html; `/index.html` redirects to `/`.
+html_handling = "auto-trailing-slash"
+# Unknown paths get public/404.html with status 404.
+not_found_handling = "404-page"

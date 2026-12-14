@@ -1,0 +1,74 @@
+# What does iOS tell a password manager about the site, for native fields and for a web view that
+# only says it's on that site? Provider is a stand-in for 1Password's extension: it logs what it
+# gets and hands back a fake login. Beside the real app, under its own bundle id.
+name: AutofillSpike
+options:
+  bundleIdPrefix: com.shedbell.spike
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.10"
+targets:
+  AutofillSpike:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes: ["*.plist"]
+    dependencies:
+      - target: Provider
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Autofill Spike
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+  # For a real iPhone: no fake provider, 1Password is the provider there.
+  AutofillSpikeDevice:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes: ["*.plist"]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.shedbell.spike.device
+    info:
+      path: App/DeviceInfo.plist
+      properties:
+        CFBundleDisplayName: Autofill Spike
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+  Provider:
+    type: app-extension
+    platform: iOS
+    sources: [Provider]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.shedbell.spike.AutofillSpike.Provider
+    entitlements:
+      path: Provider/Provider.entitlements
+      properties:
+        com.apple.developer.authentication-services.autofill-credential-provider: true
+    info:
+      path: Provider/Info.plist
+      properties:
+        CFBundleDisplayName: Spike Provider
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.authentication-services-credential-provider-ui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).CredentialProviderViewController
+          NSExtensionAttributes:
+            ASCredentialProviderExtensionCapabilities:
+              ProvidesPasswords: true
+              ProvidesOneTimeCodes: true
+  AutofillSpikeUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: AutofillSpike
+    info:
+      path: UITests/Info.plist
+      properties: {}

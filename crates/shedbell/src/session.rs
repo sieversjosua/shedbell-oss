@@ -1,0 +1,906 @@
+//! One live session at a time: the phone watches and controls the target window of a request,
+//! and can switch it to another window (or the whole screen) without reconnecting.
+
+use std::collections::HashSet;
+use std::net::IpAddr;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use str0m::bwe::{Bitrate, BweKind};
+use str0m::change::{SdpAnswer, SdpOffer};
+use str0m::format::Codec;
+use str0m::media::{MediaTime, Mid, Pt};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::capture::{self, Capture, CaptureConfig, Frame};
+use crate::input::Injector;
+use crate::protocol::{InputMessage, Request, TargetChoice};
+use crate::stats::Stats;
+use crate::window::{self, Choice, Rect, Source, Target, WindowWatcher};
+
+const FPS: u32 = 60;
+const INITIAL_BITRATE: u64 = 1_500_000;
+const MAX_BITRATE: u64 = 12_000_000;
+const MIN_BITRATE: u64 = 500_000;
+/// Longest side of the encoded video. Phones are ~2600 px tall; more only costs bandwidth.
+const MAX_DIMENSION: f64 = 1920.0;
+/// Windows that appeared or changed this long before a request count as "the agent just opened it".
+const RECENT_BEFORE_REQUEST_MS: u64 = 90_000;
+/// Keep the phone's Wi-Fi radio awake: without downlink traffic it dozes and the next packet waits
+/// up to ~300 ms (measured by Sill). A 1-byte message on the `tick` channel whenever no media went
+/// out for this long keeps round trips flat on static pages.
+const TICK_INTERVAL: Duration = Duration::from_millis(30);
+/// How long an unreachable phone may take to come back before the session ends.
+const ICE_GRACE: Duration = Duration::from_secs(15);
+/// How often to look for popups over the target window, and how long to keep showing them after.
+const POPUP_POLL: Duration = Duration::from_millis(120);
+const POPUP_LINGER: Duration = Duration::from_secs(2);
+/// How often to check which field has focus on the shed (for the phone's password button).
+const FOCUS_POLL: Duration = Duration::from_millis(300);
+/// A field that loses focus is reported only after this long: clicking into a field and the
+/// dropdowns that open on it (autofill lists, password-manager prompts) blur it for a moment.
+const FOCUS_LOSS_AFTER: Duration = Duration::from_millis(1200);
+
+pub struct Sessions {
+    current: Mutex<Option<Active>>,
+    watcher: Arc<WindowWatcher>,
+}
+
+struct Active {
+    request_id: String,
+    stop: oneshot::Sender<()>,
+    control: mpsc::UnboundedSender<Control>,
+}
+
+enum Control {
+    Switch(TargetChoice, oneshot::Sender<Result<(), String>>),
+    /// The shed's clipboard changed to text of this many characters.
+    Clipboard(usize),
+    /// Something the human should know about their input (a refused fill), shown on the phone.
+    Notice(String),
+    /// A login was typed; whether its password went in too (else the phone keeps it ready).
+    Filled { password: bool },
+}
+
+impl Sessions {
+    pub fn new(watcher: Arc<WindowWatcher>) -> Self {
+        Self { current: Mutex::new(None), watcher }
+    }
+
+    /// Starts streaming the request's window to the phone that sent `offer`, replacing any
+    /// running session.
+    pub async fn start(&self, request: &Request, offer: SdpOffer, host: IpAddr) -> Result<SdpAnswer, String> {
+        let (app, title) = (request.app.clone(), request.title.clone());
+        let recent = self.watcher.changed_since(request.created_at.saturating_sub(RECENT_BEFORE_REQUEST_MS));
+        let (source, target) = pick(move || {
+            window::resolve_source(Choice::Hints { app: app.as_deref(), title: title.as_deref(), recent: &recent })
+        })
+        .await?;
+
+        let mut rtc = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_bwe(Some(Bitrate::bps(INITIAL_BITRATE)))
+            .set_stats_interval(Some(Duration::from_secs(1)))
+            .build(Instant::now());
+        let socket = UdpSocket::bind((host, 0)).await.map_err(|e| e.to_string())?;
+        crate::net::mark_interactive_video(&socket);
+        let local = socket.local_addr().map_err(|e| e.to_string())?;
+        rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
+        let answer = rtc.sdp_api().accept_offer(offer).map_err(|e| e.to_string())?;
+
+        let stats = Arc::new(Stats::default());
+        let (frame_tx, frame_rx) = mpsc::unbounded_channel();
+        let source = Arc::new(source);
+        let region = crate::net::flag("app_capture", false).then_some(target.frame);
+        let capture = open_capture(source.clone(), &target, region, stats.clone(), frame_tx.clone()).await?;
+        println!(
+            "[session] {} → \"{}\" ({}) {}x{} pt",
+            request.id, target.title, target.app, target.frame.width, target.frame.height
+        );
+        // Network diagnostics launch system tools and must not delay the SDP answer.
+        tokio::task::spawn_blocking(|| println!("[net] {}", crate::net::describe_link()));
+
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        // "Use copied text" on the phone: a watcher thread, off the media loop, for the session's life.
+        let (alive, announce) = (control_tx.clone(), control_tx.clone());
+        crate::clipboard::watch(
+            move || !alive.is_closed(),
+            move |len| {
+                let _ = announce.send(Control::Clipboard(len));
+            },
+        );
+        let previous = self.lock().replace(Active {
+            request_id: request.id.clone(),
+            stop: stop_tx,
+            control: control_tx,
+        });
+        if let Some(previous) = previous {
+            let _ = previous.stop.send(());
+        }
+        let notices = self.lock().as_ref().map(|a| a.control.clone()).ok_or("session vanished")?;
+        let shown_focus = Arc::new(Mutex::new(None));
+        let overlays = Arc::new(tokio::task::spawn_blocking(window::resident_overlays).await.unwrap_or_default());
+        let peer = Peer {
+            rtc,
+            socket: Arc::new(socket),
+            video: None,
+            input: None,
+            connected: false,
+            awaiting_keyframe: true,
+            epoch: Instant::now(),
+            frame: Arc::new(Mutex::new(target.frame)),
+            input_tx: spawn_injector(notices, shown_focus.clone(), overlays.clone()),
+            stats,
+            capture,
+            frame_tx,
+            target,
+            tick: None,
+            disconnected_at: None,
+            source,
+            region,
+            overlays,
+            popups: Vec::new(),
+            last_popup: None,
+            #[cfg(target_os = "macos")]
+            login_requested: request.login,
+            focus: shown_focus,
+            focus_lost_at: None,
+            ticks: crate::net::flag("tick", true),
+            last_media: Instant::now(),
+        };
+        tokio::spawn(async move {
+            peer.run(frame_rx, stop_rx, control_rx).await;
+            println!("[session] ended");
+        });
+        Ok(answer)
+    }
+
+    /// Points the running session of `request_id` at another window or the whole screen.
+    pub async fn switch(&self, request_id: &str, choice: TargetChoice) -> Result<(), String> {
+        let control = self
+            .lock()
+            .as_ref()
+            .filter(|a| a.request_id == request_id)
+            .map(|a| a.control.clone())
+            .ok_or("no live session for this request")?;
+        let (reply, result) = oneshot::channel();
+        control.send(Control::Switch(choice, reply)).map_err(|_| "session ended")?;
+        result.await.map_err(|_| "session ended".to_string())?
+    }
+
+    /// Ends the session if it belongs to `request_id`.
+    pub fn stop_for(&self, request_id: &str) {
+        let mut current = self.lock();
+        if current.as_ref().is_some_and(|a| a.request_id == request_id) {
+            if let Some(active) = current.take() {
+                let _ = active.stop.send(());
+            }
+        }
+    }
+
+    /// Whether a phone is streaming right now (for `/v1/status`).
+    pub fn is_active(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Active>> {
+        self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Resolves a capture source off the async runtime and raises the window: macOS throttles
+/// covered windows, so a session must not stream one that sits behind others.
+async fn pick(
+    resolve: impl FnOnce() -> Result<(Source, Target), String> + Send + 'static,
+) -> Result<(Source, Target), String> {
+    tokio::task::spawn_blocking(move || {
+        let (source, target) = resolve()?;
+        if matches!(source, Source::Window(_)) {
+            if let Err(e) = window::raise(&target) {
+                println!("[session] could not raise window: {e}");
+            }
+        }
+        Ok((source, target))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Starts capturing `source` at a resolution suited to phones; frames go to `frames`.
+async fn open_capture(
+    source: Arc<Source>,
+    target: &Target,
+    region: Option<Rect>,
+    stats: Arc<Stats>,
+    frames: mpsc::UnboundedSender<Frame>,
+) -> Result<Capture, String> {
+    let shown = region.unwrap_or(target.frame);
+    let scale = window::backing_scale();
+    let longest = shown.width.max(shown.height) * scale;
+    let scale = if longest > MAX_DIMENSION { scale * MAX_DIMENSION / longest } else { scale };
+    let (width, height) = (((shown.width * scale) as u32) & !1, ((shown.height * scale) as u32) & !1);
+    tokio::task::spawn_blocking(move || {
+        let (filter, crop) = source.filter(region)?;
+        let config = CaptureConfig { width, height, fps: FPS, initial_bitrate: INITIAL_BITRATE as i32, crop };
+        capture::start(&filter, &config, stats, frames).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Whether a window moved or resized by more than 2 pt.
+pub fn moved_rect(a: Rect, b: Rect) -> bool {
+    moved(a, b)
+}
+
+fn moved(a: Rect, b: Rect) -> bool {
+    (a.x - b.x).abs() > 2.0 || (a.y - b.y).abs() > 2.0 || (a.width - b.width).abs() > 2.0 || (a.height - b.height).abs() > 2.0
+}
+
+/// A thread that applies input in order; it ends when the session drops its sender.
+fn spawn_injector(
+    notices: mpsc::UnboundedSender<Control>,
+    shown_focus: Arc<Mutex<Option<crate::focus::Focus>>>,
+    overlays: Arc<HashSet<u32>>,
+) -> std::sync::mpsc::Sender<(InputMessage, Target)> {
+    let (tx, rx) = std::sync::mpsc::channel::<(InputMessage, Target)>();
+    std::thread::spawn(move || {
+        let mut injector = Injector::default();
+        let mut focus = FocusGuard::default();
+        for (message, target) in rx {
+            // Never raise a different window to satisfy an approval made against an earlier frame.
+            #[cfg(target_os = "macos")]
+            if let InputMessage::OnePassword { target: approved } = &message {
+                let current = crate::focus::read_window(target.pid, target.window_id, true);
+                if notices.is_closed() {
+                    break;
+                }
+                if !approved.matches(lock(&shown_focus).as_ref(), &current) {
+                    let _ = notices.send(Control::Notice(
+                        "The active page or window changed, or 1Password is unavailable. Check the Mac and try again.".into(),
+                    ));
+                } else if let Err(e) = crate::input::universal_autofill() {
+                    let _ = notices.send(Control::Notice(format!("Couldn’t start 1Password. {e}")));
+                }
+                continue;
+            }
+            if let InputMessage::Login { user, s, #[cfg(target_os = "macos")] target: approved } = &message {
+                if notices.is_closed() { break; }
+                #[cfg(target_os = "macos")]
+                if approved.is_none() {
+                    focus.ensure_front(&target);
+                }
+                match type_login(
+                    &mut injector, &target, &shown_focus, &overlays, user, s,
+                    #[cfg(target_os = "macos")]
+                    approved.as_ref(),
+                ) {
+                    Ok(password) => {
+                        println!("[input] login filled (password {})", if password { "too" } else { "kept for the next step" });
+                        let _ = notices.send(Control::Filled { password });
+                    }
+                    Err(e) => {
+                        println!("[input] login refused: {e}");
+                        let _ = notices.send(Control::Notice(
+                            "Login not filled. Check the website and select the login field again.".into(),
+                        ));
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                message,
+                InputMessage::Pointer { phase: crate::protocol::PointerPhase::Down, .. }
+                    | InputMessage::Key { .. }
+                    | InputMessage::Text { .. }
+                    | InputMessage::Paste { .. }
+                    | InputMessage::Fill { .. }
+            ) {
+                focus.ensure_front(&target);
+            }
+            if let InputMessage::Fill { field, .. } = &message {
+                // Checked right before typing: the page may have moved on since the phone asked.
+                let focused = focused_field(&target, &shown_focus, &overlays);
+                if focused != Some(*field) {
+                    println!("[input] fill refused: wanted {field:?}, focus is on {focused:?}");
+                    let _ = notices.send(Control::Notice(refusal(*field)));
+                    continue;
+                }
+            }
+            if let Err(e) = injector.apply(message, target.frame) {
+                println!("[session] input failed: {e}");
+            }
+        }
+    });
+    tx
+}
+
+/// The kind of field with focus right now. Chrome's own autofill list (and password-manager
+/// prompts) take Accessibility focus while open, but typing still goes to the field under them:
+/// then the field the phone was last shown counts.
+fn focused_field(
+    target: &Target,
+    shown: &Mutex<Option<crate::focus::Focus>>,
+    overlays: &HashSet<u32>,
+) -> Option<crate::focus::Field> {
+    let focused = crate::focus::read(target.pid).field;
+    if focused.is_none() && !window::popups(target, overlays).is_empty() {
+        return lock(shown).as_ref().and_then(|f| f.field);
+    }
+    focused
+}
+
+/// Types a saved login into the focused field: the password into a password field; into a username
+/// field the username, then Tab and the password if Tab lands on a password field. Returns whether
+/// the password went in.
+fn type_login(
+    injector: &mut Injector,
+    target: &Target,
+    shown: &Mutex<Option<crate::focus::Focus>>,
+    overlays: &HashSet<u32>,
+    user: &str,
+    password: &str,
+    #[cfg(target_os = "macos")] approved: Option<&crate::focus::AutofillTarget>,
+) -> Result<bool, String> {
+    use crate::focus::Field;
+    const NEXT_FIELD_WAIT: Duration = Duration::from_millis(600);
+    let text = |s: &str| InputMessage::Text { s: s.to_string() };
+    // A verified browser login may never use the last field underneath a popup.
+    let live_field = || {
+        #[cfg(target_os = "macos")]
+        if let Some(approved) = approved {
+            let current = crate::focus::read_window(target.pid, target.window_id, false);
+            return current.field.filter(|&field| current.allows_login(approved, field));
+        }
+        crate::focus::read(target.pid).field
+    };
+    #[cfg(target_os = "macos")]
+    let first = if let Some(approved) = approved {
+        let expected = if user.is_empty() { Field::Password } else { Field::Text };
+        if !lock(shown).as_ref().is_some_and(|f| f.allows_login(approved, expected)) {
+            return Err("login target changed".into());
+        }
+        live_field().filter(|&field| field == expected)
+    } else {
+        focused_field(target, shown, overlays)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let first = focused_field(target, shown, overlays);
+    match first {
+        Some(Field::Password) => {
+            injector.apply(text(password), target.frame)?;
+            Ok(true)
+        }
+        Some(Field::Text) => {
+            injector.apply(text(user), target.frame)?;
+            let tab = InputMessage::Key { k: crate::protocol::Key::Tab, mods: Vec::new() };
+            injector.apply(tab, target.frame)?;
+            // A two-step login has no password field yet: the phone keeps the password for it.
+            let started = Instant::now();
+            while started.elapsed() < NEXT_FIELD_WAIT {
+                std::thread::sleep(Duration::from_millis(60));
+                if live_field() == Some(Field::Password) {
+                    injector.apply(text(password), target.frame)?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        None => Err("no field has focus".into()),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn refusal(field: crate::focus::Field) -> String {
+    match field {
+        crate::focus::Field::Password => {
+            "Not typed: the field with focus on the shed isn't a password field. Tap the password field first."
+        }
+        crate::focus::Field::Text => "Not typed: no text field has focus on the shed. Tap the username field first.",
+    }
+    .into()
+}
+
+/// Agents keep working while the human fixes things, and another window may come to the front.
+/// Before a click or keystroke, bring the target back and hold the input until it is up, so the
+/// first click isn't eaten as "activate" or lands on the wrong window.
+#[derive(Default)]
+struct FocusGuard {
+    last_check: Option<Instant>,
+    last_raise: Option<Instant>,
+}
+
+impl FocusGuard {
+    const CHECK_EVERY: Duration = Duration::from_millis(500);
+    const RAISE_EVERY: Duration = Duration::from_secs(2);
+    const HOLD_AT_MOST: Duration = Duration::from_millis(600);
+
+    fn ensure_front(&mut self, target: &Target) {
+        if target.window_id == 0 || self.last_check.is_some_and(|t| t.elapsed() < Self::CHECK_EVERY) {
+            return;
+        }
+        self.last_check = Some(Instant::now());
+        if window::is_front(target.window_id) || self.last_raise.is_some_and(|t| t.elapsed() < Self::RAISE_EVERY) {
+            return;
+        }
+        self.last_raise = Some(Instant::now());
+        if let Err(e) = window::raise(target) {
+            println!("[session] could not bring the window back: {e}");
+            return;
+        }
+        let started = Instant::now();
+        while !window::is_front(target.window_id) && started.elapsed() < Self::HOLD_AT_MOST {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+struct Peer {
+    rtc: Rtc,
+    socket: Arc<UdpSocket>,
+    video: Option<(Mid, Pt)>,
+    input: Option<str0m::channel::ChannelId>,
+    connected: bool,
+    /// After (re)connecting or switching windows, drop frames until a keyframe so the decoder
+    /// starts cleanly.
+    awaiting_keyframe: bool,
+    epoch: Instant,
+    /// Where the window currently is; input coordinates map through this.
+    frame: Arc<Mutex<Rect>>,
+    /// Input is injected on its own thread: typing paces itself and must not stall media.
+    input_tx: std::sync::mpsc::Sender<(InputMessage, Target)>,
+    stats: Arc<Stats>,
+    /// The running capture; replacing it stops the old one.
+    capture: Capture,
+    frame_tx: mpsc::UnboundedSender<Frame>,
+    target: Target,
+    /// Keep-awake channel opened by the phone (see TICK_INTERVAL).
+    tick: Option<str0m::channel::ChannelId>,
+    ticks: bool,
+    last_media: Instant,
+    disconnected_at: Option<Instant>,
+    /// What the capture draws from; kept so a popup can widen it without looking for the window
+    /// again, which would raise it and close the popup.
+    source: Arc<Source>,
+    /// Capturing this part of the screen (a popup is up) instead of the bare window.
+    region: Option<Rect>,
+    /// Floating windows that were there all along and are no popups (see `resident_overlays`).
+    overlays: Arc<HashSet<u32>>,
+    /// The popups last seen, kept through POPUP_LINGER.
+    popups: Vec<window::Popup>,
+    last_popup: Option<Instant>,
+    /// What the phone was last told about the focused field; None until told. Shared with the
+    /// input thread, which checks fills against it while a popup hides the field.
+    focus: Arc<Mutex<Option<crate::focus::Focus>>>,
+    #[cfg(target_os = "macos")]
+    login_requested: bool,
+    /// Since when no field has had focus (see FOCUS_LOSS_AFTER).
+    focus_lost_at: Option<Instant>,
+}
+
+impl Peer {
+    async fn run(
+        mut self,
+        mut frames: mpsc::UnboundedReceiver<Frame>,
+        mut stop: oneshot::Receiver<()>,
+        mut control: mpsc::UnboundedReceiver<Control>,
+    ) {
+        let mut buf = vec![0u8; 2000];
+        let mut report = tokio::time::interval(Duration::from_secs(1));
+        let mut tick = tokio::time::interval(TICK_INTERVAL);
+        let mut popups = tokio::time::interval(POPUP_POLL);
+        let mut focus = tokio::time::interval(FOCUS_POLL);
+        focus.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        popups.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let deadline = match self.drain().await {
+                Ok(at) => at,
+                Err(e) => {
+                    println!("[session] {e}");
+                    return;
+                }
+            };
+            let socket = self.socket.clone();
+            tokio::select! {
+                _ = &mut stop => return,
+                Some(message) = control.recv() => match message {
+                    Control::Switch(choice, reply) => {
+                        let _ = reply.send(self.switch(choice, None).await);
+                    }
+                    Control::Clipboard(len) => self.announce_clipboard(len),
+                    Control::Notice(text) => {
+                        self.send_input(&serde_json::json!({ "t": "notice", "text": text }).to_string());
+                    }
+                    Control::Filled { password } => {
+                        self.send_input(&serde_json::json!({ "t": "filled", "password": password }).to_string());
+                    }
+                },
+                Some(frame) = frames.recv() => {
+                    if let Err(e) = self.write(&frame) {
+                        println!("[session] write failed: {e}");
+                        return;
+                    }
+                }
+                received = socket.recv_from(&mut buf) => {
+                    let Ok((n, source)) = received else { continue };
+                    let Ok(contents) = buf[..n].try_into() else { continue };
+                    let input = Input::Receive(
+                        Instant::now(),
+                        Receive { proto: Protocol::Udp, source, destination: self.local(), contents },
+                    );
+                    let _ = self.rtc.handle_input(input);
+                }
+                _ = tick.tick() => self.keep_awake(),
+                _ = popups.tick() => self.follow_popups().await,
+                _ = focus.tick() => self.follow_focus().await,
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
+                }
+                _ = report.tick() => {
+                    if self.disconnected_at.is_some_and(|t| t.elapsed() > ICE_GRACE) {
+                        println!("[session] phone gone");
+                        return;
+                    }
+                    if self.connected {
+                        self.stats.report();
+                    }
+                    self.watch_encoder().await;
+                    // Windows move; keep input mapping in sync without blocking the media loop.
+                    let frame = self.frame.clone();
+                    let id = self.target.window_id;
+                    if id == 0 {
+                        continue; // whole display: its frame doesn't move
+                    }
+                    // A moved or resized window invalidates the capture crop: restart on it.
+                    let current = *frame.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if moved(current, self.target.frame) {
+                        let choice = TargetChoice { window: Some(id), screen: false };
+                        if let Err(e) = self.switch(choice, self.region.map(|_| current)).await {
+                            println!("[session] could not follow the moved window: {e}");
+                        }
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        if let Some(rect) = window::current_frame(id) {
+                            *frame.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = rect;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Captures the part of the screen around the target only while popups are up, so dropdowns,
+    /// autofill lists and system dialogs of any process are visible without paying the screen
+    /// capture's latency all the time.
+    async fn follow_popups(&mut self) {
+        if self.target.window_id == 0 || !self.connected || crate::net::flag("app_capture", false) {
+            return;
+        }
+        let (target, overlays) = (self.target.clone(), self.overlays.clone());
+        let popups = tokio::task::spawn_blocking(move || window::popups(&target, &overlays)).await.unwrap_or_default();
+        if !popups.is_empty() {
+            if self.region.is_none() {
+                println!("[session] popup over target: {:?}", popups.iter().map(|p| (&p.owner, p.frame)).collect::<Vec<_>>());
+            }
+            self.popups = popups;
+            self.last_popup = Some(Instant::now());
+        }
+        let frame = *lock(&self.frame);
+        let lingering = self.last_popup.is_some_and(|t| t.elapsed() < POPUP_LINGER);
+        let want = lingering.then(|| window::region_around(frame, &self.popups));
+        if want != self.region {
+            if let Err(e) = self.show_region(want).await {
+                println!("[session] could not follow popup: {e}");
+            }
+        }
+    }
+
+    /// Widens the capture to `region` or back to the bare window, without touching any window: a
+    /// raise would take focus from the popup and close it.
+    async fn show_region(&mut self, region: Option<Rect>) -> Result<(), String> {
+        let (source, frame) = (self.source.clone(), *lock(&self.frame));
+        let same_size = |r: Option<Rect>| r.is_none_or(|r| !moved(r, frame));
+        if same_size(region) && same_size(self.region) {
+            // Only the content changes, so the running stream can carry on seamlessly.
+            let retarget = self.capture.retarget();
+            let done = tokio::task::spawn_blocking(move || {
+                let (filter, crop) = source.filter(region)?;
+                retarget(&filter, crop)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            match done {
+                Ok(()) => {
+                    self.region = region;
+                    return Ok(());
+                }
+                Err(e) => println!("[session] live retarget failed, restarting capture: {e}"),
+            }
+        }
+        let capture =
+            open_capture(self.source.clone(), &self.target, region, self.stats.clone(), self.frame_tx.clone()).await?;
+        self.capture = capture;
+        self.region = region;
+        self.begin_video();
+        Ok(())
+    }
+
+    /// Tells the phone which kind of field has focus and on which site:
+    /// `{"t":"focus","field":"password","site":"account.mirakl.net"}`, only when it changes.
+    async fn follow_focus(&mut self) {
+        if self.input.is_none() || !self.connected {
+            return;
+        }
+        let (target, overlays) = (self.target.clone(), self.overlays.clone());
+        #[cfg(target_os = "macos")]
+        let login_requested = self.login_requested;
+        let Ok(now) = tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "macos")]
+            let now = crate::focus::read_window(target.pid, target.window_id, login_requested);
+            #[cfg(not(target_os = "macos"))]
+            let now = crate::focus::read(target.pid);
+            // An open dropdown (Chrome's autofill list, a <select>) takes Accessibility focus from
+            // the field it belongs to; the field is still what the human is filling.
+            (now.field.is_some() || window::popups(&target, &overlays).is_empty()).then_some(now)
+        })
+        .await
+        else {
+            return;
+        };
+        let Some(mut now) = now else {
+            self.focus_lost_at = None;
+            return;
+        };
+        let shown = lock(&self.focus).clone();
+        if now.field.is_none() {
+            if shown.as_ref().is_some_and(|f| f.field.is_some()) {
+                let since = *self.focus_lost_at.get_or_insert_with(Instant::now);
+                if since.elapsed() < FOCUS_LOSS_AFTER {
+                    return;
+                }
+            }
+        } else {
+            self.focus_lost_at = None;
+            // The page can be briefly unreadable (a popup is up); it is still the same site.
+            if now.site.is_none() {
+                now.site = shown.and_then(|f| f.site);
+            }
+        }
+        if lock(&self.focus).as_ref() == Some(&now) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let (login_target, one_password) = (now.login_target.as_ref(), now.one_password.as_ref());
+        #[cfg(not(target_os = "macos"))]
+        let (login_target, one_password) = ((), ());
+        let message = serde_json::json!({
+            "t": "focus", "field": now.field, "site": now.site, "loginTarget": login_target, "onePassword": one_password,
+        });
+        if self.send_input(&message.to_string()) {
+            println!("[focus] {:?} on {}", now.field, now.site.as_deref().unwrap_or("-"));
+            *lock(&self.focus) = Some(now);
+        }
+    }
+
+    /// Tells the phone that text was copied on the shed: `{"t":"clipboard","len":N}` on `input`.
+    /// Only the length: the app fetches the text from `/clipboard` when the human taps.
+    fn announce_clipboard(&mut self, len: usize) {
+        if self.send_input(&format!(r#"{{"t":"clipboard","len":{len}}}"#)) {
+            println!("[clipboard] copied text on the shed ({len} chars), told the phone");
+        }
+    }
+
+    /// A message to the phone on the `input` channel; false if it isn't open.
+    fn send_input(&mut self, message: &str) -> bool {
+        let Some(id) = self.input.filter(|_| self.connected) else { return false };
+        self.rtc.channel(id).is_some_and(|mut channel| channel.write(false, message.as_bytes()).is_ok())
+    }
+
+    fn keep_awake(&mut self) {
+        let Some(id) = self.tick.filter(|_| self.connected && self.ticks) else { return };
+        if self.last_media.elapsed() < TICK_INTERVAL {
+            return;
+        }
+        if let Some(mut channel) = self.rtc.channel(id) {
+            let _ = channel.write(true, &[0]);
+        }
+    }
+
+    /// Encoder watchdog, once a second. capture.rs rebuilds an encoder that returns but produces
+    /// nothing; an encode call that never returns can only be escaped by replacing the capture.
+    /// Also refreshes the test hooks (`encode_stall=1` / `encode_hang=1` in ~/.shedbell/flags).
+    async fn watch_encoder(&mut self) {
+        self.stats.simulate_stall.store(crate::net::flag("encode_stall", false), Relaxed);
+        self.stats.simulate_hang.store(crate::net::flag("encode_hang", false), Relaxed);
+        let Some(busy) = self.capture.encoder_hung() else { return };
+        let software = capture::note_hardware_failure(&self.stats);
+        let id = self.target.window_id;
+        let choice = TargetChoice { window: (id != 0).then_some(id), screen: id == 0 };
+        match self.switch(choice, self.region).await {
+            Ok(()) => println!(
+                "[encode] restarted (encode call hung {:.1} s; new capture); {} encoder",
+                busy.as_secs_f64(),
+                if software { "software" } else { "hardware" }
+            ),
+            Err(e) => println!("[encode] restart after hung encode failed: {e}"),
+        }
+    }
+
+    /// Swaps the capture to another window or the whole screen; the WebRTC session stays up and
+    /// the phone's decoder picks up the new size from the next keyframe.
+    async fn switch(&mut self, choice: TargetChoice, region: Option<Rect>) -> Result<(), String> {
+        let (source, target) = pick(move || match (choice.screen, choice.window) {
+            (true, _) => window::resolve_source(Choice::Screen),
+            (false, Some(id)) => window::resolve_source(Choice::Window(id)),
+            (false, None) => Err("choose a window or the screen".into()),
+        })
+        .await?;
+        let source = Arc::new(source);
+        let capture = open_capture(source.clone(), &target, region, self.stats.clone(), self.frame_tx.clone()).await?;
+        println!(
+            "[session] showing \"{}\" ({}){}",
+            target.title,
+            target.app,
+            if region.is_some() { " with its popups" } else { "" }
+        );
+        self.capture = capture;
+        self.source = source;
+        self.region = region;
+        *self.frame.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = target.frame;
+        *lock(&self.focus) = None;
+        self.target = target;
+        self.begin_video();
+        Ok(())
+    }
+
+    fn local(&self) -> std::net::SocketAddr {
+        self.socket.local_addr().expect("bound socket")
+    }
+
+    /// Drains str0m output until it asks to be woken at a deadline.
+    async fn drain(&mut self) -> Result<Instant, String> {
+        loop {
+            match self.rtc.poll_output().map_err(|e| e.to_string())? {
+                Output::Timeout(at) => return Ok(at),
+                Output::Transmit(t) => {
+                    let _ = self.socket.send_to(&t.contents, t.destination).await;
+                }
+                Output::Event(event) => self.on_event(event)?,
+            }
+        }
+    }
+
+    /// The media description and the connection can arrive in either order. A replacement
+    /// capture also needs its own first keyframe, even when the connection stays up.
+    fn begin_video(&mut self) {
+        if self.connected && self.video.is_some() {
+            self.awaiting_keyframe = true;
+            self.stats.force_keyframe.store(true, Relaxed);
+            #[cfg(target_os = "macos")]
+            self.capture.begin_video();
+        }
+    }
+
+    fn on_event(&mut self, event: Event) -> Result<(), String> {
+        let stats = &self.stats;
+        match event {
+            Event::MediaAdded(added) => {
+                let writer = self.rtc.writer(added.mid).ok_or("no writer for mid")?;
+                let pt = writer
+                    .payload_params()
+                    .find(|p| {
+                        let spec = p.spec();
+                        spec.codec == Codec::H264 && spec.format.packetization_mode == Some(1)
+                    })
+                    .map(|p| p.pt())
+                    .ok_or("viewer offered no H.264 packetization-mode=1")?;
+                self.video = Some((added.mid, pt));
+                self.begin_video();
+            }
+            Event::Connected => {
+                println!("[session] phone connected");
+                self.rtc.bwe().set_desired_bitrate(Bitrate::bps(MAX_BITRATE));
+                self.connected = true;
+                self.begin_video();
+            }
+            Event::ChannelOpen(id, label) => {
+                println!("[session] channel open: {label}");
+                match label.as_str() {
+                    "input" => {
+                        self.input = Some(id);
+                        *lock(&self.focus) = None;
+                    }
+                    "tick" => self.tick = Some(id),
+                    _ => {}
+                }
+            }
+            Event::ChannelData(data) if Some(data.id) == self.tick => {}
+            Event::ChannelData(data) if Some(data.id) == self.input => {
+                match serde_json::from_slice::<InputMessage>(&data.data) {
+                    Ok(message) => {
+                        // Never log typed or pasted content: it is often a password or code.
+                        match &message {
+                            InputMessage::Pointer { phase: crate::protocol::PointerPhase::Move, .. } => {}
+                            InputMessage::Pointer { phase, button, .. } => println!("[input] {button:?} {phase:?}"),
+                            InputMessage::Scroll { .. } => {}
+                            InputMessage::Text { s } => println!("[input] typed {} chars", s.chars().count()),
+                            InputMessage::Paste { s } => println!("[input] pasted {} chars", s.chars().count()),
+                            InputMessage::Fill { field, .. } => println!("[input] fill {field:?}"),
+                            InputMessage::Login { .. } => println!("[input] login"),
+                            #[cfg(target_os = "macos")]
+                            InputMessage::OnePassword { .. } => println!("[input] Universal Autofill requested"),
+                            InputMessage::Key { k, .. } => println!("[input] key {k:?}"),
+                        }
+                        // Coordinates are fractions of what the phone sees: a widened region or the window.
+                        let mut target = self.target.clone();
+                        target.frame = self.region.unwrap_or(*lock(&self.frame));
+                        let _ = self.input_tx.send((message, target));
+                    }
+                    Err(e) => println!("[session] bad input message: {e}"),
+                }
+            }
+            Event::ChannelData(data) => {
+                println!("[session] data on unexpected channel {:?} (input={:?})", data.id, self.input);
+            }
+            Event::KeyframeRequest(_) => stats.force_keyframe.store(true, Relaxed),
+            Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
+                // Leave headroom for RTX and RTCP; the floor keeps text readable.
+                let target = (estimate.as_u64() as f64 * 0.85) as u64;
+                stats.target_bitrate.store(target.clamp(MIN_BITRATE, MAX_BITRATE), Relaxed);
+            }
+            Event::MediaEgressStats(s) => {
+                stats.nacks.store(s.nacks, Relaxed);
+                stats.plis.store(s.plis, Relaxed);
+                stats.loss_permille.store(s.loss.map_or(0, |l| (l * 1000.0) as u64), Relaxed);
+                stats.rtt_ms.store(s.rtt.map_or(0, |r| r.as_millis() as u64), Relaxed);
+            }
+            // A Wi-Fi ↔ 5G handover or a relay fallback disconnects briefly; ICE often recovers.
+            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                println!("[session] phone unreachable, waiting up to {}s", ICE_GRACE.as_secs());
+                self.disconnected_at.get_or_insert_with(Instant::now);
+            }
+            Event::IceConnectionStateChange(IceConnectionState::Connected | IceConnectionState::Completed) => {
+                if self.disconnected_at.take().is_some() {
+                    println!("[session] phone back");
+                    self.stats.force_keyframe.store(true, Relaxed);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, frame: &Frame) -> Result<(), String> {
+        let Some((mid, pt)) = self.video else { return Ok(()) };
+        if !self.connected {
+            return Ok(());
+        }
+        if self.awaiting_keyframe {
+            if !frame.keyframe {
+                self.stats.force_keyframe.store(true, Relaxed);
+                return Ok(());
+            }
+            self.awaiting_keyframe = false;
+        }
+        let rtp_time = MediaTime::from_90khz(
+            (frame.captured.saturating_duration_since(self.epoch).as_micros() * 9 / 100) as u64,
+        );
+        let writer = self.rtc.writer(mid).ok_or("writer vanished")?;
+        writer
+            .write(pt, frame.captured, rtp_time, frame.data.clone())
+            .map_err(|e| e.to_string())?;
+        self.stats.sent_frames.fetch_add(1, Relaxed);
+        self.last_media = Instant::now();
+        Ok(())
+    }
+}
