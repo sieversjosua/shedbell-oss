@@ -293,8 +293,15 @@ final class DemoFlowUITests: XCTestCase {
         let password = app.buttons.matching(NSPredicate(format: "label CONTAINS 'AutoFill Password'")).firstMatch
         XCTAssertTrue(password.waitForExistence(timeout: 3))
         XCTAssertEqual(pad.canvas.frame, window)
-        password.tap()
+
+        // Hand focus from the remote keyboard to AutoFill, then cancel and try again.
+        app.buttons["Show keyboard"].tap()
+        pad.keyboardKey("Log in to example.com with a saved login")
         let secret = app.webViews.secureTextFields["Password"]
+        XCTAssertTrue(secret.waitForExistence(timeout: 5))
+        app.buttons["Cancel AutoFill"].tap()
+        XCTAssertTrue(password.waitForExistence(timeout: 3))
+        password.tap()
         XCTAssertTrue(secret.waitForExistence(timeout: 5))
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
         XCTAssertTrue(secret.isHittable)
