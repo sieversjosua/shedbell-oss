@@ -13,15 +13,16 @@ struct DemoPill: View {
         Text("DEMO")
             .font(.caption2.weight(.bold))
             .tracking(0.8)
-            .foregroundStyle(style == .onDark ? Color.black : Color(.systemBackground))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(style == .onDark ? Color.white : Color.primary, in: Capsule())
+            .foregroundStyle(style == .onDark ? Color.white : Color.purple)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(style == .onDark ? AnyShapeStyle(Color.purple.gradient) : AnyShapeStyle(Color.purple.opacity(0.15)),
+                        in: Capsule())
             .accessibilityLabel("Demo")
     }
 }
 
-/// Top of the demo inbox: what's simulated, and the way out.
+/// Top of the demo inbox: what's simulated, and the way out. Sits in its own list section.
 struct DemoBanner: View {
     let leave: () -> Void
 
@@ -38,13 +39,9 @@ struct DemoBanner: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             Button("Leave", action: leave)
-                .font(.footnote.weight(.semibold))
+                .font(.subheadline.weight(.semibold))
                 .buttonStyle(.borderless)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .padding(.vertical, 4)
     }
 }
 

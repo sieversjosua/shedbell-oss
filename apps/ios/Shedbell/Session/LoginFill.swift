@@ -44,11 +44,13 @@ final class LoginFill {
     /// AutoFill fills the whole password at once; typing by hand adds a character at a time.
     private static let autofillMinimumLength = 4
 
+    private let shedName: String
     private let send: (InputEvent) -> Void
     private var autofillObserver: NSObjectProtocol?
     private var passwordLength = 0
 
-    init(send: @escaping (InputEvent) -> Void) {
+    init(shedName: String = "the shed", send: @escaping (InputEvent) -> Void) {
+        self.shedName = shedName
         self.send = send
     }
 
@@ -59,10 +61,12 @@ final class LoginFill {
             cancelPicker()
         }
         self.focus = focus
-        if let held, held.site != focus.site || held.target != focus.loginTarget || held.until < Date() {
+        // A two-step login briefly loses both the field and the site during navigation.
+        // A real field without a matching host must never get the previous site's password.
+        let betweenPages = focus.site == nil && focus.field == nil && focus.loginTarget == nil
+        if let held, held.until <= Date() || (!betweenPages && (held.site != focus.site || held.target != focus.loginTarget)) {
             self.held = nil
         }
-        // No site says nothing: focus goes away for a moment while the next page loads.
         if let codeExpected, codeExpected.until < Date() || focus.site.map({ $0 != codeExpected.site }) == true {
             self.codeExpected = nil
         }
@@ -123,7 +127,10 @@ final class LoginFill {
     func start() {
         switch offer {
         case .typePassword:
-            guard let held else { return updateOffer() }
+            guard let held, held.until > Date() else {
+                self.held = nil
+                return updateOffer()
+            }
             self.held = nil
             sendPassword(held.value)
             expectCode()
@@ -138,10 +145,14 @@ final class LoginFill {
             presentCodeSheet(site: site)
         case nil where focus == nil:
             presentLegacyPicker()
+        case nil where focus?.unreadable == true:
+            present(alert(
+                title: "Can't fill a login here",
+                message: "This browser doesn't show Shedbell its fields, so a saved login can't go in safely. Type it with the keyboard, or quit the browser on \(shedName) and open it from its launcher."))
         case nil:
             present(alert(
-                title: "Tap the field on your Mac first",
-                message: "Tap the username or password field on your Mac, then fill the login."))
+                title: "Tap the field first",
+                message: "Tap the username or password field on \(shedName), then fill the login."))
         }
     }
 
@@ -202,17 +213,18 @@ final class LoginFill {
             onCancel: cancelled))
     }
 
-    /// No site, or no plain host name: two AutoFill fields; picking a saved login fills both and goes
-    /// straight to the Mac.
+    /// Without a host, use native AutoFill fields for the current login step.
     private func presentAlertPicker(site: String?, field: ShedFocus.Field) {
         let alert = LoginSheet(
             title: site.map { "Log in to \($0)" } ?? "Fill a saved login",
-            message: "Pick your saved login. Shedbell types it into the form on your Mac.",
+            message: "Pick your saved login. Shedbell types it into the form on \(shedName).",
             preferredStyle: .alert)
         alert.addAction(cancelAction())
-        alert.addTextField { text in
-            text.textContentType = .username
-            text.placeholder = "Username"
+        if field == .text {
+            alert.addTextField { text in
+                text.textContentType = .username
+                text.placeholder = "Username"
+            }
         }
         alert.addTextField { text in
             text.isSecureTextEntry = true
@@ -243,8 +255,8 @@ final class LoginFill {
         present(alert)
     }
 
-    private func fill(username: String, password: String, into field: ShedFocus.Field, site: String?) {
-        guard !password.isEmpty else { return }
+    func fill(username: String, password: String, into field: ShedFocus.Field, site: String?) {
+        guard !password.isEmpty, focus?.site == site, focus?.field == field else { return }
         switch field {
         case .password:
             sendPassword(password)
@@ -268,13 +280,13 @@ final class LoginFill {
     private func presentLegacyPicker() {
         let alert = alert(
             title: "Fill a password",
-            message: "Pick a saved password. Shedbell types it into the field that has focus on your Mac.")
+            message: "Pick a saved password. Shedbell types it into the field that has focus on \(shedName).")
         alert.addTextField { field in
             field.isSecureTextEntry = true
             field.textContentType = .password
             field.placeholder = "Password"
         }
-        alert.addAction(UIAlertAction(title: "Type on Mac", style: .default) { [weak self, weak alert] _ in
+        alert.addAction(UIAlertAction(title: "Type It", style: .default) { [weak self, weak alert] _ in
             guard let password = alert?.textFields?.first?.text, !password.isEmpty else { return }
             self?.send(.text(password))
         })
@@ -309,7 +321,7 @@ final class LoginFill {
 private final class LoginSheet: UIAlertController {
     /// Taken once, as the first reader finds it.
     lazy var login: (username: String, password: String) = {
-        let login = (username: textFields?.first?.text ?? "", password: textFields?.last?.text ?? "")
+        let login = (username: textFields?.dropLast().first?.text ?? "", password: textFields?.last?.text ?? "")
         textFields?.forEach { $0.text = nil }
         return login
     }()

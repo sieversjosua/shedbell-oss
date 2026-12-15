@@ -11,7 +11,7 @@ final class SessionController: ObservableObject {
         /// Can reconnect.
         case disconnected(String)
         /// The shed answered but can't stream yet (permission missing, screen locked, window gone);
-        /// someone has to fix that on the Mac, then try again.
+        /// someone has to fix that on the shed, then try again.
         case shedNeedsAttention(String)
         /// The request is no longer pending; nothing to reconnect to.
         case ended(String)
@@ -32,7 +32,7 @@ final class SessionController: ObservableObject {
     @Published private(set) var copiedTextLength: Int?
     /// What the login button offers (a login field has focus on the shed), if anything.
     var loginOffer: LoginFill.Offer? { loginFill.offer }
-    private(set) lazy var loginFill = LoginFill { [weak self] in self?.send($0) }
+    private(set) lazy var loginFill = LoginFill(shedName: shed.displayName) { [weak self] in self?.send($0) }
 
     let requestID: String
     /// The shed the request is on: the session, its clipboard and windows, and the outcome go there.
@@ -44,6 +44,13 @@ final class SessionController: ObservableObject {
     /// Bumped per connection attempt; events from older attempts are ignored.
     private var generation = 0
     private var started = false
+    private var viewport: CGSize = .zero
+    /// Drops reconnect on their own; the Reconnect card only shows once these have all failed.
+    private var retries = RetryBudget()
+    private var retryTask: Task<Void, Never>?
+    /// Another device opened a session on this shed: only the human reconnects, not a return to
+    /// the foreground, or the two devices take the stream from each other.
+    private var takenOver = false
     private let log = Logger(subsystem: "com.shedbell.app", category: "session")
 
     init(route: SessionRoute, shed: any ShedService) {
@@ -54,9 +61,18 @@ final class SessionController: ObservableObject {
 
     var key: RequestKey { RequestKey(shed: shed.id, request: requestID) }
 
+    /// Opened from the Machines list rather than by an agent: nothing to answer, only to leave.
+    var isRemote: Bool { request?.isRemote == true }
+
     // MARK: - Lifecycle
 
-    func start() {
+    func start(viewport: CGSize = .zero) {
+        // Keep the latest canvas size for reconnects without interrupting live input. A short
+        // screen needs room for browser chrome and the actions below the password field.
+        if viewport.width > 0, viewport.height > 0 {
+            let scale = max(1, 640 / viewport.height)
+            self.viewport = CGSize(width: (viewport.width * scale).rounded(), height: (viewport.height * scale).rounded())
+        }
         guard !started else { return }
         started = true
         #if DEBUG
@@ -71,16 +87,24 @@ final class SessionController: ObservableObject {
         Task { await refreshRequest() }
     }
 
+    /// A fresh connection, asked for by the human: retries start over.
     func connect() {
+        retries.reset()
+        takenOver = false
+        open(keepingVideo: false)
+    }
+
+    /// `keepingVideo`: an automatic reconnect leaves the last frame up instead of a spinner.
+    private func open(keepingVideo: Bool) {
         if case .ended = phase { return }
         teardown()
         generation += 1
         let attempt = generation
         phase = .connecting
-        hasVideo = false
+        if !keepingVideo { hasVideo = false }
         let playout = PlayoutBuffer()
         self.playout = playout
-        let transport = shed.makeTransport(requestID: requestID)
+        let transport = shed.makeTransport(requestID: requestID, viewport: viewport)
         self.transport = transport
         connectTask = Task { [weak self] in
             await self?.runConnect(attempt: attempt, transport: transport, playout: playout)
@@ -105,7 +129,7 @@ final class SessionController: ObservableObject {
             teardown()
             phase = .disconnected("Paused while Shedbell was in the background.")
         case .active:
-            guard case .disconnected = phase else { return }
+            guard case .disconnected = phase, !takenOver else { return }
             connect()
         default:
             break
@@ -114,7 +138,26 @@ final class SessionController: ObservableObject {
 
     func didShowFirstFrame() {
         hasVideo = true
+        retries.streamUp()
         if phase == .connecting { phase = .live }
+    }
+
+    /// The connection dropped or couldn't be set up: try again quietly, a few times, before
+    /// asking the human.
+    private func connectionLost(_ message: String) {
+        teardown()
+        if case .ended = phase { return }
+        guard let delay = retries.nextDelay() else {
+            phase = .disconnected(message)
+            return
+        }
+        phase = .connecting
+        let attempt = generation
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, attempt == self.generation, self.phase == .connecting else { return }
+            self.open(keepingVideo: true)
+        }
     }
 
     // MARK: - Input
@@ -201,12 +244,11 @@ final class SessionController: ObservableObject {
         } catch ShedError.notFound {
             guard attempt == generation else { return }
             teardown()
-            phase = .ended("This request no longer exists.")
+            phase = .ended(isRemote ? "This remote session has ended." : "This request no longer exists.")
         } catch ShedError.unreachable {
             guard attempt == generation else { return }
-            teardown()
-            // Often this iPhone's Tailscale, not the Mac: say which.
-            phase = .disconnected(await ShedReachability.explain(.unreachable, shedName: shed.displayName))
+            // Often this iPhone's Tailscale, not the shed: say which, if retrying doesn't help.
+            connectionLost(await ShedReachability.explain(.unreachable, shedName: shed.displayName))
             await refreshRequest()
         } catch ShedError.server(422, let message?) {
             guard attempt == generation else { return }
@@ -218,8 +260,7 @@ final class SessionController: ObservableObject {
             guard attempt == generation else { return }
             let detail = (error as? StreamSetupError)?.detail ?? error.localizedDescription
             log.error("connect failed: \(detail, privacy: .public)")
-            teardown()
-            phase = .disconnected(error.localizedDescription)
+            connectionLost(error.localizedDescription)
             await refreshRequest()
         }
     }
@@ -228,6 +269,7 @@ final class SessionController: ObservableObject {
         guard attempt == generation else { return }
         switch event {
         case .connected:
+            retries.streamUp()
             phase = .live
         case .inputReady:
             break
@@ -239,17 +281,33 @@ final class SessionController: ObservableObject {
             loginFill.shedFilled(password: password)
         case .notice(let text):
             actionError = text
+        case .ended(let reason):
+            log.info("shed ended the session: \(reason, privacy: .public)")
+            takenOver = reason == "replaced"
+            sessionEnded()
+        case .disconnected("closed"):
+            // The connection was closed on purpose, not lost: nothing to retry.
+            sessionEnded()
         case .disconnected(let detail):
             log.info("disconnected: \(detail, privacy: .public)")
-            teardown()
-            if case .ended = phase { return }
-            phase = .disconnected(Self.describeDisconnect(detail))
+            connectionLost(Self.describeDisconnect(detail))
             Task { await refreshRequest() }
         }
     }
 
+    /// The shed ended the session on purpose: no quiet retries. The request may be closed too.
+    private func sessionEnded() {
+        generation += 1
+        teardown()
+        if case .ended = phase { return }
+        phase = .disconnected(takenOver ? "Opened on another device." : "The session ended.")
+        Task { await refreshRequest() }
+    }
+
     private func teardown() {
         loginFill.reset()
+        retryTask?.cancel()
+        retryTask = nil
         connectTask?.cancel()
         connectTask = nil
         transport?.close()
@@ -262,6 +320,8 @@ final class SessionController: ObservableObject {
         request = latest
         let message: String? = switch latest.status {
         case .pending, .unknown: nil
+        // Remote sessions close when the phone leaves, or after two idle minutes on the shed.
+        case _ where latest.isRemote: takenOver ? "Opened on another device." : "This remote session has ended."
         case .resolved: "This request was already marked as done."
         case .declined: "This request was already declined."
         case .cancelled: "The agent no longer needs help with this."
@@ -273,8 +333,8 @@ final class SessionController: ObservableObject {
     }
 
     private static func describeDisconnect(_ detail: String) -> String {
-        if detail == "closed" { return "The session ended." }
         if detail.hasPrefix("setup failed") { return "Couldn't set up the connection." }
+        if detail == "connect timeout" { return "The shed answered, but its video stream never arrived." }
         if detail.hasPrefix("bad answer") || detail.hasPrefix("answer rejected") {
             return "The shed's answer didn't match this app."
         }

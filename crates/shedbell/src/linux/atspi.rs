@@ -1,0 +1,430 @@
+//! AT-SPI, Linux's accessibility bus: which field has focus in an app, and an app's browser tabs.
+//!
+//! Focus comes from `state-changed:focused` events, so pages of any size cost the same; a cached
+//! element is checked live before it counts. Chromium joins the bus by itself, but shows only its
+//! bare windows there; its pages come only with `--force-renderer-accessibility=form-controls`, and
+//! nothing on the bus can turn them on later (set by scripts/install-linux.sh for the launchers).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Structure, Value};
+
+use crate::focus::{Field, Focus};
+
+const ROOT: &str = "/org/a11y/atspi/accessible/root";
+const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const FOCUS_EVENT: &str = "object:state-changed:focused";
+/// Replies must not stall a session's poll for long: a busy page answers late.
+const CALL_TIMEOUT: Duration = Duration::from_millis(250);
+/// Steps from a field up to its page, and elements visited when searching a whole app.
+const MAX_DEPTH: usize = 64;
+const MAX_NODES: usize = 3000;
+
+// AtspiRole and AtspiStateType values.
+const ROLE_COMBO_BOX: u32 = 11;
+const ROLE_PAGE_TAB: u32 = 37;
+const ROLE_PASSWORD_TEXT: u32 = 40;
+const ROLE_TEXT: u32 = 61;
+const ROLE_ENTRY: u32 = 79;
+const ROLE_DOCUMENT_WEB: u32 = 95;
+const STATE_EDITABLE: u32 = 7;
+const STATE_FOCUSED: u32 = 12;
+const STATE_SHOWING: u32 = 25;
+/// A field alone on a page is a login step if its label says so.
+const LOGIN_LABELS: [&str; 8] = ["mail", "user", "login", "account", "phone", "benutzer", "anmeld", "konto"];
+
+type Node = (String, OwnedObjectPath);
+
+struct Bus {
+    connection: Connection,
+    alive: Arc<AtomicBool>,
+    /// The element that last gained focus, per app (bus name). None: searched, nothing focused.
+    focused: Arc<Mutex<HashMap<String, Option<OwnedObjectPath>>>>,
+    /// The app of each process, so a poll doesn't walk the registry.
+    apps: Mutex<HashMap<i32, String>>,
+    /// The site of the element last asked about: the walk up to its page is many calls.
+    site: Mutex<Option<(OwnedObjectPath, Option<String>)>>,
+    /// Processes found to show their pages. A process doesn't stop, so this is asked only once.
+    readable: Mutex<HashSet<i32>>,
+}
+
+static BUS: Mutex<Option<Arc<Bus>>> = Mutex::new(None);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Connects now, so focus changes are known before the first session starts.
+pub fn start() {
+    std::thread::spawn(|| {
+        if let Err(e) = bus() {
+            println!("[atspi] unavailable: {e}");
+        }
+    });
+}
+
+fn bus() -> zbus::Result<Arc<Bus>> {
+    let mut current = lock(&BUS);
+    if let Some(bus) = current.as_ref().filter(|b| b.alive.load(Ordering::Relaxed)) {
+        return Ok(bus.clone());
+    }
+    let bus = Arc::new(Bus::connect()?);
+    *current = Some(bus.clone());
+    Ok(bus)
+}
+
+impl Bus {
+    fn connect() -> zbus::Result<Self> {
+        let session = Connection::session()?;
+        let launcher = (Some("org.a11y.Bus"), "/org/a11y/bus");
+        let enabled = ("org.a11y.Status", "IsEnabled", Value::from(true));
+        session.call_method(launcher.0, launcher.1, Some("org.freedesktop.DBus.Properties"), "Set", &enabled)?;
+        let reply = session.call_method(launcher.0, launcher.1, Some("org.a11y.Bus"), "GetAddress", &())?;
+        let address: String = reply.body().deserialize()?;
+        let connection = zbus::blocking::connection::Builder::address(address.as_str())?
+            .method_timeout(CALL_TIMEOUT)
+            .build()?;
+
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.a11y.atspi.Event.Object")?
+            .member("StateChanged")?
+            .build();
+        let events = MessageIterator::for_match_rule(rule, &connection, Some(256))?;
+        let registry = Some("org.a11y.atspi.Registry");
+        let listen = (FOCUS_EVENT, Vec::<String>::new(), "");
+        connection.call_method(registry, "/org/a11y/atspi/registry", Some("org.a11y.atspi.Registry"), "RegisterEvent", &listen)?;
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let focused = Arc::new(Mutex::new(HashMap::new()));
+        let (still_alive, seen) = (alive.clone(), focused.clone());
+        std::thread::Builder::new()
+            .name("atspi-focus".into())
+            .spawn(move || {
+                for message in events {
+                    match message {
+                        Ok(message) => note_focus(&message, &seen),
+                        Err(_) => break,
+                    }
+                }
+                still_alive.store(false, Ordering::Relaxed);
+            })
+            .map_err(|e| zbus::Error::Failure(e.to_string()))?;
+        println!("[atspi] connected");
+        Ok(Self { connection, alive, focused, apps: Mutex::default(), site: Mutex::default(), readable: Mutex::default() })
+    }
+
+    fn call<B, R>(&self, app: &str, path: &str, interface: &str, method: &str, body: &B) -> Option<R>
+    where
+        B: Serialize + DynamicType,
+        R: DeserializeOwned + zbus::zvariant::Type,
+    {
+        let reply = self.connection.call_method(Some(app), path, Some(interface), method, body).ok()?;
+        reply.body().deserialize().ok()
+    }
+
+    fn role(&self, app: &str, path: &str) -> Option<u32> {
+        self.call(app, path, ACCESSIBLE, "GetRole", &())
+    }
+
+    fn has_state(&self, app: &str, path: &str, state: u32) -> Option<bool> {
+        let words: Vec<u32> = self.call(app, path, ACCESSIBLE, "GetState", &())?;
+        Some(words.get((state / 32) as usize).is_some_and(|w| w & (1 << (state % 32)) != 0))
+    }
+
+    fn children(&self, app: &str, path: &str) -> Vec<Node> {
+        self.call(app, path, ACCESSIBLE, "GetChildren", &()).unwrap_or_default()
+    }
+
+    fn property(&self, app: &str, path: &str, name: &str) -> Option<OwnedValue> {
+        self.call(app, path, "org.freedesktop.DBus.Properties", "Get", &(ACCESSIBLE, name))
+    }
+
+    fn parent(&self, app: &str, path: &str) -> Option<OwnedObjectPath> {
+        let parent = self.property(app, path, "Parent")?;
+        let parent = Structure::try_from(parent.try_clone().ok()?).ok()?;
+        match parent.fields().get(1)? {
+            Value::ObjectPath(path) => Some(OwnedObjectPath::from(path.clone())),
+            _ => None,
+        }
+    }
+
+    fn name(&self, app: &str, path: &str) -> Option<String> {
+        String::try_from(self.property(app, path, "Name")?).ok()
+    }
+
+    /// The app of `pid` on the bus, if it joined.
+    fn app_of(&self, pid: i32) -> Option<String> {
+        let owner = |name: &str| -> Option<i32> {
+            let pid: u32 = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID", &name)?;
+            i32::try_from(pid).ok()
+        };
+        let known = lock(&self.apps).get(&pid).cloned();
+        if let Some(name) = known.filter(|n| owner(n) == Some(pid)) {
+            return Some(name);
+        }
+        let name = self.children("org.a11y.atspi.Registry", ROOT).into_iter()
+            .map(|(name, _)| name)
+            .find(|name| owner(name) == Some(pid))?;
+        lock(&self.apps).insert(pid, name.clone());
+        Some(name)
+    }
+
+    /// The focused element of `app`. Only searches when the app never reported focus to us: a field
+    /// may have had it before we started listening.
+    fn focused_in(&self, app: &str) -> Option<OwnedObjectPath> {
+        let known = lock(&self.focused).get(app).cloned();
+        match known {
+            Some(path) => path.filter(|p| self.has_state(app, p, STATE_FOCUSED) == Some(true)),
+            None => {
+                let found = self.search_focused(app);
+                lock(&self.focused).entry(app.to_string()).or_insert_with(|| found.clone());
+                found
+            }
+        }
+    }
+
+    fn search_focused(&self, app: &str) -> Option<OwnedObjectPath> {
+        let mut stack = vec![(OwnedObjectPath::try_from(ROOT).ok()?, 0)];
+        let mut visited = 0;
+        while let Some((path, depth)) = stack.pop() {
+            visited += 1;
+            if visited > MAX_NODES {
+                return None;
+            }
+            if self.has_state(app, &path, STATE_FOCUSED) == Some(true) {
+                return Some(path);
+            }
+            if depth < MAX_DEPTH {
+                stack.extend(self.children(app, &path).into_iter().map(|(_, child)| (child, depth + 1)));
+            }
+        }
+        None
+    }
+
+    /// Whether a web page is anywhere in `app`.
+    fn has_page(&self, app: &str) -> bool {
+        let Ok(root) = OwnedObjectPath::try_from(ROOT) else { return false };
+        let mut stack = vec![(root, 0)];
+        let mut visited = 0;
+        while let Some((path, depth)) = stack.pop() {
+            visited += 1;
+            if visited > MAX_NODES {
+                return false;
+            }
+            if self.role(app, &path) == Some(ROLE_DOCUMENT_WEB) {
+                return true;
+            }
+            if depth < MAX_DEPTH {
+                stack.extend(self.children(app, &path).into_iter().map(|(_, child)| (child, depth + 1)));
+            }
+        }
+        false
+    }
+
+    /// Host of the page around `path`: the nearest web document's URI.
+    fn site(&self, app: &str, path: &OwnedObjectPath) -> Option<String> {
+        if let Some((_, site)) = lock(&self.site).as_ref().filter(|(known, _)| known == path) {
+            return site.clone();
+        }
+        let mut node = path.clone();
+        let mut site = None;
+        for _ in 0..MAX_DEPTH {
+            if self.role(app, &node) == Some(ROLE_DOCUMENT_WEB) {
+                let uri: Option<String> = self.call(app, &node, "org.a11y.atspi.Document", "GetAttributeValue", &"URI");
+                site = uri.and_then(|uri| crate::net::web_host(&uri));
+                break;
+            }
+            let Some(parent) = self.parent(app, &node) else { break };
+            node = parent;
+        }
+        *lock(&self.site) = Some((path.clone(), site.clone()));
+        site
+    }
+}
+
+/// Keeps the element a `focused` event names. Losing focus needs no bookkeeping: the live state
+/// check in `focused_in` covers it.
+fn note_focus(message: &zbus::Message, focused: &Mutex<HashMap<String, Option<OwnedObjectPath>>>) {
+    let header = message.header();
+    let (Some(app), Some(path)) = (header.sender(), header.path()) else { return };
+    let body = message.body();
+    let Ok(event) = body.deserialize::<Structure<'_>>() else { return };
+    let fields = event.fields();
+    if !matches!(fields.first(), Some(Value::Str(kind)) if kind.as_str() == "focused")
+        || !matches!(fields.get(1), Some(Value::I32(1)))
+    {
+        return;
+    }
+    lock(focused).insert(app.to_string(), Some(OwnedObjectPath::from(path.clone())));
+}
+
+/// Password text is a password field whatever its other states; anything else must be editable.
+fn field_of(role: u32, editable: bool) -> Option<Field> {
+    match role {
+        ROLE_PASSWORD_TEXT => Some(Field::Password),
+        ROLE_ENTRY | ROLE_TEXT | ROLE_COMBO_BOX if editable => Some(Field::Text),
+        _ => None,
+    }
+}
+
+/// The field with keyboard focus in the app `pid`, and its page. Empty if the app isn't on the bus.
+pub fn focus(pid: i32) -> Focus {
+    let read = || -> Option<Focus> {
+        let bus = bus().ok()?;
+        let app = bus.app_of(pid)?;
+        let path = bus.focused_in(&app)?;
+        let role = bus.role(&app, &path)?;
+        let editable = bus.has_state(&app, &path, STATE_EDITABLE)?;
+        let field = field_of(role, editable)?;
+        Some(Focus { field: Some(field), site: bus.site(&app, &path), unreadable: false })
+    };
+    read().unwrap_or_default()
+}
+
+/// Of a page's visible fields in order: the username before a password field, else the password
+/// field, else a lone field labelled like a login. None on pages that aren't logins.
+fn login_field(fields: &[(u32, String)]) -> Option<usize> {
+    let password = fields.iter().position(|(role, _)| *role == ROLE_PASSWORD_TEXT);
+    match password {
+        Some(0) => Some(0),
+        Some(at) => Some(at - 1),
+        None => fields.iter().position(|(_, name)| {
+            let name = name.to_lowercase();
+            LOGIN_LABELS.iter().any(|label| name.contains(label))
+        }),
+    }
+}
+
+/// Puts focus on the login field of the page in front, so the phone can offer the saved login
+/// without a tap on the shed first. Returns whether it did.
+pub fn focus_login_field(pid: i32) -> bool {
+    let run = || -> Option<()> {
+        let bus = bus().ok()?;
+        let app = bus.app_of(pid)?;
+        let mut stack = vec![(OwnedObjectPath::try_from(ROOT).ok()?, false, 0)];
+        let mut visited = 0;
+        let mut found: Vec<(OwnedObjectPath, u32, String)> = Vec::new();
+        while let Some((path, in_page, depth)) = stack.pop() {
+            visited += 1;
+            if visited > MAX_NODES {
+                break;
+            }
+            let role = bus.role(&app, &path)?;
+            let page = role == ROLE_DOCUMENT_WEB;
+            if page && bus.has_state(&app, &path, STATE_SHOWING) != Some(true) {
+                continue; // a background tab
+            }
+            if in_page && matches!(role, ROLE_ENTRY | ROLE_PASSWORD_TEXT) {
+                if bus.has_state(&app, &path, STATE_SHOWING) == Some(true) {
+                    let name = bus.name(&app, &path).unwrap_or_default();
+                    found.push((path, role, name));
+                }
+                continue;
+            }
+            if depth < MAX_DEPTH {
+                let children = bus.children(&app, &path);
+                stack.extend(children.into_iter().rev().map(|(_, child)| (child, in_page || page, depth + 1)));
+            }
+        }
+        let kinds: Vec<(u32, String)> = found.iter().map(|(_, role, name)| (*role, name.clone())).collect();
+        let (path, _, _) = found.get(login_field(&kinds)?)?;
+        let done: bool = bus.call(&app, path, "org.a11y.atspi.Component", "GrabFocus", &())?;
+        done.then_some(())
+    };
+    run().is_some()
+}
+
+/// Whether the browser `pid` shows its pages on the accessibility bus (Chromium does only with its
+/// flag). Being on the bus isn't enough: without the flag it is there with nothing but its windows.
+pub fn readable(pid: i32) -> bool {
+    let Ok(bus) = bus() else { return false };
+    if lock(&bus.readable).contains(&pid) {
+        return true;
+    }
+    let found = bus.app_of(pid).is_some_and(|app| bus.has_page(&app));
+    if found {
+        lock(&bus.readable).insert(pid);
+    }
+    found
+}
+
+pub fn connected() -> bool {
+    bus().is_ok()
+}
+
+/// Selects the tab of app `pid` whose title contains `title` (the newest, if several do). Browsers
+/// keep many pages in one window and only the active one's title is on the window.
+pub fn select_tab(pid: i32, title: &str) -> bool {
+    let select = || -> Option<String> {
+        let bus = bus().ok()?;
+        let app = bus.app_of(pid)?;
+        let wanted = title.to_lowercase();
+        let mut stack = vec![(OwnedObjectPath::try_from(ROOT).ok()?, 0)];
+        let mut visited = 0;
+        let mut pick = None;
+        while let Some((path, depth)) = stack.pop() {
+            visited += 1;
+            if visited > MAX_NODES {
+                break;
+            }
+            match bus.role(&app, &path) {
+                // Page content is large and holds no browser tabs.
+                Some(ROLE_DOCUMENT_WEB) | None => continue,
+                Some(ROLE_PAGE_TAB) => {
+                    if let Some(name) = bus.name(&app, &path).filter(|n| n.to_lowercase().contains(&wanted)) {
+                        // Children are pushed in order, so the stack yields the rightmost tab first.
+                        pick.get_or_insert((path, name));
+                    }
+                    continue;
+                }
+                Some(_) => {}
+            }
+            if depth < MAX_DEPTH {
+                stack.extend(bus.children(&app, &path).into_iter().map(|(_, child)| (child, depth + 1)));
+            }
+        }
+        let (path, name) = pick?;
+        let done: bool = bus.call(&app, &path, "org.a11y.atspi.Action", "DoAction", &0_i32)?;
+        done.then_some(name)
+    };
+    match select() {
+        Some(name) => {
+            println!("[window] selected tab \"{}\" for title {title:?}", name.chars().take(60).collect::<String>());
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_fields_are_the_username_then_the_password() {
+        let entry = |name: &str| (ROLE_ENTRY, name.to_string());
+        let password = (ROLE_PASSWORD_TEXT, "Password".to_string());
+        assert_eq!(login_field(&[entry("Search"), entry("Email"), password.clone()]), Some(1));
+        assert_eq!(login_field(&[password.clone(), entry("Code")]), Some(0));
+        assert_eq!(login_field(&[entry("Search"), entry("E-Mail-Adresse")]), Some(1));
+        assert_eq!(login_field(&[entry("Search")]), None);
+    }
+
+    #[test]
+    fn only_editable_elements_are_text_fields() {
+        assert_eq!(field_of(ROLE_PASSWORD_TEXT, false), Some(Field::Password));
+        assert_eq!(field_of(ROLE_ENTRY, true), Some(Field::Text));
+        assert_eq!(field_of(ROLE_COMBO_BOX, true), Some(Field::Text));
+        // A <select> is a combo box too, and a focused paragraph is text: neither takes a login.
+        assert_eq!(field_of(ROLE_COMBO_BOX, false), None);
+        assert_eq!(field_of(ROLE_TEXT, false), None);
+        assert_eq!(field_of(ROLE_DOCUMENT_WEB, true), None);
+    }
+}

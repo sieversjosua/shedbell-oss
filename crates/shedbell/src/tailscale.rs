@@ -111,48 +111,62 @@ impl Tailscale {
 
     async fn probe(&self) -> Result<Node, Probe> {
         let cli = cli().ok_or_else(|| Probe::Down("Tailscale is not installed".into()))?;
-        let output = run(cli, &["status", "--json"]).await.map_err(Probe::Unclear)?;
-        let status: Value = serde_json::from_str(&output)
-            .map_err(|e| Probe::Unclear(format!("tailscale status: {e}")))?;
-        match status["BackendState"].as_str().unwrap_or_default() {
-            "Running" => {}
-            "NeedsLogin" => return Err(Probe::Down("Tailscale is not logged in".into())),
-            "Stopped" | "NoState" => return Err(Probe::Down("Tailscale is not connected".into())),
-            other => {
-                return Err(Probe::Down(format!(
-                    "Tailscale is {}",
-                    if other.is_empty() {
-                        "unavailable"
-                    } else {
-                        other
-                    }
-                )));
-            }
-        }
-        let ip = status["Self"]["TailscaleIPs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter_map(|s| s.parse::<IpAddr>().ok())
-            .find(IpAddr::is_ipv4)
-            .ok_or_else(|| Probe::Down("Tailscale has no IPv4 address yet".into()))?;
-        let host = status["Self"]["DNSName"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_end_matches('.')
-            .to_string();
-        let user_id = status["Self"]["UserID"].to_string();
-        let owner_login = status["User"][&user_id]["LoginName"]
-            .as_str()
-            .ok_or_else(|| Probe::Unclear("tailscale status: no owner login".into()))?
-            .to_string();
-        Ok(Node {
-            ip,
-            host,
-            owner_login,
-        })
+        probe_at(cli).await
     }
+}
+
+/// Reads this machine's node from `cli status --json`.
+async fn probe_at(cli: &str) -> Result<Node, Probe> {
+    let output = run(cli, &["status", "--json"]).await.map_err(Probe::Unclear)?;
+    let status: Value = serde_json::from_str(&output).map_err(|e| {
+        // Say what Tailscale printed instead: a JSON error alone hid the GUI-mode failure.
+        let said = output.lines().map(str::trim).find(|l| !l.is_empty());
+        Probe::Unclear(match said {
+            Some(line) => format!("tailscale status gave no status: {}", line.chars().take(160).collect::<String>()),
+            None => format!("tailscale status gave no status: {e}"),
+        })
+    })?;
+    match status["BackendState"].as_str().unwrap_or_default() {
+        "Running" => {}
+        "NeedsLogin" => return Err(Probe::Down("Tailscale is not logged in".into())),
+        "Stopped" | "NoState" => return Err(Probe::Down("Tailscale is not connected".into())),
+        other => {
+            return Err(Probe::Down(format!(
+                "Tailscale is {}",
+                if other.is_empty() {
+                    "unavailable"
+                } else {
+                    other
+                }
+            )));
+        }
+    }
+    let ip = status["Self"]["TailscaleIPs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|s| s.parse::<IpAddr>().ok())
+        .find(IpAddr::is_ipv4)
+        .ok_or_else(|| Probe::Down("Tailscale has no IPv4 address yet".into()))?;
+    let host = status["Self"]["DNSName"]
+        .as_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_string();
+    let user_id = status["Self"]["UserID"].to_string();
+    let owner_login = status["User"][&user_id]["LoginName"]
+        .as_str()
+        .ok_or_else(|| Probe::Unclear("tailscale status: no owner login".into()))?
+        .to_string();
+    Ok(Node {
+        ip,
+        host,
+        owner_login,
+    })
+}
+
+impl Tailscale {
 
     pub fn node(&self) -> Option<Node> {
         self.node
@@ -226,7 +240,17 @@ fn cli() -> Option<&'static str> {
 const CLI_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn run(cli: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(cli).args(args).kill_on_drop(true).output();
+    // The macOS app binary acts as the CLI only when it sees a terminal-ish environment (`TERM`,
+    // `SHLVL`) or this override. The daemon runs under the Mac app with neither, and since
+    // Tailscale 1.104.5 the binary then tries to start its GUI, prints "The Tailscale GUI failed
+    // to start" and exits 0: the daemon never learned its tailnet address and the phone couldn't
+    // reach it, while pushes still went out. Harmless for the Linux CLI.
+    let output = Command::new(cli)
+        .args(args)
+        .env("TAILSCALE_BE_CLI", "1")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
     let out = tokio::time::timeout(CLI_TIMEOUT, output)
         .await
         .map_err(|_| format!("`tailscale {}` didn't answer within {}s", args.join(" "), CLI_TIMEOUT.as_secs()))?
@@ -235,4 +259,42 @@ async fn run(cli: &str, args: &[&str]) -> Result<String, String> {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Mimics the macOS app binary since Tailscale 1.104.5: without a terminal-ish environment or
+    /// `TAILSCALE_BE_CLI` it tries to start the GUI and exits 0 with no status. The daemon runs
+    /// under the Mac app, which has no `TERM`/`SHLVL`, so the fake looks only at the override.
+    fn fake_tailscale(dir: &std::path::Path) -> String {
+        let path = dir.join("tailscale");
+        let status = r#"{"BackendState":"Running","Self":{"TailscaleIPs":["100.101.102.103","fd7a::1"],"DNSName":"mac.tail.ts.net.","UserID":7},"User":{"7":{"LoginName":"owner@github"}}}"#;
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nif [ \"$TAILSCALE_BE_CLI\" != 1 ]; then echo 'The Tailscale GUI failed to start: (Tailscale.CLIError error 3.)'; exit 0; fi\ncat <<'JSON'\n{status}\nJSON\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn probe_forces_cli_mode_of_the_mac_app_binary() {
+        let dir = std::env::temp_dir().join(format!("shedbell-ts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = fake_tailscale(&dir);
+        let node = probe_at(&cli).await.map_err(|e| match e {
+            Probe::Down(e) | Probe::Unclear(e) => e,
+        });
+        std::fs::remove_dir_all(&dir).ok();
+        let node = node.expect("probe should read the node");
+        assert_eq!(node.ip, "100.101.102.103".parse::<IpAddr>().unwrap());
+        assert_eq!(node.host, "mac.tail.ts.net");
+        assert_eq!(node.owner_login, "owner@github");
+    }
 }

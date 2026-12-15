@@ -3,11 +3,13 @@ import Foundation
 
 /// Simulator screenshots of several sheds, debug builds only. `-mockSheds YES` pairs a Mac mini
 /// and a MacBook Pro (in memory; the real list is untouched), each with a pending request and some
-/// history; `-mockShedOffline YES` adds a Mac Studio that never answers. Combine with
+/// history; `-mockShedOffline YES` adds a Mac Studio that never answers; `-mockShedsQuiet YES`
+/// leaves both with nothing pending or recent (the empty inbox). Combine with
 /// `-openRequest <id>` (e.g. `r_gone`, which no shed knows) or `-openSettings YES`.
 enum MockSheds {
     static let enabled = UserDefaults.standard.bool(forKey: "mockSheds")
     private static let offline = UserDefaults.standard.bool(forKey: "mockShedOffline")
+    private static let quiet = UserDefaults.standard.bool(forKey: "mockShedsQuiet")
 
     static var paired: [PairedShed] {
         let base = Date(timeIntervalSinceNow: -86_400 * 30)
@@ -31,6 +33,7 @@ enum MockSheds {
 
     private static func requests(for host: String) -> [HelpRequest]? {
         let now = Date()
+        if quiet, host != "mac-studio.tail4c2e.ts.net" { return [] }
         switch host {
         case "mac-mini.tail4c2e.ts.net":
             return [
@@ -97,7 +100,12 @@ private final class MockShed: ShedService, @unchecked Sendable {
     func windows(requestID: String) async throws -> [ShedWindow] { [] }
     func setTarget(requestID: String, windowID: UInt32?) async throws {}
 
-    @MainActor func makeTransport(requestID: String) -> SessionTransport { NoTransport() }
+    func startRemote(device: String) async throws -> HelpRequest {
+        _ = try await answer()
+        return HelpRequest(id: "r_mock_remote", kind: .remote, status: .pending, reason: "Remote session", app: "Screen", agent: device)
+    }
+
+    @MainActor func makeTransport(requestID: String, viewport: CGSize) -> SessionTransport { NoTransport() }
 }
 
 /// Mock sheds don't stream.

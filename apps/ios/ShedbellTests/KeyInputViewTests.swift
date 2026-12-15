@@ -16,6 +16,38 @@ final class KeyInputViewTests: XCTestCase {
         view.onText = { [unowned self] in texts.append($0) }
     }
 
+    func testCanvasDefersFocusAndCancelsSupersededKeyboardRequests() async throws {
+        let window = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first)
+        let input = try XCTUnwrap(view)
+        window.addSubview(input)
+        defer { input.removeFromSuperview() }
+        let canvas = SessionCanvas.Coordinator()
+        var changes: [Bool] = []
+        input.onFocusChange = { changes.append($0) }
+
+        canvas.setKeyboardActive(true, for: input)
+        XCTAssertFalse(input.isFirstResponder, "Taking focus during updateUIView re-enters SwiftUI")
+        canvas.setKeyboardActive(false, for: input)
+        await nextMainTurn()
+        XCTAssertEqual(changes, [], "A cancelled request must not flash the keyboard")
+
+        canvas.setKeyboardActive(true, for: input)
+        await nextMainTurn()
+        XCTAssertTrue(input.isFirstResponder)
+        canvas.setKeyboardActive(false, for: input)
+        XCTAssertTrue(input.isFirstResponder)
+        await nextMainTurn()
+        XCTAssertFalse(input.isFirstResponder)
+        XCTAssertEqual(changes, [true, false])
+    }
+
+    private func nextMainTurn() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
     func testDraggingSendsOneArrowPerStep() {
         let step = KeyInputView.cursorStep
         view.beginFloatingCursor(at: .zero)

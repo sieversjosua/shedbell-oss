@@ -94,7 +94,11 @@ final class DemoShed: ShedService, @unchecked Sendable {
             "The demo has just this one window. With your Mac, you can switch to any window or the whole screen.")
     }
 
-    @MainActor func makeTransport(requestID: String) -> SessionTransport {
+    func startRemote(device: String) async throws -> HelpRequest {
+        throw Limitation(errorDescription: "Remote sessions need a real shed. Pair your Mac to connect to its screen.")
+    }
+
+    @MainActor func makeTransport(requestID: String, viewport: CGSize) -> SessionTransport {
         DemoTransport(shed: self, requestID: requestID)
     }
 

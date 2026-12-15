@@ -3,6 +3,7 @@
 
 use std::error::Error;
 use std::io::Read;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -13,6 +14,26 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::stats::Stats;
 use crate::window::{Filter, Rect};
+
+/// wf-recorder can't make a keyframe on demand and emits one a second. A viewer that needs one (just
+/// connected, or lost a frame) gets the group since the last keyframe at once instead of waiting,
+/// at most this often.
+const REPLAY_EVERY: Duration = Duration::from_millis(500);
+/// Replaying more than this at once would itself choke the link: the next keyframe is close enough.
+const REPLAY_MAX_BYTES: usize = 400 * 1024;
+/// Seconds between keyframes. Each one is a visible pulse in the sharpness of static text and costs
+/// more than a second of static page, and viewers needing one get a replay.
+const KEYFRAME_SECONDS: u32 = 2;
+/// Bitrate that static pages never reach and scrolling makes good use of, as multiples of the
+/// session's initial rate: `average`, `peak`.
+const BITRATE_AVERAGE: i32 = 2;
+const BITRATE_PEAK: i32 = 3;
+/// A frame reaches the pipe in one go: this long without more means it is complete.
+const FRAME_QUIET_MS: i32 = 1;
+/// ffmpeg writes long frames in pieces of this many bytes or multiples: an exact multiple isn't an end.
+const WRITE_BLOCK: usize = 4096;
+/// Replayed frames get timestamps this far apart, ending now: distinct, and all before the next live one.
+const REPLAY_SPACING: Duration = Duration::from_millis(1);
 
 pub struct Frame {
     pub data: Arc<[u8]>,
@@ -29,9 +50,7 @@ pub struct CaptureConfig {
 }
 
 pub fn recorder() -> Option<PathBuf> {
-    let local = crate::push::config_dir()
-        .parent()?
-        .join(".local/share/shedbell/deps/usr/bin/wf-recorder");
+    let local = crate::push::home_dir().join(".local/share/shedbell/deps/usr/bin/wf-recorder");
     [PathBuf::from("/usr/bin/wf-recorder"), local]
         .into_iter()
         .find(|p| p.is_file())
@@ -76,6 +95,15 @@ pub fn start(
     stats: Arc<Stats>,
     frames: UnboundedSender<Frame>,
 ) -> Result<Capture, Box<dyn Error + Send + Sync>> {
+    match crate::window::wake_displays() {
+        Ok(true) => {
+            println!("[capture] display was asleep; woke it");
+            // The monitor needs a moment to come back before Hyprland renders frames again.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("[capture] cannot wake the display: {e}"),
+    }
     if !stats.software_encoder.load(Relaxed) {
         match start_encoder(filter, config, stats.clone(), frames.clone(), false) {
             Ok(capture) => return Ok(capture),
@@ -133,13 +161,15 @@ fn start_encoder(
     ]);
     let width = config.width.max(2);
     let height = config.height.max(2);
+    let keyint = config.fps * KEYFRAME_SECONDS;
+    let (average, peak) = (config.initial_bitrate * BITRATE_AVERAGE, config.initial_bitrate * BITRATE_PEAK);
     if software {
         let params = format!(
             "aud=1:repeat-headers=1:keyint={}:min-keyint={}:scenecut=0:bframes=0:vbv-maxrate={}:vbv-bufsize={}",
-            config.fps,
-            config.fps,
-            config.initial_bitrate / 1000,
-            config.initial_bitrate / 1000
+            keyint,
+            keyint,
+            peak / 1000,
+            peak / 1000
         );
         command.args([
             "-c",
@@ -182,15 +212,15 @@ fn start_encoder(
             "-p",
             "async_depth=1",
             "-p",
-            &format!("g={}", config.fps),
+            &format!("g={keyint}"),
             "-p",
             "rc_mode=VBR",
             "-p",
-            &format!("b={}", config.initial_bitrate),
+            &format!("b={average}"),
             "-p",
-            &format!("maxrate={}", config.initial_bitrate),
+            &format!("maxrate={peak}"),
             "-p",
-            &format!("bufsize={}", config.initial_bitrate),
+            &format!("bufsize={peak}"),
         ]);
     }
     let mut child = command
@@ -209,10 +239,44 @@ fn start_encoder(
     let heartbeat = last_frame_ms.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     let reader = std::thread::spawn(move || {
+        let fd = stdout.as_raw_fd();
         let mut ready = Some(ready_tx);
         let mut parser = AccessUnits::default();
         let mut chunk = [0_u8; 32768];
+        let mut group: Vec<Arc<[u8]>> = Vec::new();
+        let mut last_replay: Option<Instant> = None;
+        let mut deliver = |data: Vec<u8>| -> bool {
+            let captured = Instant::now();
+            let keyframe = nal_positions(&data).any(|(_, kind)| kind == 5);
+            heartbeat.store(epoch.elapsed().as_millis() as u64, Relaxed);
+            stats.record_frame(data.len(), keyframe, 0, 0);
+            let data: Arc<[u8]> = data.into();
+            if keyframe {
+                group.clear();
+            }
+            group.push(data.clone());
+            let replay = stats.force_keyframe.swap(false, Relaxed)
+                && last_replay.is_none_or(|t| t.elapsed() >= REPLAY_EVERY)
+                && group.iter().map(|f| f.len()).sum::<usize>() <= REPLAY_MAX_BYTES;
+            let sent = if replay {
+                last_replay = Some(Instant::now());
+                replayed(&group, captured).all(|frame| frames.send(frame).is_ok())
+            } else {
+                frames.send(Frame { data, keyframe, captured }).is_ok()
+            };
+            if let Some(ready) = ready.take() {
+                let _ = ready.send(());
+            }
+            sent
+        };
         loop {
+            // The next frame's delimiter would prove this one complete, 16 ms late at 60 fps.
+            if parser.complete() && !readable(fd, FRAME_QUIET_MS) {
+                if !deliver(std::mem::take(&mut parser.bytes)) {
+                    return;
+                }
+                continue;
+            }
             let n = match stdout.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => n,
@@ -228,22 +292,8 @@ fn start_encoder(
                 break;
             }
             while let Some(data) = parser.next() {
-                let captured = Instant::now();
-                let keyframe = nal_positions(&data).any(|(_, kind)| kind == 5);
-                heartbeat.store(epoch.elapsed().as_millis() as u64, Relaxed);
-                stats.record_frame(data.len(), keyframe, 0, 0);
-                if frames
-                    .send(Frame {
-                        data: data.into(),
-                        keyframe,
-                        captured,
-                    })
-                    .is_err()
-                {
+                if !deliver(data) {
                     return;
-                }
-                if let Some(ready) = ready.take() {
-                    let _ = ready.send(());
                 }
             }
         }
@@ -263,6 +313,23 @@ fn start_encoder(
         config.fps
     );
     Ok(capture)
+}
+
+/// Whether `fd` has data within `timeout_ms`.
+fn readable(fd: RawFd, timeout_ms: i32) -> bool {
+    let mut pipe = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd for the duration of the call.
+    unsafe { libc::poll(&raw mut pipe, 1, timeout_ms) != 0 }
+}
+
+/// `group` as frames ending at `now`; only its first is a keyframe.
+fn replayed(group: &[Arc<[u8]>], now: Instant) -> impl Iterator<Item = Frame> + '_ {
+    let last = group.len().saturating_sub(1);
+    group.iter().enumerate().map(move |(i, data)| Frame {
+        data: data.clone(),
+        keyframe: i == 0,
+        captured: now.checked_sub(REPLAY_SPACING * (last - i) as u32).unwrap_or(now),
+    })
 }
 
 pub fn note_hardware_failure(stats: &Stats) -> bool {
@@ -285,6 +352,13 @@ impl AccessUnits {
             .nth(1)?
             .0;
         Some(self.bytes.drain(..boundary).collect())
+    }
+
+    /// Whether the buffer holds one delimited frame with a slice, and isn't cut at a write boundary.
+    fn complete(&self) -> bool {
+        self.bytes.len() % WRITE_BLOCK != 0
+            && nal_positions(&self.bytes).next().is_some_and(|(at, kind)| at == 0 && kind == 9)
+            && nal_positions(&self.bytes).any(|(_, kind)| matches!(kind, 1 | 5))
     }
 }
 
@@ -315,6 +389,30 @@ fn nal_positions(bytes: &[u8]) -> impl Iterator<Item = (usize, u8)> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_is_complete_with_delimiter_and_slice() {
+        let mut parser = AccessUnits::default();
+        parser.bytes = vec![0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 7, 42];
+        assert!(!parser.complete());
+        parser.bytes.extend_from_slice(&[0, 0, 1, 5, 99, 1]);
+        assert!(parser.complete());
+        parser.bytes = vec![0, 0, 1, 5, 99, 1];
+        assert!(!parser.complete(), "the rest of a frame, without its delimiter");
+        parser.bytes = [[0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 5].as_slice(), &[7; 4086]].concat();
+        assert!(!parser.complete(), "ends exactly on a write block");
+    }
+
+    #[test]
+    fn replay_starts_on_the_keyframe_with_rising_timestamps() {
+        let group: Vec<Arc<[u8]>> = vec![Arc::from([1_u8]), Arc::from([2_u8]), Arc::from([3_u8])];
+        let now = Instant::now();
+        let frames: Vec<Frame> = replayed(&group, now).collect();
+        assert_eq!(frames.iter().map(|f| f.keyframe).collect::<Vec<_>>(), [true, false, false]);
+        assert_eq!(frames.iter().map(|f| f.data[0]).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(frames[0].captured < frames[1].captured && frames[1].captured < frames[2].captured);
+        assert_eq!(frames[2].captured, now);
+    }
 
     #[test]
     fn pipe_boundaries_do_not_split_slices_or_drop_parameter_sets() {

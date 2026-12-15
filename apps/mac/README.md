@@ -1,6 +1,6 @@
 # Shedbell for macOS
 
-SwiftUI menu-bar app (macOS 14+) around the Rust core in `crates/shedbell`. Bundle id `com.shedbell.mac`.
+SwiftUI menu-bar app (macOS 15+) around the Rust core in `crates/shedbell`. Bundle id `com.shedbell.mac`.
 
 - `Contents/MacOS/Shedbell`: the menu-bar app. Runs the daemon as a child process and keeps it alive
   (restart with backoff, stale-daemon takeover via `~/.shedbell/daemon.pid`). Because the daemon is a
@@ -8,6 +8,9 @@ SwiftUI menu-bar app (macOS 14+) around the Rust core in `crates/shedbell`. Bund
 - `Contents/Helpers/shedbell`: the Rust binary (daemon, MCP server, CLI). Agents run
   `/Applications/Shedbell.app/Contents/Helpers/shedbell mcp`.
 - Daemon log: `~/.shedbell/daemon.log` (rotated at 5 MB).
+
+Use the menu bar to open a session on another Mac or Linux host on your tailnet.
+The Mac viewer uses the same Rust receive library as the iPhone app.
 
 ## Build
 

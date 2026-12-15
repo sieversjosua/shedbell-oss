@@ -41,15 +41,13 @@ struct SessionLocatorView: View {
                     model.closeSession()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 34, height: 34)
-                        .background(.white.opacity(0.14), in: Circle())
                 }
+                .buttonStyle(RoundChromeButtonStyle())
                 .accessibilityLabel("Back to inbox")
                 Spacer()
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 8)
         }
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)

@@ -7,7 +7,7 @@ import SwiftUI
 final class AppModel: ObservableObject {
     @Published private(set) var status: ShedStatus?
     @Published private(set) var daemonReachable = false
-    @Published private(set) var pending: [HelpRequest] = []
+    @Published private(set) var pending: [LocalRequest] = []
     @Published private(set) var pairing: Pairing?
     @Published private(set) var agents: [AgentKind: AgentStatus] = [:]
     @Published private(set) var agentBusy: AgentKind?
@@ -135,7 +135,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func cancel(_ request: HelpRequest) {
+    func cancel(_ request: LocalRequest) {
         Task {
             try? await api.cancel(request.id)
             await poll()
@@ -159,7 +159,7 @@ final class AppModel: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    func age(of request: HelpRequest) -> String {
+    func age(of request: LocalRequest) -> String {
         let seconds = max(0, Int(now.timeIntervalSince(request.created)))
         switch seconds {
         case ..<60: return "just now"

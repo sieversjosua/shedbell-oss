@@ -7,6 +7,8 @@ use core_graphics::event::{
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::protocol::{Button, InputMessage, Key, Modifier, PointerPhase, ScrollPhase};
@@ -21,6 +23,9 @@ const SCROLL_PHASE_FIELD: u32 = 99; // kCGScrollWheelEventScrollPhase
 const MOMENTUM_PHASE_FIELD: u32 = 123; // kCGScrollWheelEventMomentumPhase
 /// macOS virtual key code for V.
 const KEY_V: u16 = 9;
+/// Character → virtual key code on the shed's keyboard layout, read once at startup by
+/// [`init_keyboard_layout`]. A layout switch on the shed needs a daemon restart.
+static LAYOUT_KEYCODES: OnceLock<HashMap<char, u16>> = OnceLock::new();
 /// Presses closer than this in time and space count as a double (triple) click.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 const MULTI_CLICK_DISTANCE: f64 = 6.0;
@@ -244,8 +249,20 @@ fn source() -> Result<CGEventSource, String> {
     CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|()| "event source".into())
 }
 
-/// macOS virtual key codes (ANSI layout; these keys are layout-independent).
+/// macOS virtual key code for a key. Character keys follow the shed's keyboard layout, so ⌘Z is
+/// ⌘Z on a German QWERTZ shed too (whose ANSI "z" position types "y").
 fn keycode(key: Key) -> u16 {
+    if let Key::Char(c) = key
+        && let Some(&code) = LAYOUT_KEYCODES.get().and_then(|map| map.get(&c))
+    {
+        return code;
+    }
+    ansi_keycode(key)
+}
+
+/// macOS virtual key codes on the ANSI (US) layout. Named and function keys are the same on every
+/// layout; for character keys this is the fallback when the shed's layout has no key for them.
+fn ansi_keycode(key: Key) -> u16 {
     match key {
         Key::Enter => 36,
         Key::Tab => 48,
@@ -255,7 +272,188 @@ fn keycode(key: Key) -> u16 {
         Key::Right => 124,
         Key::Down => 125,
         Key::Up => 126,
-        Key::A => 0,
-        Key::C => 8,
+        Key::Space => 49,
+        Key::Delete => 117,
+        Key::Home => 115,
+        Key::End => 119,
+        Key::PageUp => 116,
+        Key::PageDown => 121,
+        Key::F(n) => match n {
+            1 => 122,
+            2 => 120,
+            3 => 99,
+            4 => 118,
+            5 => 96,
+            6 => 97,
+            7 => 98,
+            8 => 100,
+            9 => 101,
+            10 => 109,
+            11 => 103,
+            _ => 111, // 12: `Key::parse` accepts f1..f12 only.
+        },
+        Key::Char(c) => match c {
+            'a' => 0,
+            's' => 1,
+            'd' => 2,
+            'f' => 3,
+            'h' => 4,
+            'g' => 5,
+            'z' => 6,
+            'x' => 7,
+            'c' => 8,
+            'v' => 9,
+            'b' => 11,
+            'q' => 12,
+            'w' => 13,
+            'e' => 14,
+            'r' => 15,
+            'y' => 16,
+            't' => 17,
+            '1' => 18,
+            '2' => 19,
+            '3' => 20,
+            '4' => 21,
+            '6' => 22,
+            '5' => 23,
+            '=' => 24,
+            '9' => 25,
+            '7' => 26,
+            '-' => 27,
+            '8' => 28,
+            '0' => 29,
+            ']' => 30,
+            'o' => 31,
+            'u' => 32,
+            '[' => 33,
+            'i' => 34,
+            'p' => 35,
+            'l' => 37,
+            'j' => 38,
+            '\'' => 39,
+            'k' => 40,
+            ';' => 41,
+            '\\' => 42,
+            ',' => 43,
+            '/' => 44,
+            'n' => 45,
+            'm' => 46,
+            '.' => 47,
+            '`' => 50,
+            // `Key::parse` accepts nothing else.
+            _ => 49,
+        },
+    }
+}
+
+/// Reads which key types which character on the shed's current keyboard layout (Text Input Sources
+/// and `UCKeyTranslate`, no modifiers). Call once at startup on the main thread: on macOS 14+ the TIS
+/// calls crash anywhere else. Without it (or for characters the layout has no plain key for),
+/// character keys use the ANSI key codes. A layout switch takes effect after a daemon restart.
+pub fn init_keyboard_layout() {
+    // SAFETY: plain query of the calling thread.
+    if unsafe { libc::pthread_main_np() } != 1 {
+        eprintln!("[input] keyboard layout not read (not on the main thread); shortcuts use US key positions");
+        return;
+    }
+    match read_layout_keycodes() {
+        Some(map) => {
+            let _ = LAYOUT_KEYCODES.set(map);
+        }
+        None => eprintln!("[input] keyboard layout unreadable; shortcuts use US key positions"),
+    }
+}
+
+fn read_layout_keycodes() -> Option<HashMap<char, u16>> {
+    use core_foundation::base::{CFRelease, CFTypeRef};
+    use core_foundation::data::{CFDataGetBytePtr, CFDataRef};
+    use core_foundation::string::CFStringRef;
+    use std::ffi::c_void;
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
+        fn TISCopyCurrentKeyboardLayoutInputSource() -> CFTypeRef;
+        fn TISGetInputSourceProperty(source: CFTypeRef, key: CFStringRef) -> *const c_void;
+        fn LMGetKbdType() -> u8;
+        #[allow(clippy::too_many_arguments)]
+        fn UCKeyTranslate(
+            layout: *const c_void,
+            key_code: u16,
+            key_action: u16,
+            modifier_key_state: u32,
+            keyboard_type: u32,
+            options: u32,
+            dead_key_state: *mut u32,
+            max_length: usize,
+            actual_length: *mut usize,
+            chars: *mut u16,
+        ) -> i32;
+    }
+    const KEY_ACTION_DISPLAY: u16 = 3; // kUCKeyActionDisplay
+    const NO_DEAD_KEYS: u32 = 1; // kUCKeyTranslateNoDeadKeysMask
+
+    // SAFETY: main thread (checked by the caller). The source is released below; the layout data
+    // is owned by it (get rule) and only read while the source is alive.
+    unsafe {
+        let source = TISCopyCurrentKeyboardLayoutInputSource();
+        if source.is_null() {
+            return None;
+        }
+        let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) as CFDataRef;
+        let layout = if data.is_null() { std::ptr::null() } else { CFDataGetBytePtr(data) };
+        let mut map = HashMap::new();
+        if !layout.is_null() {
+            let keyboard_type = u32::from(LMGetKbdType());
+            // Lower codes first, so the main keys win over the keypad's digits and . / - =.
+            for code in 0..128u16 {
+                let (mut dead, mut len, mut chars) = (0u32, 0usize, [0u16; 4]);
+                let status = UCKeyTranslate(
+                    layout.cast(), code, KEY_ACTION_DISPLAY, 0, keyboard_type, NO_DEAD_KEYS,
+                    &mut dead, chars.len(), &mut len, chars.as_mut_ptr(),
+                );
+                if status != 0 || len != 1 {
+                    continue;
+                }
+                if let Some(c) = char::from_u32(u32::from(chars[0])).filter(char::is_ascii_graphic) {
+                    map.entry(c.to_ascii_lowercase()).or_insert(code);
+                }
+            }
+        }
+        CFRelease(source);
+        (!map.is_empty()).then_some(map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ansi_fallback_covers_every_accepted_key() {
+        let chars = ('a'..='z').chain('0'..='9').chain(crate::protocol::PUNCTUATION_KEYS.chars());
+        let mut seen = HashMap::new();
+        for c in chars {
+            let key = Key::parse(&c.to_string()).expect("accepted key");
+            let code = ansi_keycode(key);
+            assert_ne!(code, 49, "{c:?} fell through to the default");
+            assert_eq!(seen.insert(code, c), None, "{c:?} shares key code {code}");
+        }
+        assert_eq!(seen.len(), 26 + 10 + 11);
+    }
+
+    #[test]
+    fn ansi_keycodes() {
+        assert_eq!(ansi_keycode(Key::Char('a')), 0);
+        assert_eq!(ansi_keycode(Key::Char('c')), 8);
+        assert_eq!(ansi_keycode(Key::Char('z')), 6);
+        assert_eq!(ansi_keycode(Key::Char('y')), 16);
+        assert_eq!(ansi_keycode(Key::Char('/')), 44);
+        assert_eq!(ansi_keycode(Key::Char('`')), 50);
+        assert_eq!(ansi_keycode(Key::Char('\\')), 42);
+        assert_eq!(ansi_keycode(Key::F(1)), 122);
+        assert_eq!(ansi_keycode(Key::F(5)), 96);
+        assert_eq!(ansi_keycode(Key::F(12)), 111);
+        assert_eq!(ansi_keycode(Key::Enter), 36);
     }
 }

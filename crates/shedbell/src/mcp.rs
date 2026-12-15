@@ -8,9 +8,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
-use crate::protocol::{Request, Status};
+use crate::protocol::{Request, Status, now_ms};
 
-const DAEMON: &str = "http://127.0.0.1:8641";
 const DEFAULT_WAIT: u64 = 300;
 const MAX_WAIT: u64 = 600;
 /// How long a wait keeps retrying while the daemon is unreachable (e.g. restarting after an update).
@@ -135,7 +134,7 @@ async fn request_human(client: &reqwest::Client, args: &Value) -> Result<String,
         "agent": std::env::var("SHEDBELL_AGENT").ok(),
     });
     let created: Request = client
-        .post(format!("{DAEMON}/v1/requests"))
+        .post(format!("{}/v1/requests", daemon()))
         .json(&body)
         .send()
         .await
@@ -151,28 +150,147 @@ async fn wait_for_human(client: &reqwest::Client, args: &Value) -> Result<String
     wait(client, id, args).await
 }
 
-async fn wait(client: &reqwest::Client, id: &str, args: &Value) -> Result<String, String> {
-    let seconds = args["wait_seconds"].as_u64().unwrap_or(DEFAULT_WAIT).clamp(1, MAX_WAIT);
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    let mut outage_started: Option<Instant> = None;
-    // The daemon may restart (update, crash) while we wait; requests survive that, so ride it out
-    // instead of failing the agent's call.
-    let request: Request = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now()).as_secs().max(1);
-        let attempt = client
-            .get(format!("{DAEMON}/v1/requests/{id}/wait?timeout_s={remaining}"))
-            .send()
-            .await;
-        match attempt {
-            Ok(response) => break response.json().await.map_err(|e| e.to_string())?,
-            Err(e) => {
-                let since = *outage_started.get_or_insert_with(Instant::now);
-                if since.elapsed() > DAEMON_OUTAGE_GRACE {
-                    return Err(daemon_down(e));
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
+/// The local API (`SHEDBELL_LOCAL_PORT` for a side-by-side dev daemon).
+fn daemon() -> String {
+    format!("http://127.0.0.1:{}", crate::net::local_port())
+}
+
+/// How long a call waits while the phone can't reach this machine, or nobody was notified: long
+/// enough not to spin, short enough that the agent can tell the human in its chat while they still care.
+const UNREACHABLE_WAIT: u64 = 60;
+/// The first look at a new request, by when the push has gone out or failed.
+const FIRST_LOOK: Duration = Duration::from_secs(5);
+/// A notification nobody opened after this long is worth mentioning to the agent.
+const UNSEEN_AFTER_MS: u64 = 90_000;
+/// A phone that reached the shed over the Wi-Fi this recently can open requests without Tailscale…
+const LAN_RECENT_MS: u64 = 10 * 60 * 1000;
+/// …and one that did within this long probably can when the human is at home.
+const LAN_KNOWN_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// What to tell the agent about Tailscale being down on this machine.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Warning {
+    /// The phone has no way in: cap the wait so the agent tells the human in its chat soon.
+    Unreachable(String),
+    /// The phone can still come in over the Wi-Fi when it's on the same network.
+    WifiOnly(String),
+}
+
+impl Warning {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Unreachable(t) | Self::WifiOnly(t) => t,
         }
+    }
+}
+
+async fn fetch_status(client: &reqwest::Client) -> Option<Value> {
+    client
+        .get(format!("{}/v1/status", daemon()))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()
+}
+
+/// Set when the human's iPhone can't reach this machine: the push still rings, but opening the
+/// request fails ("didn't answer"). Once this went unnoticed for 21 hours.
+pub async fn unreachable_warning(client: &reqwest::Client) -> Option<Warning> {
+    warning_from(&fetch_status(client).await?, now_ms())
+}
+
+/// The Tailscale warning for a `/v1/status` answer: none while Tailscale works, or while a phone
+/// reached the shed over the local network in the last few minutes.
+pub fn warning_from(status: &Value, now: u64) -> Option<Warning> {
+    if status["tailscale"]["ok"].as_bool() != Some(false) {
+        return None;
+    }
+    let why = status["tailscale"]["error"].as_str().unwrap_or("Tailscale is not ready");
+    let lan = &status["lan"];
+    let lan_working = lan["enabled"].as_bool() == Some(true) && lan["error"].is_null();
+    let lan_contact = lan["last_contact_at"].as_u64().map(|t| now.saturating_sub(t));
+    match lan_contact.filter(|_| lan_working) {
+        Some(ago) if ago < LAN_RECENT_MS => None,
+        Some(ago) if ago < LAN_KNOWN_MS => Some(Warning::WifiOnly(format!(
+            "Note: Tailscale isn't working on this machine ({why}). The human's iPhone can still open the request \
+             over the Wi-Fi when it is on the same network as this machine, not from elsewhere. If the human may be \
+             away, tell them in your chat as well."
+        ))),
+        _ => Some(Warning::Unreachable(format!(
+            "Warning: the human's iPhone can't reach this machine right now ({why}). The notification still rings, \
+             but opening the request on the phone will fail. Tell the human in your chat as well: Tailscale on this \
+             machine needs a look, or Shedbell needs a restart."
+        ))),
+    }
+}
+
+/// One sentence on how far a still-pending request got toward the human, most telling first: a
+/// live session, then the phone having opened it, then a failed push, then a push nobody opened.
+pub fn delivery_line(request: &Request, session_request: Option<&str>, now: u64) -> Option<String> {
+    let ago = |t: u64| match now.saturating_sub(t) / 60_000 {
+        0 => "less than a minute ago".to_string(),
+        1 => "1 min ago".to_string(),
+        n => format!("{n} min ago"),
+    };
+    if session_request == Some(request.id.as_str()) {
+        return Some("The human is working on it right now (live view open on their iPhone).".into());
+    }
+    if let Some(seen) = request.seen_at.max(request.session_at) {
+        return Some(format!("The human looked at it {}.", ago(seen)));
+    }
+    if let Some(error) = &request.push_error {
+        return Some(format!(
+            "The human was not notified ({error}). Tell them in your chat that this machine needs them."
+        ));
+    }
+    match request.pushed_at {
+        Some(pushed) if now.saturating_sub(pushed) >= UNSEEN_AFTER_MS => Some(format!(
+            "The notification went out {} but the iPhone hasn't opened the request. If it matters now, also tell \
+             the human in your chat.",
+            ago(pushed)
+        )),
+        _ => None,
+    }
+}
+
+/// The text for a request still pending after the wait.
+pub fn pending_text(id: &str, delivery: Option<&str>, warning: Option<&str>) -> String {
+    let mut text = format!("Still waiting for the human (request {id}).");
+    if let Some(delivery) = delivery {
+        text.push(' ');
+        text.push_str(delivery);
+    }
+    text.push_str(" Call wait_for_human with this id to keep waiting, or cancel_human_request if the blocker is gone.");
+    if let Some(warning) = warning {
+        text.push('\n');
+        text.push_str(warning);
+    }
+    text
+}
+
+async fn wait(client: &reqwest::Client, id: &str, args: &Value) -> Result<String, String> {
+    let warning = unreachable_warning(client).await;
+    let seconds = args["wait_seconds"].as_u64().unwrap_or(DEFAULT_WAIT).clamp(1, MAX_WAIT);
+    let capped = |s: u64| s.min(UNREACHABLE_WAIT);
+    let seconds = if matches!(warning, Some(Warning::Unreachable(_))) { capped(seconds) } else { seconds };
+    let start = Instant::now();
+    let mut deadline = start + Duration::from_secs(seconds);
+    let mut outage_started: Option<Instant> = None;
+    // A short first look tells whether anyone was notified: if not, don't keep the agent waiting
+    // long before it hears that it should tell the human itself.
+    let mut slice_end = deadline.min(start + FIRST_LOOK);
+    let request = loop {
+        let request = wait_until(client, id, slice_end, &mut outage_started).await?;
+        if request.status != Status::Pending || slice_end >= deadline {
+            break request;
+        }
+        if request.push_error.is_some() && request.seen_at.is_none() {
+            deadline = deadline.min(start + Duration::from_secs(capped(seconds)));
+        }
+        slice_end = deadline;
     };
     let mut note = request
         .note
@@ -194,17 +312,50 @@ async fn wait(client: &reqwest::Client, id: &str, args: &Value) -> Result<String
         Status::Resolved => format!("The human handled it (request {id}). Continue.{note}"),
         Status::Declined => format!("The human could not or would not do it (request {id}).{note}"),
         Status::Cancelled => format!("Request {id} was cancelled."),
-        Status::Pending => format!(
-            "Still waiting for the human (request {id}). Call wait_for_human with this id to keep waiting, \
-             or cancel_human_request if the blocker is gone."
-        ),
+        Status::Pending => {
+            let status = fetch_status(client).await;
+            let session = status.as_ref().and_then(|s| s["session_request"].as_str().map(str::to_string));
+            let now = now_ms();
+            let delivery = delivery_line(&request, session.as_deref(), now);
+            // The phone got to the request, so whatever Tailscale is doing didn't stop it.
+            let reached = request.seen_at.is_some() || request.session_at.is_some();
+            let warning = status.as_ref().and_then(|s| warning_from(s, now)).filter(|_| !reached);
+            pending_text(id, delivery.as_deref(), warning.as_ref().map(Warning::text))
+        }
     })
+}
+
+/// Waits on the daemon until the request closes or `deadline`. The daemon may restart (update,
+/// crash) while we wait; requests survive that, so ride it out instead of failing the agent's call.
+async fn wait_until(
+    client: &reqwest::Client,
+    id: &str,
+    deadline: Instant,
+    outage_started: &mut Option<Instant>,
+) -> Result<Request, String> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now()).as_secs().max(1);
+        let attempt = client
+            .get(format!("{}/v1/requests/{id}/wait?timeout_s={remaining}", daemon()))
+            .send()
+            .await;
+        match attempt {
+            Ok(response) => return response.json().await.map_err(|e| e.to_string()),
+            Err(e) => {
+                let since = *outage_started.get_or_insert_with(Instant::now);
+                if since.elapsed() > DAEMON_OUTAGE_GRACE {
+                    return Err(daemon_down(e));
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
 }
 
 async fn cancel(client: &reqwest::Client, args: &Value) -> Result<String, String> {
     let id = args["id"].as_str().ok_or("id is required")?;
     client
-        .post(format!("{DAEMON}/v1/requests/{id}/cancel"))
+        .post(format!("{}/v1/requests/{id}/cancel", daemon()))
         .send()
         .await
         .map_err(daemon_down)?;
@@ -213,4 +364,74 @@ async fn cancel(client: &reqwest::Client, args: &Value) -> Result<String, String
 
 fn daemon_down(e: reqwest::Error) -> String {
     format!("Shedbell is not running on this machine ({e}). Start Shedbell.app, or ask the human directly.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::CreateRequest;
+
+    const MIN: u64 = 60_000;
+
+    fn pending() -> Request {
+        let store = crate::store::Store::default();
+        store.create(serde_json::from_value::<CreateRequest>(json!({"reason": "GitHub sign-in"})).unwrap(), crate::protocol::Kind::Agent)
+    }
+
+    #[test]
+    fn delivery_line_prefers_what_the_phone_did() {
+        let now = 100 * MIN;
+        let mut r = pending();
+        assert_eq!(delivery_line(&r, None, now), None, "nothing known yet");
+
+        r.pushed_at = Some(now - MIN);
+        assert_eq!(delivery_line(&r, None, now), None, "pushed a minute ago: give the human time");
+        r.pushed_at = Some(now - 3 * MIN);
+        let line = delivery_line(&r, None, now).unwrap();
+        assert!(line.starts_with("The notification went out 3 min ago but the iPhone hasn't opened"), "{line}");
+
+        r.push_error = Some("no iPhone is paired with this machine".into());
+        let line = delivery_line(&r, None, now).unwrap();
+        assert!(line.starts_with("The human was not notified (no iPhone is paired"), "{line}");
+        assert!(line.contains("tell them in your chat") || line.contains("Tell them in your chat"));
+
+        r.seen_at = Some(now - 20_000);
+        assert_eq!(delivery_line(&r, None, now).unwrap(), "The human looked at it less than a minute ago.");
+        r.session_at = Some(now - 2 * MIN);
+        r.seen_at = Some(now - 5 * MIN);
+        assert_eq!(delivery_line(&r, None, now).unwrap(), "The human looked at it 2 min ago.", "the latest of the two");
+
+        let line = delivery_line(&r, Some(&r.id), now).unwrap();
+        assert!(line.starts_with("The human is working on it right now"));
+        assert_eq!(delivery_line(&r, Some("other"), now).unwrap(), "The human looked at it 2 min ago.");
+    }
+
+    fn status(tailscale_ok: bool, lan: Value) -> Value {
+        json!({"tailscale": {"ok": tailscale_ok, "error": "Tailscale is stopped"}, "lan": lan})
+    }
+
+    #[test]
+    fn tailscale_warning_depends_on_the_wifi_path() {
+        let now = 1_000 * MIN;
+        let lan = |enabled: bool, contact: Option<u64>| json!({"enabled": enabled, "last_contact_at": contact});
+        assert_eq!(warning_from(&status(true, lan(false, None)), now), None);
+        assert!(matches!(warning_from(&status(false, lan(true, None)), now), Some(Warning::Unreachable(_))));
+        assert!(matches!(warning_from(&status(false, Value::Null), now), Some(Warning::Unreachable(_))), "old daemon");
+        assert_eq!(warning_from(&status(false, lan(true, Some(now - 2 * MIN))), now), None, "a phone is on the Wi-Fi");
+        let older = warning_from(&status(false, lan(true, Some(now - 120 * MIN))), now);
+        assert!(matches!(&older, Some(Warning::WifiOnly(t)) if t.contains("(Tailscale is stopped)")), "{older:?}");
+        assert!(matches!(warning_from(&status(false, lan(false, Some(now - MIN))), now), Some(Warning::Unreachable(_))), "lan=0");
+        let broken = json!({"enabled": true, "last_contact_at": now - MIN, "error": "cannot listen on port 8642"});
+        assert!(matches!(warning_from(&status(false, broken), now), Some(Warning::Unreachable(_))));
+    }
+
+    #[test]
+    fn pending_text_puts_delivery_before_instructions() {
+        let text = pending_text("r1", Some("The human looked at it 1 min ago."), Some("Warning: x"));
+        assert_eq!(
+            text,
+            "Still waiting for the human (request r1). The human looked at it 1 min ago. Call wait_for_human with \
+             this id to keep waiting, or cancel_human_request if the blocker is gone.\nWarning: x"
+        );
+    }
 }

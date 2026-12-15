@@ -11,12 +11,25 @@ pub enum Status {
     Cancelled,
 }
 
+/// Who opened a request: an agent that needs a human, or the human connecting on their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Agent,
+    /// `POST /v1/remote`: the owner's phone wants the screen. No agent waits for it.
+    Remote,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
     pub id: String,
     // Served only on the owner-only approval endpoint. Never in the journal, list, wait or push.
     #[serde(skip)]
     pub approval: Option<std::sync::Arc<crate::approval::Approval>>,
+    /// Journals from before remote sessions have no kind: those are agent requests.
+    #[serde(default)]
+    pub kind: Kind,
     pub status: Status,
     pub reason: String,
     /// Offer browser sign-in even before the user selects a field. Never authorizes a fill.
@@ -34,6 +47,19 @@ pub struct Request {
     /// The human's answer to `ask`.
     #[serde(default)]
     pub answer: Option<String>,
+    /// Delivery, so agents learn whether the human was reached (docs/protocol.md, "Phone contact
+    /// and delivery"): last successful push (ms)…
+    #[serde(default)]
+    pub pushed_at: Option<u64>,
+    /// …why the last push failed (cleared by a successful one)…
+    #[serde(default)]
+    pub push_error: Option<String>,
+    /// …when a phone last fetched it while pending…
+    #[serde(default)]
+    pub seen_at: Option<u64>,
+    /// …and when a phone last started a live session on it.
+    #[serde(default)]
+    pub session_at: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,6 +76,15 @@ pub struct CreateRequest {
     /// Skip the push (self-tests, scripted checks). Local API only.
     #[serde(default)]
     pub silent: bool,
+}
+
+/// Body of `POST /v1/remote`. Without `app` the session shows the whole screen.
+#[derive(Debug, Default, Deserialize)]
+pub struct RemoteStart {
+    pub app: Option<String>,
+    pub title: Option<String>,
+    /// The phone's name, shown where agents' names go.
+    pub device: Option<String>,
 }
 
 /// Body of resolve / decline.
@@ -152,8 +187,9 @@ pub enum Button {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// A key for `{"t": "key"}`: a named key, `f1`..`f12`, or one character key for shortcuts
+/// (`{"k": "c", "mods": ["cmd"]}` copies on the shed). Anything else fails to deserialize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Enter,
     Backspace,
@@ -163,9 +199,70 @@ pub enum Key {
     Right,
     Up,
     Down,
-    /// Letter keys for shortcuts (`{"k": "c", "mods": ["cmd"]}` copies on the shed).
-    A,
-    C,
+    Space,
+    /// Forward delete (⌦).
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    /// Function key 1..=12.
+    F(u8),
+    /// A letter (always lowercase), digit, or one of [`PUNCTUATION_KEYS`].
+    Char(char),
+}
+
+/// Punctuation accepted as a single-character key: the unshifted punctuation of a US keyboard.
+pub const PUNCTUATION_KEYS: &str = "`-=[]\\;',./";
+
+impl Key {
+    /// Wire name to key. Names and `f`-keys are lowercase; a single letter may be either case.
+    pub fn parse(name: &str) -> Option<Key> {
+        let named = match name {
+            "enter" => Key::Enter,
+            "backspace" => Key::Backspace,
+            "tab" => Key::Tab,
+            "escape" => Key::Escape,
+            "left" => Key::Left,
+            "right" => Key::Right,
+            "up" => Key::Up,
+            "down" => Key::Down,
+            "space" => Key::Space,
+            "delete" => Key::Delete,
+            "home" => Key::Home,
+            "end" => Key::End,
+            "pageup" => Key::PageUp,
+            "pagedown" => Key::PageDown,
+            _ => {
+                if let Some(n) = name.strip_prefix('f').filter(|n| !n.starts_with('0'))
+                    && let Ok(n) = n.parse::<u8>()
+                    && (1..=12).contains(&n)
+                {
+                    return Some(Key::F(n));
+                }
+                let mut chars = name.chars();
+                return match (chars.next(), chars.next()) {
+                    (Some(c), None) if c.is_ascii_alphanumeric() || PUNCTUATION_KEYS.contains(c) => {
+                        Some(Key::Char(c.to_ascii_lowercase()))
+                    }
+                    _ => None,
+                };
+            }
+        };
+        Some(named)
+    }
+}
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Key::parse(&name).ok_or_else(|| {
+            serde::de::Error::invalid_value(
+                serde::de::Unexpected::Str(&name),
+                &"a key name, f1..f12, or a letter, digit or punctuation character",
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -182,4 +279,65 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(k: &str) -> Result<Key, serde_json::Error> {
+        serde_json::from_value(serde_json::Value::String(k.into()))
+    }
+
+    #[test]
+    fn named_keys_parse() {
+        let named = [
+            ("enter", Key::Enter), ("backspace", Key::Backspace), ("tab", Key::Tab),
+            ("escape", Key::Escape), ("left", Key::Left), ("right", Key::Right), ("up", Key::Up),
+            ("down", Key::Down), ("space", Key::Space), ("delete", Key::Delete), ("home", Key::Home),
+            ("end", Key::End), ("pageup", Key::PageUp), ("pagedown", Key::PageDown),
+        ];
+        for (name, want) in named {
+            assert_eq!(key(name).unwrap(), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn single_characters_parse() {
+        assert_eq!(key("a").unwrap(), Key::Char('a'));
+        assert_eq!(key("c").unwrap(), Key::Char('c'));
+        assert_eq!(key("Z").unwrap(), Key::Char('z'));
+        assert_eq!(key("7").unwrap(), Key::Char('7'));
+        for c in PUNCTUATION_KEYS.chars() {
+            assert_eq!(key(&c.to_string()).unwrap(), Key::Char(c));
+        }
+    }
+
+    #[test]
+    fn function_keys_parse() {
+        assert_eq!(key("f1").unwrap(), Key::F(1));
+        assert_eq!(key("f12").unwrap(), Key::F(12));
+        // A single "f" is the letter.
+        assert_eq!(key("f").unwrap(), Key::Char('f'));
+    }
+
+    #[test]
+    fn unknown_keys_are_errors() {
+        for bad in ["", "f0", "f13", "f01", "F1", "Enter", "ab", "!", "ä", " ", "€", "insert"] {
+            assert!(key(bad).is_err(), "{bad:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn key_message_parses() {
+        let message: InputMessage = serde_json::from_str(r#"{"t":"key","k":"Z","mods":["cmd","shift"]}"#).unwrap();
+        match message {
+            InputMessage::Key { k, mods } => {
+                assert_eq!(k, Key::Char('z'));
+                assert_eq!(mods.len(), 2);
+            }
+            _ => panic!("not a key message"),
+        }
+        assert!(serde_json::from_str::<InputMessage>(r#"{"t":"key","k":"capslock"}"#).is_err());
+    }
 }

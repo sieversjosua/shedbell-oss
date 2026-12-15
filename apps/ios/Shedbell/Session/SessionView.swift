@@ -58,6 +58,10 @@ struct SessionView: View {
             diagnostics: session.diagnostics
         )
         .allowsHitTesting(session.loginFill.picker == nil)
+        .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
+            guard size.width > 0, size.height > 0 else { return }
+            session.start(viewport: size)
+        }
         .overlay { statusOverlay.padding(.bottom, keyboardOverlap) }
         .overlay(alignment: .top) { passkeyBanner }
         .overlay(alignment: .bottom) { gestureHint.padding(.bottom, keyboardOverlap) }
@@ -74,10 +78,10 @@ struct SessionView: View {
             }
         }
         .overlay(alignment: .top) {
-            if barsFloat && session.loginFill.picker == nil { topBar.background(.black.opacity(0.55)) }
+            if barsFloat && session.loginFill.picker == nil { floating(topBar, maxWidth: 620) }
         }
         .overlay(alignment: .bottom) {
-            if barsFloat && session.loginFill.picker == nil { bottomBar.background(.black.opacity(0.55)) }
+            if barsFloat && session.loginFill.picker == nil { floating(bottomBar, maxWidth: 480) }
         }
         // Local fields stay above the keyboard. SessionCanvas handles the remote keyboard.
         .ignoresSafeArea(answerFocused || session.loginFill.picker != nil ? [] : .keyboard, edges: .bottom)
@@ -98,7 +102,6 @@ struct SessionView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            session.start()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -145,23 +148,37 @@ struct SessionView: View {
 
     // MARK: - Bars
 
+    /// Landscape: a bar floats over the video as a dark panel, no wider than it needs to be.
+    private func floating(_ bar: some View, maxWidth: CGFloat) -> some View {
+        let panel = RoundedRectangle(cornerRadius: 28, style: .continuous)
+        return bar
+            .padding(.vertical, 2)
+            .frame(maxWidth: maxWidth)
+            .background(Color(white: 0.08).opacity(0.82), in: panel)
+            .overlay(panel.strokeBorder(.white.opacity(0.1), lineWidth: 1))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+    }
+
     private var topBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
-                model.closeSession()
+                if session.isRemote { disconnect() } else { model.closeSession() }
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 34, height: 34)
-                    .background(.white.opacity(0.14), in: Circle())
             }
-            .accessibilityLabel("Back to inbox")
+            .buttonStyle(RoundChromeButtonStyle())
+            .accessibilityLabel(session.isRemote ? "Disconnect" : "Back to inbox")
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(session.request?.reason ?? " ")
+            VStack(alignment: .leading, spacing: 1) {
+                Text(session.isRemote ? session.shed.displayName : session.request?.reason ?? " ")
                     .font(.subheadline.weight(.semibold))
-                    .lineLimit(2)
-                if let context = session.request?.context {
+                    .lineLimit(barsFloat ? 1 : 2)
+                if session.isRemote {
+                    Text("Remote session")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.6))
+                } else if let context = session.request?.context {
                     Text(context)
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.6))
@@ -170,24 +187,22 @@ struct SessionView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Button {
-                showWindows = true
-            } label: {
-                Image(systemName: "macwindow.on.rectangle")
-                    .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 34, height: 34)
-                    .background(.white.opacity(0.14), in: Circle())
-            }
-            .accessibilityLabel("Show another window")
-
             if isDemo, session.phase == .live {
                 DemoPill(style: .onDark)
             } else {
                 ConnectionBadge(phase: session.phase)
             }
+
+            Button {
+                showWindows = true
+            } label: {
+                Image(systemName: "macwindow.on.rectangle")
+            }
+            .buttonStyle(RoundChromeButtonStyle())
+            .accessibilityLabel("Show another window")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, barsFloat ? 10 : 16)
+        .padding(.vertical, 8)
     }
 
     private var bottomBar: some View {
@@ -201,36 +216,46 @@ struct SessionView: View {
                     text: $answerDraft,
                     focused: $answerFocused)
             }
-            if canInteract, session.hasVideo, session.loginOffer != nil || session.loginFill.browserSite != nil {
-                HStack(spacing: 10) {
-                    if let offer = session.loginOffer {
-                        loginButton(offer)
-                    } else if session.loginFill.browserSite != nil {
-                        Label("Select the login field on the Mac screen", systemImage: "cursorarrow.click")
-                            .font(.subheadline)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    if let target = session.loginFill.macTarget, canOfferMac {
-                        Menu {
-                            Button { useOnePassword(target) } label: {
-                                Label("1Password on Mac", systemImage: "desktopcomputer")
-                            }
-                            Text("May require unlocking 1Password on the Mac.")
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .frame(width: 50, height: 50)
-                                .background(.white.opacity(0.14), in: Circle())
-                        }
-                        .accessibilityLabel("More login options")
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-            }
             actionRow
         }
-        .animation(.spring(duration: 0.3), value: session.loginOffer)
+        // Keep the canvas stable when focus moves between login fields.
+        .overlay(alignment: .top) {
+            loginOptions
+                .fixedSize(horizontal: false, vertical: true)
+                .alignmentGuide(.top) { $0[.bottom] }
+        }
         .accessibilityHidden(keyboardActive)
+    }
+
+    @ViewBuilder
+    private var loginOptions: some View {
+        if canInteract, session.hasVideo, session.loginOffer != nil || session.loginFill.browserSite != nil {
+            HStack(spacing: 10) {
+                if let offer = session.loginOffer {
+                    loginButton(offer)
+                } else if session.loginFill.browserSite != nil {
+                    Label("Select the login field on the Mac screen", systemImage: "cursorarrow.click")
+                        .font(.subheadline)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                if let target = session.loginFill.macTarget, canOfferMac {
+                    Menu {
+                        Button { useOnePassword(target) } label: {
+                            Label("1Password on Mac", systemImage: "desktopcomputer")
+                        }
+                        Text("May require unlocking 1Password on the Mac.")
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .frame(width: 50, height: 50)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
+                    .accessibilityLabel("More login options")
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .background(.black.opacity(0.85))
+        }
     }
 
     private var canOfferMac: Bool {
@@ -252,7 +277,7 @@ struct SessionView: View {
                     Text(verbatim: picker.site)
                         .font(.subheadline.weight(.semibold))
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("Choose a saved login above the keyboard to fill on Mac.")
+                    Text("Choose a saved login above the keyboard to fill on \(session.shed.displayName).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -307,7 +332,54 @@ struct SessionView: View {
         .buttonStyle(BarButtonStyle())
     }
 
+    @ViewBuilder
     private var actionRow: some View {
+        if session.isRemote { remoteActionRow } else { requestActionRow }
+    }
+
+    /// A remote session has no agent waiting: the bar is for driving the shed and leaving it.
+    private var remoteActionRow: some View {
+        HStack(spacing: 10) {
+            Button {
+                keyboardActive = true
+            } label: {
+                Image(systemName: "keyboard")
+                    .accessibilityLabel("Show keyboard")
+            }
+            .buttonStyle(BarButtonStyle(iconOnly: true))
+            .disabled(!canInteract)
+
+            Menu {
+                Button("Switch App (⌘Tab)", systemImage: "square.on.square") { session.send(.key(.switchApp)) }
+                // Spotlight by default; Raycast or Alfred where they took the shortcut over.
+                Button("Search (⌘Space)", systemImage: "magnifyingglass") { session.send(.key(.spotlight)) }
+                Button("Escape", systemImage: "escape") { session.send(.key(.escape)) }
+            } label: {
+                Image(systemName: "command")
+                    .accessibilityLabel("Shortcuts")
+            }
+            .buttonStyle(BarButtonStyle(iconOnly: true))
+            .disabled(!canInteract)
+
+            Button {
+                disconnect()
+            } label: {
+                Text("Disconnect").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(BarButtonStyle(prominent: true))
+        }
+        .disabled(isEnded)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+    }
+
+    /// Ends a remote session on the shed too, so it stops capturing right away.
+    private func disconnect() {
+        model.endRemote(on: session.shed, requestID: session.requestID)
+    }
+
+    private var requestActionRow: some View {
         HStack(spacing: 10) {
             Button("Can't fix") { showDecline = true }
                 .buttonStyle(BarButtonStyle())
@@ -370,11 +442,26 @@ struct SessionView: View {
                     .foregroundStyle(.black)
             }
         case .shedNeedsAttention(let message):
-            StatusCard(symbol: "desktopcomputer.trianglebadge.exclamationmark", title: "Your Mac needs a hand", message: message) {
+            StatusCard(symbol: "desktopcomputer.trianglebadge.exclamationmark", title: "\(session.shed.displayName) needs a hand", message: message) {
                 Button("Try Again") { session.connect() }
                     .buttonStyle(.borderedProminent)
                     .tint(.white)
                     .foregroundStyle(.black)
+            }
+        case .ended(let message) where session.isRemote:
+            StatusCard(symbol: "desktopcomputer", message: message) {
+                VStack(spacing: 10) {
+                    Button("Connect Again") {
+                        let shed = session.shed
+                        model.closeSession()
+                        model.connect(to: shed)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.white)
+                    .foregroundStyle(.black)
+                    Button("Back to Inbox") { model.closeSession() }
+                        .foregroundStyle(.white.opacity(0.8))
+                }
             }
         case .ended(let message):
             StatusCard(symbol: "checkmark.circle", message: message) {
@@ -446,13 +533,31 @@ struct SessionView: View {
     }
 }
 
+/// The round buttons in the session's top bar: one size, the bottom bar's quiet fill.
+struct RoundChromeButtonStyle: ButtonStyle {
+    @ScaledMetric(relativeTo: .body) private var side: CGFloat = 36
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let side = min(self.side, 48)
+        configuration.label
+            .font(.system(size: side * 0.4, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: side, height: side)
+            .background(.white.opacity(configuration.isPressed ? 0.26 : 0.14), in: Circle())
+            .contentShape(Circle())
+            .opacity(isEnabled ? 1 : 0.4)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
 /// The bottom bar's buttons: one height, the same quiet fill as the round buttons up top.
 private struct BarButtonStyle: ButtonStyle {
     var prominent = false
     var iconOnly = false
     @Environment(\.isEnabled) private var isEnabled
 
-    private static let height: CGFloat = 50
+    private static let height: CGFloat = 46
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -510,7 +615,7 @@ private struct ConnectionBadge: View {
         case .live: "Live"
         case .connecting: "Connecting"
         case .disconnected: "Offline"
-        case .shedNeedsAttention: "Needs Mac"
+        case .shedNeedsAttention: "Needs a Hand"
         case .ended, .closed: "Ended"
         }
     }
@@ -525,25 +630,32 @@ struct StatusCard<Action: View>: View {
     var body: some View {
         ZStack {
             Color.black.opacity(0.6)
-            VStack(spacing: 14) {
+            VStack(spacing: 10) {
                 Image(systemName: symbol)
-                    .font(.system(size: 28, weight: .light))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .font(.system(size: 34, weight: .regular))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.bottom, 4)
+                    .accessibilityHidden(true)
                 if let title {
                     Text(title)
                         .font(.headline)
                         .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
                 }
                 Text(message)
-                    .font(.callout)
+                    .font(.subheadline)
                     .multilineTextAlignment(.center)
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.white.opacity(0.75))
                 action
-                    .controlSize(.regular)
-                    .padding(.top, 4)
+                    .controlSize(.large)
+                    .padding(.top, 10)
             }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 28)
+            .frame(maxWidth: 340)
+            .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
             .padding(24)
-            .frame(maxWidth: 320)
         }
         .transition(.opacity)
     }

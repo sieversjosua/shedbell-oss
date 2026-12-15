@@ -1,6 +1,6 @@
 import Foundation
 
-/// "Can't reach the shed" is often this iPhone's Tailscale, not the Mac: says which, per shed.
+/// "Can't reach the shed" is often this iPhone's Tailscale, not the shed: says which, per shed.
 @MainActor
 enum ShedReachability {
     /// This iPhone's Tailscale, as far as a failed request can tell.
@@ -39,9 +39,9 @@ enum ShedReachability {
                 return "Tailscale on this iPhone is stuck: it says Connected, but nothing gets through. Turn it off and on in the Tailscale app."
             case .working:
                 if error == .hostNotFound {
-                    return "Can't find \(shedName) on your tailnet. Check that Tailscale here uses the same account as the Mac."
+                    return "Can't find \(shedName) on your tailnet. Check that Tailscale here uses the same account as that shed."
                 }
-                return "Can't reach \(shedName). Check that the Mac is awake and Shedbell is running."
+                return "Can't reach \(shedName). Check that it's awake and Shedbell is running."
             }
         case .forbidden:
             return "\(shedName) only accepts its owner. Sign in to Tailscale with the same account."

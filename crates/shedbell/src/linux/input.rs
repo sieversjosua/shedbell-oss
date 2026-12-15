@@ -2,11 +2,15 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use enigo::{Axis, Direction, Enigo, Mouse, Settings};
 
 use crate::protocol::{Button, InputMessage, Key, Modifier, PointerPhase};
 use crate::window::Rect;
+
+/// The shed's own clipboard is restored this long after a paste.
+const CLIPBOARD_RESTORE_AFTER: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub struct Injector {
@@ -62,33 +66,14 @@ impl Injector {
                     }
                 }
             }
-            InputMessage::Text { s } | InputMessage::Paste { s } => type_text(&s)?,
-            InputMessage::Fill { .. } | InputMessage::Login { .. } => return Err("Saved-login filling requires secure field detection, which is not available on Linux yet".into()),
-            InputMessage::Key { k, mods } => {
-                let mut command = Command::new(keyboard());
-                for modifier in &mods {
-                    command.args(["-M", match modifier {
-                        Modifier::Cmd | Modifier::Ctrl => "ctrl",
-                        Modifier::Shift => "shift", Modifier::Alt => "alt",
-                    }]);
-                }
-                let key = match k {
-                    Key::Enter => "Return", Key::Backspace => "BackSpace", Key::Tab => "Tab",
-                    Key::Escape => "Escape", Key::Left => "Left", Key::Right => "Right",
-                    Key::Up => "Up", Key::Down => "Down", Key::A => "a", Key::C => "c",
-                };
-                command.args(["-k", key]);
-                for modifier in mods.iter().rev() {
-                    command.args(["-m", match modifier {
-                        Modifier::Cmd | Modifier::Ctrl => "ctrl",
-                        Modifier::Shift => "shift", Modifier::Alt => "alt",
-                    }]);
-                }
-                if !command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-                    .status().map_err(|e| format!("wtype: {e}"))?.success() {
-                    return Err("Wayland keyboard input failed".into());
-                }
+            // The session checked the focused field before handing a fill over.
+            InputMessage::Text { s } | InputMessage::Fill { s, .. } => type_text(&s)?,
+            // The session types logins field by field (it checks each field first).
+            InputMessage::Login { .. } => return Err("login goes through the session".into()),
+            InputMessage::Paste { s } => {
+                crate::clipboard::paste(&s, CLIPBOARD_RESTORE_AFTER, || press("v", &[Modifier::Cmd]))?;
             }
+            InputMessage::Key { k, mods } => press(&keysym(k), &mods)?,
         }
         Ok(())
     }
@@ -104,6 +89,59 @@ impl Drop for Injector {
             let _ = enigo.button(button, Direction::Release);
         }
     }
+}
+
+/// Presses a key chord. The phone's ⌘ is Ctrl here, except that a terminal copies and pastes with
+/// Ctrl+Shift: a plain Ctrl+C from "copy" would interrupt whatever runs in it.
+fn press(key: &str, mods: &[Modifier]) -> Result<(), String> {
+    let clipboard_chord = matches!(key, "c" | "v") && mods.iter().any(|m| matches!(m, Modifier::Cmd));
+    let terminal = clipboard_chord && crate::window::front_is_terminal();
+    let held = chord_modifiers(mods, terminal);
+    let mut command = Command::new(keyboard());
+    for modifier in &held {
+        command.args(["-M", modifier]);
+    }
+    command.args(["-k", key]);
+    for modifier in held.iter().rev() {
+        command.args(["-m", modifier]);
+    }
+    if !command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status().map_err(|e| format!("wtype: {e}"))?.success() {
+        return Err("Wayland keyboard input failed".into());
+    }
+    Ok(())
+}
+
+fn chord_modifiers(mods: &[Modifier], terminal: bool) -> Vec<&'static str> {
+    let mut held: Vec<&str> = mods.iter().map(|modifier| match modifier {
+        Modifier::Cmd | Modifier::Ctrl => "ctrl",
+        Modifier::Shift => "shift",
+        Modifier::Alt => "alt",
+    }).collect();
+    if terminal && !held.contains(&"shift") {
+        held.push("shift");
+    }
+    held
+}
+
+/// XKB keysym name for wtype's `-k`.
+fn keysym(key: Key) -> String {
+    let name = match key {
+        Key::Enter => "Return", Key::Backspace => "BackSpace", Key::Tab => "Tab",
+        Key::Escape => "Escape", Key::Left => "Left", Key::Right => "Right",
+        Key::Up => "Up", Key::Down => "Down", Key::Space => "space", Key::Delete => "Delete",
+        Key::Home => "Home", Key::End => "End", Key::PageUp => "Page_Up",
+        Key::PageDown => "Page_Down",
+        Key::F(n) => return format!("F{n}"),
+        Key::Char('`') => "grave", Key::Char('-') => "minus", Key::Char('=') => "equal",
+        Key::Char('[') => "bracketleft", Key::Char(']') => "bracketright",
+        Key::Char('\\') => "backslash", Key::Char(';') => "semicolon",
+        Key::Char('\'') => "apostrophe", Key::Char(',') => "comma", Key::Char('.') => "period",
+        Key::Char('/') => "slash",
+        // Letters and digits are their own keysym names.
+        Key::Char(c) => return c.to_string(),
+    };
+    name.into()
 }
 
 fn type_text(text: &str) -> Result<(), String> {
@@ -136,11 +174,23 @@ fn type_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn keyboard() -> std::path::PathBuf {
-    let local = crate::push::config_dir().join("../.local/share/shedbell/deps/usr/bin/wtype");
+pub fn keyboard() -> std::path::PathBuf {
+    let local = crate::push::home_dir().join(".local/share/shedbell/deps/usr/bin/wtype");
     if local.is_file() {
         local
     } else {
         "wtype".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminals_copy_and_paste_with_shift() {
+        assert_eq!(chord_modifiers(&[Modifier::Cmd], false), ["ctrl"]);
+        assert_eq!(chord_modifiers(&[Modifier::Cmd], true), ["ctrl", "shift"]);
+        assert_eq!(chord_modifiers(&[Modifier::Cmd, Modifier::Shift], true), ["ctrl", "shift"]);
     }
 }
