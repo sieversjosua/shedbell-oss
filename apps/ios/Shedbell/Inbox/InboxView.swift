@@ -18,32 +18,60 @@ struct InboxView: View {
         NavigationStack {
             List {
                 if model.demo != nil {
-                    DemoBanner { model.leaveDemo() }
-                        .listRowSeparator(.hidden)
+                    Section {
+                        DemoBanner { model.leaveDemo() }
+                    }
                 }
-                if !allFailed {
+                if allFailed {
+                    Section { unreachable }
+                } else if !problemLines.isEmpty {
                     // A shed that can't be reached never hides the others' requests.
-                    ForEach(problemLines, id: \.self) { message in
-                        Label(message, systemImage: "exclamationmark.triangle")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .listRowSeparator(.hidden)
+                    Section {
+                        ForEach(problemLines, id: \.self) { message in
+                            Label {
+                                Text(message)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            } icon: {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                            }
+                        }
                     }
                 }
-                ForEach(inbox.requests) { item in
-                    Button {
-                        model.openSession(item)
-                    } label: {
-                        RequestRow(request: item.request, shedName: inbox.showsShedNames ? item.shedName : nil)
+                if !inbox.requests.isEmpty {
+                    Section {
+                        ForEach(inbox.requests) { item in
+                            Button {
+                                model.openSession(item)
+                            } label: {
+                                RequestRow(request: item.request, shedName: inbox.showsShedNames ? item.shedName : nil)
+                            }
+                        }
+                    } header: {
+                        Text(inbox.requests.count == 1 ? "Needs You" : "Needs You · \(inbox.requests.count)")
                     }
-                    .buttonStyle(.plain)
+                } else if !inbox.hasLoaded {
+                    // Inline like the quiet line it turns into, so the machines below stay in reach.
+                    Section {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                    }
+                } else if !allFailed {
+                    Section { quiet }
                 }
-                if inbox.requests.isEmpty, !inbox.history.isEmpty, inbox.problems.count < sheds.count {
-                    Label("No agent needs you right now.", systemImage: "bell")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .listRowSeparator(.hidden)
-                        .padding(.vertical, 8)
+                if model.demo == nil, !sheds.isEmpty {
+                    Section {
+                        ForEach(sheds, id: \.id) { shed in
+                            MachineRow(
+                                name: shed.displayName,
+                                reachability: inbox.reachability[shed.id],
+                                isConnecting: model.connecting == shed.id
+                            ) { model.connect(to: shed) }
+                        }
+                    } header: {
+                        Text(sheds.count == 1 ? "Your Mac" : "Machines")
+                    }
                 }
                 if !inbox.history.isEmpty {
                     Section {
@@ -55,10 +83,9 @@ struct InboxView: View {
                     }
                 }
             }
-            .listStyle(.plain)
+            .listStyle(.insetGrouped)
             .animation(.default, value: inbox.requests.map(\.id))
             .animation(.default, value: inbox.history.map(\.id))
-            .overlay { emptyState }
             .refreshable { await inbox.refresh(sheds: sheds) }
             .navigationTitle("Shedbell")
             .toolbar {
@@ -67,7 +94,14 @@ struct InboxView: View {
                         .accessibilityLabel("Settings")
                 }
             }
-            .sheet(isPresented: $showSettings) { SettingsView() }
+            .sheet(isPresented: $showSettings) {
+                // Passed on explicitly: on a Mac, presented views don't inherit them.
+                SettingsView()
+                    .environmentObject(model)
+                    .environmentObject(model.push)
+                    .environmentObject(model.store)
+                    .environmentObject(inbox)
+            }
         }
         // Watch each shed while the inbox is on screen and the app is active. Re-keying
         // on activation also refreshes immediately when returning to the app.
@@ -81,16 +115,22 @@ struct InboxView: View {
         .onAppear { if UserDefaults.standard.bool(forKey: "openSettings") { showSettings = true } }
         #endif
         .fullScreenCover(item: $model.activeSession) { route in
-            if let shed = route.shed {
-                if route.id.hasPrefix("r_op") {
-                    ApprovalView(requestID: route.id, shed: shed)
-                        .id(RequestKey(shed: shed.id, request: route.id))
+            Group {
+                if let shed = route.shed {
+                    if route.id.hasPrefix("r_op") {
+                        ApprovalView(requestID: route.id, shed: shed)
+                            .id(RequestKey(shed: shed.id, request: route.id))
+                    } else {
+                        SessionView(route: route, shed: shed)
+                    }
                 } else {
-                    SessionView(route: route, shed: shed)
+                    SessionLocatorView(route: route)
                 }
-            } else {
-                SessionLocatorView(route: route)
             }
+            // On a Mac ("Designed for iPhone") the cover doesn't inherit environment objects;
+            // SessionView crashed reading `model` there.
+            .environmentObject(model)
+            .environmentObject(inbox)
         }
         .safeAreaInset(edge: .bottom) {
             if let finish = model.pendingFinish {
@@ -102,6 +142,14 @@ struct InboxView: View {
         // iOS may suspend us before the undo window ends; don't leave the agent waiting.
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.commitFinish() }
+        }
+        .alert(
+            "Couldn't connect",
+            isPresented: Binding(get: { model.connectError != nil }, set: { if !$0 { model.connectError = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(model.connectError ?? "")
         }
         .alert(
             "Not delivered",
@@ -125,27 +173,27 @@ struct InboxView: View {
         return inbox.problems.map(\.message).filter { seen.insert($0).inserted }
     }
 
-    @ViewBuilder
-    private var emptyState: some View {
-        if inbox.requests.isEmpty, inbox.history.isEmpty {
-            if !inbox.hasLoaded {
-                ProgressView()
-            } else if allFailed {
-                ContentUnavailableView {
-                    Label(sheds.count == 1 ? "Can't reach your shed" : "Can't reach your sheds", systemImage: "wifi.slash")
-                } description: {
-                    Text(problemLines.joined(separator: "\n\n"))
-                } actions: {
-                    Button("Try Again") { Task { await inbox.refresh(sheds: sheds) } }
-                        .buttonStyle(.bordered)
-                }
-            } else {
-                ContentUnavailableView {
-                    Label("All quiet in the shed", systemImage: "bell")
-                } description: {
-                    Text("No agent needs you right now.\nShedbell will ring when one does.")
-                }
-            }
+    /// Every shed failed: why, in place of the requests. The machines stay listed below.
+    private var unreachable: some View {
+        ContentUnavailableView {
+            Label(sheds.count == 1 ? "Can't reach your shed" : "Can't reach your sheds", systemImage: "wifi.slash")
+        } description: {
+            Text(problemLines.joined(separator: "\n\n"))
+        } actions: {
+            Button("Try Again") { Task { await inbox.refresh(sheds: sheds) } }
+                .buttonStyle(.bordered)
         }
+    }
+
+    /// Nothing pending: a calm card where requests would be, with the machines still in reach below.
+    private var quiet: some View {
+        ContentUnavailableView {
+            Label("All quiet in the shed", systemImage: "bell.and.waves.left.and.right")
+        } description: {
+            Text("No agent needs you right now. Shedbell will ring when one does.")
+        }
+        .symbolRenderingMode(.hierarchical)
+        .padding(.vertical, -8)
+        .accessibilityElement(children: .combine)
     }
 }

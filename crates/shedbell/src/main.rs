@@ -7,15 +7,23 @@
 
 mod api;
 mod approval;
+#[cfg(target_os = "linux")]
+#[path = "linux/atspi.rs"]
+mod atspi;
+mod bonjour;
 #[cfg_attr(target_os = "linux", path = "linux/capture.rs")]
 mod capture;
 #[cfg_attr(target_os = "linux", path = "linux/clipboard.rs")]
 mod clipboard;
 #[cfg_attr(target_os = "linux", path = "linux/focus.rs")]
 mod focus;
+#[cfg(target_os = "linux")]
+#[path = "linux/doctor.rs"]
+mod doctor;
 mod hook;
 #[cfg_attr(target_os = "linux", path = "linux/input.rs")]
 mod input;
+mod lan;
 mod mcp;
 mod net;
 mod power;
@@ -34,7 +42,6 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-const LOCAL_PORT: u16 = 8641;
 const USAGE: &str = "shedbell: ring the owner's iPhone when an agent needs a human
 
   shedbell request \"<reason>\" [--app APP] [--title TITLE] [--login] [--wait SECONDS]
@@ -43,8 +50,30 @@ const USAGE: &str = "shedbell: ring the owner's iPhone when an agent needs a hum
   shedbell mcp          MCP server (stdio) with request_human / wait_for_human / cancel_human_request
   shedbell hook claude  Claude Code hook (reads the event on stdin)
   shedbell permissions  Screen Recording / Accessibility as seen by a fresh process
-  shedbell daemon       the background service (started by Shedbell.app)";
-const TAILNET_PORT: u16 = 8640;
+  shedbell doctor       Linux only: what works on this shed, and how to fix what doesn't
+  shedbell tailscale    this machine's tailnet address as the daemon sees it (exit 1 if none)
+  shedbell lan reset    new certificate for the local network path; every iPhone enrolls again
+  shedbell daemon       the background service (started by Shedbell.app)
+
+Development: SHEDBELL_HOME (instead of ~/.shedbell), SHEDBELL_LOCAL_PORT (8641),
+SHEDBELL_TAILNET_PORT (8640), SHEDBELL_LAN_PORT (8642; session UDP uses the next 10 ports)
+run a second daemon beside the installed one.";
+
+/// A stop mid-session (systemd, a deploy) would leave the window in the phone's shape and a browser
+/// without its bars: put it back first.
+#[cfg(target_os = "linux")]
+async fn restore_on_stop() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
+        return;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+    let _ = tokio::task::spawn_blocking(window::restore_shape).await;
+    std::process::exit(0);
+}
 
 #[tokio::main]
 async fn main() {
@@ -54,8 +83,20 @@ async fn main() {
         Some("mcp") => mcp::serve().await,
         Some("request") => request(&args[1..]).await,
         Some("hook") => hook::run(&args[1..]).await,
+        Some("lan") => lan_command(&args[1..]).await,
         // A fresh process sees permission changes; a running one keeps what it had at launch.
         Some("permissions") => println!("{}", serde_json::to_string(&status::permissions()).unwrap_or_default()),
+        #[cfg(target_os = "linux")]
+        Some("doctor") => doctor::run(net::local_port()).await,
+        // The same probe the daemon runs. Release checks call it with the Mac app's bare
+        // environment: from a terminal Tailscale's CLI behaves differently (see tailscale::run).
+        Some("tailscale") => {
+            let tailscale = tailscale::Tailscale::new();
+            tailscale.refresh().await;
+            let status = tailscale.status();
+            println!("{}", serde_json::to_string(&status).unwrap_or_default());
+            std::process::exit(if status.ok { 0 } else { 1 });
+        }
         Some("--help" | "-h" | "help") => println!("{USAGE}"),
         Some(other) => {
             eprintln!("unknown command {other}\n\n{USAGE}");
@@ -67,7 +108,13 @@ async fn main() {
 async fn daemon() {
     str0m::crypto::from_feature_flags().install_process_default();
     #[cfg(target_os = "macos")]
-    capture::init_core_graphics();
+    {
+        capture::init_core_graphics();
+        // Still on the main thread here (nothing awaited yet), which the TIS calls require.
+        input::init_keyboard_layout();
+    }
+    #[cfg(target_os = "linux")]
+    atspi::start();
     // Permission prompts belong to the Mac app's onboarding; the daemon only reports.
     let granted = status::permissions();
     if !granted.accessibility {
@@ -83,18 +130,20 @@ async fn daemon() {
         println!("[setup] Screen capture unavailable: check the Wayland session and wf-recorder installation");
     }
     // The local API must come up even without Tailscale so the Mac app can show what's missing.
-    let local = match tokio::net::TcpListener::bind(("127.0.0.1", LOCAL_PORT)).await {
+    let local_port = net::local_port();
+    let local = match tokio::net::TcpListener::bind(("127.0.0.1", local_port)).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("cannot bind 127.0.0.1:{LOCAL_PORT} ({e}); is another Shedbell running?");
+            eprintln!("cannot bind 127.0.0.1:{local_port} ({e}); is another Shedbell running?");
             std::process::exit(3);
         }
     };
     let tailscale = tailscale::Tailscale::new();
     tailscale.refresh().await;
+    let tailnet_port = net::tailnet_port();
     match tailscale.node() {
-        Some(node) => println!("[setup] owner {} · tailnet {}:{TAILNET_PORT} · local 127.0.0.1:{LOCAL_PORT}", node.owner_login, node.ip),
-        None => println!("[setup] {} · local 127.0.0.1:{LOCAL_PORT} · waiting for the tailnet", tailscale.status().error.unwrap_or_default()),
+        Some(node) => println!("[setup] owner {} · tailnet {}:{tailnet_port} · local 127.0.0.1:{local_port}", node.owner_login, node.ip),
+        None => println!("[setup] {} · local 127.0.0.1:{local_port} · waiting for the tailnet", tailscale.status().error.unwrap_or_default()),
     }
     let app = Arc::new(api::App {
         store: store::Store::with_history(push::config_dir().join("history.jsonl")),
@@ -102,9 +151,15 @@ async fn daemon() {
         push: push::Push::load(),
         awake: power::StayAwake::default(),
         tailscale,
+        lan: Arc::new(lan::Lan::load(push::config_dir().join("lan"), net::lan_port())),
+        phone: Default::default(),
     });
     write_pid_file();
     tokio::spawn(watch_agents(app.clone()));
+    tokio::spawn(serve_lan(app.clone()));
+    tokio::spawn(api::sweep_remote(app.clone()));
+    #[cfg(target_os = "linux")]
+    tokio::spawn(restore_on_stop());
 
     let local_server = axum::serve(local, api::local(app.clone()));
     let (served, watched) = tokio::join!(local_server, serve_tailnet(app));
@@ -122,13 +177,13 @@ async fn serve_tailnet(app: Arc<api::App>) {
     loop {
         let node = app.tailscale.node();
         if let Some(node) = node.filter(|n| bound != Some(n.ip)) {
-            let addr = SocketAddr::new(node.ip, TAILNET_PORT);
+            let addr = SocketAddr::new(node.ip, net::tailnet_port());
             match tokio::net::TcpListener::bind(addr).await {
                 Ok(listener) => {
                     println!("[setup] tailnet API listening on {addr} (owner {})", node.owner_login);
                     servers.abort_all();
                     bound = Some(node.ip);
-                    let service = api::tailnet(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
+                    let service = api::tailnet(app.clone()).into_make_service_with_connect_info::<lan::Conn>();
                     servers.spawn(async move {
                         if let Err(e) = axum::serve(listener, service).await {
                             eprintln!("tailnet server error: {e}");
@@ -150,6 +205,111 @@ async fn serve_tailnet(app: Arc<api::App>) {
                     bound = None;
                 }
             }
+        }
+    }
+}
+
+/// The local network API (docs/protocol.md): listens and advertises while `lan` isn't turned off
+/// in `~/.shedbell/flags`, and keeps the advertised addresses current as networks come and go.
+async fn serve_lan(app: Arc<api::App>) {
+    const CHECK: std::time::Duration = std::time::Duration::from_secs(5);
+    struct Running {
+        /// The acceptors and the HTTP server; dropping the set stops them.
+        _tasks: tokio::task::JoinSet<()>,
+        advert: Option<bonjour::Advert>,
+        advertised: Option<String>,
+    }
+    let port = app.lan.port();
+    let mut running: Option<Running> = None;
+    let mut last_error: Option<String> = None;
+    // What the log last said was advertised: re-registrations after Avahi restarts stay quiet.
+    let mut announced: Option<String> = None;
+    loop {
+        let wanted = net::flag("lan", true);
+        let addresses_changed = app.lan.refresh_addresses();
+        if !wanted && running.take().is_some() {
+            println!("[lan] turned off (lan=0): not listening, not advertising");
+            announced = None;
+        }
+        if !wanted {
+            app.lan.set_listening(false, None);
+        } else if running.is_none() {
+            match lan::bind(port) {
+                Ok(listeners) => {
+                    let mut tasks = tokio::task::JoinSet::new();
+                    let listener = lan::accept(app.lan.clone(), listeners, &mut tasks);
+                    let service = api::lan(app.clone()).into_make_service_with_connect_info::<lan::Conn>();
+                    tasks.spawn(async move {
+                        if let Err(e) = axum::serve(listener, service).await {
+                            eprintln!("lan server error: {e}");
+                        }
+                    });
+                    let addresses: Vec<String> = app.lan.addresses().iter().map(ToString::to_string).collect();
+                    println!("[lan] listening on port {port} (TLS) · {}", if addresses.is_empty() { "no Wi-Fi or Ethernet address yet".into() } else { addresses.join(", ") });
+                    app.lan.set_listening(true, None);
+                    running = Some(Running { _tasks: tasks, advert: None, advertised: None });
+                    last_error = None;
+                }
+                Err(e) => {
+                    if last_error.as_ref() != Some(&e) {
+                        println!("[lan] {e}; retrying");
+                    }
+                    // Not listening: the header and the pairing QR must not offer this path.
+                    app.lan.set_listening(false, Some(e.clone()));
+                    last_error = Some(e);
+                }
+            }
+        }
+        if let Some(running) = running.as_mut() {
+            let sid = app.lan.identity().map(|i| i.sid.clone());
+            let alive = running.advert.as_mut().is_some_and(bonjour::Advert::alive);
+            if addresses_changed || sid != running.advertised || !alive {
+                // Drop the old registration first: the new one has the same name.
+                running.advert = None;
+                running.advertised = None;
+                if let Some(sid) = sid {
+                    match bonjour::Advert::register(&sid, port) {
+                        Ok(advert) => {
+                            if addresses_changed || announced.as_ref() != Some(&sid) {
+                                println!("[lan] advertising {sid} as {}", bonjour::SERVICE_TYPE);
+                                announced = Some(sid.clone());
+                            }
+                            running.advert = Some(advert);
+                            running.advertised = Some(sid);
+                        }
+                        Err(e) => {
+                            if last_error.as_ref() != Some(&e) {
+                                println!("[lan] not advertised on the local network: {e}");
+                            }
+                            last_error = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(CHECK).await;
+    }
+}
+
+/// `shedbell lan reset`: through the running daemon, else on disk.
+async fn lan_command(args: &[String]) {
+    if args.first().map(String::as_str) != Some("reset") {
+        eprintln!("usage: shedbell lan reset");
+        std::process::exit(2);
+    }
+    let url = format!("http://127.0.0.1:{}/v1/lan/reset", net::local_port());
+    match reqwest::Client::new().post(&url).send().await {
+        Ok(response) if response.status().is_success() => {
+            let body: serde_json::Value = response.json().await.unwrap_or_default();
+            println!("New local network certificate (sid {}). Every iPhone enrolls again: open Shedbell on it while it can reach this machine over Tailscale, or scan the pairing QR code.", body["sid"].as_str().unwrap_or("?"));
+        }
+        Ok(response) => {
+            eprintln!("the daemon refused: {}", response.text().await.unwrap_or_default());
+            std::process::exit(1);
+        }
+        Err(_) => {
+            lan::reset_files(&push::config_dir().join("lan"));
+            println!("Shedbell isn't running; removed the local network certificate and device tokens. A new certificate is made when it starts.");
         }
     }
 }
@@ -191,7 +351,7 @@ async fn request(args: &[String]) {
         args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
     };
     let client = reqwest::Client::new();
-    let base = format!("http://127.0.0.1:{LOCAL_PORT}/v1/requests");
+    let base = format!("http://127.0.0.1:{}/v1/requests", net::local_port());
     let created: serde_json::Value = match client
         .post(&base)
         .json(&json!({
@@ -209,6 +369,9 @@ async fn request(args: &[String]) {
     };
     let id = created["id"].as_str().unwrap_or_default();
     println!("created {id}, waiting…");
+    if let Some(warning) = mcp::unreachable_warning(&client).await {
+        eprintln!("{}", warning.text());
+    }
     let wait: u64 = flag("--wait").and_then(|w| w.parse().ok()).unwrap_or(300);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
     let mut outage_started: Option<std::time::Instant> = None;

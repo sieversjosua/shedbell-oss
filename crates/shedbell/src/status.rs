@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use serde::Serialize;
 
 use crate::api::App;
+use crate::lan::{LanStatus, Via};
 use crate::tailscale::TailscaleStatus;
 
 #[derive(Serialize)]
@@ -15,8 +16,22 @@ pub struct Status {
     pub push: PushStatus,
     pub pending: usize,
     pub session_active: bool,
+    /// The request the live session streams, so an agent can tell "the human is on it right now".
+    pub session_request: Option<String>,
     /// "Stay reachable while agents work": whether it's on, and whether it's holding the display now.
     pub stay_awake: StayAwakeStatus,
+    pub phone: PhoneContact,
+    pub lan: LanStatus,
+}
+
+/// The last authenticated request from any phone, and the last time the app had trouble reaching
+/// the shed (its `{"t": "reach"}` report).
+#[derive(Clone, Default, Serialize)]
+pub struct PhoneContact {
+    pub last_contact_at: Option<u64>,
+    pub via: Option<Via>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_trouble: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -57,12 +72,16 @@ pub fn status(app: &App) -> Status {
             let (mode, devices) = app.push.mode();
             PushStatus { mode, devices }
         },
-        pending: app.store.list(false).len(),
+        // Agent requests only: a remote session isn't something waiting on the human.
+        pending: app.store.list(false).iter().filter(|r| r.kind == crate::protocol::Kind::Agent).count(),
         session_active: app.sessions.is_active(),
+        session_request: app.sessions.active_request(),
         stay_awake: StayAwakeStatus {
             while_agents: crate::net::flag("stay_awake_while_agents", false),
             agents_working: app.awake.agents_working(),
         },
+        phone: app.phone_contact(),
+        lan: app.lan.status(),
     }
 }
 
@@ -97,13 +116,27 @@ pub fn pairing(app: &App) -> Result<Pairing, String> {
             .error
             .unwrap_or_else(|| "Tailscale is down".into())
     })?;
-    let url = format!(
+    let mut url = format!(
         "shedbell://pair?v=1&host={}&ip={}&name={}&owner={}",
         encode(&node.host),
         node.ip,
         encode(display_name()),
         encode(&node.owner_login)
     );
+    // Enough to pair and enroll over the Wi-Fi alone, for a phone whose Tailscale doesn't work yet.
+    if let (true, Some(info)) = (app.lan.enabled(), app.lan.info()) {
+        match app.lan.pairing_code() {
+            Ok(code) => {
+                url.push_str(&format!("&sid={}&fp={}", encode(&info.sid), encode(&info.fingerprint)));
+                if !info.addresses.is_empty() {
+                    let addresses: Vec<String> = info.addresses.iter().map(|a| a.to_string()).collect();
+                    url.push_str(&format!("&lan={}", addresses.join(",")));
+                }
+                url.push_str(&format!("&code={}", encode(&code)));
+            }
+            Err(e) => println!("[lan] no pairing code: {e}"),
+        }
+    }
     Ok(Pairing { url })
 }
 

@@ -26,6 +26,9 @@ const PLI_INTERVAL: Duration = Duration::from_millis(500);
 const PING_INTERVAL: Duration = Duration::from_millis(250);
 /// How long the shed may stay unreachable before the session is reported as over.
 const ICE_GRACE: Duration = Duration::from_secs(15);
+/// How long setup may take before the first connect. Without it a path that never opens (UDP
+/// blocked, the shed's stream never started) leaves the phone on "Connecting" forever.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 /// `SO_NET_SERVICE_TYPE` = interactive video (<sys/socket.h>), the BSD form of `.interactiveVideo`.
 const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
 const NET_SERVICE_TYPE_VI: libc::c_int = 3;
@@ -255,8 +258,13 @@ fn run(
     let mut tick_channel: Option<ChannelId> = None;
     let mut last_ping = Instant::now();
     let mut disconnected_at: Option<Instant> = None;
+    let started = Instant::now();
+    let mut connected = false;
 
     while !shared.stop.load(Ordering::Relaxed) {
+        if !connected && started.elapsed() > CONNECT_DEADLINE {
+            return Err("connect timeout".into());
+        }
         if disconnected_at.is_some_and(|t| t.elapsed() > ICE_GRACE) {
             return Err("disconnected".into());
         }
@@ -277,7 +285,10 @@ fn run(
             }
             Output::Event(event) => {
                 match event {
-                    Event::Connected => cb.state(SB_STATE_CONNECTED, ""),
+                    Event::Connected => {
+                        connected = true;
+                        cb.state(SB_STATE_CONNECTED, "");
+                    }
                     Event::ChannelOpen(id, _) if id == channel => {
                         channel_open = true;
                         cb.state(SB_STATE_INPUT_READY, "");

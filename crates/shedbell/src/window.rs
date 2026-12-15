@@ -267,6 +267,12 @@ struct Seen {
 }
 
 impl WindowWatcher {
+    /// A watcher that never polls, for tests that don't look at windows.
+    #[cfg(test)]
+    pub fn idle() -> Arc<Self> {
+        Arc::new(Self { seen: Mutex::new(HashMap::new()) })
+    }
+
     pub fn spawn() -> Arc<Self> {
         let watcher = Arc::new(Self { seen: Mutex::new(HashMap::new()) });
         let polling = watcher.clone();
@@ -686,6 +692,23 @@ fn window_order() -> Vec<u32> {
         }
     }
     ids
+}
+
+/// Held for a session's life. Only Linux changes windows for a session (linux/window.rs).
+pub struct SessionLease;
+
+impl SessionLease {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+/// The phone's free screen area: only Linux can shape windows for it so far.
+pub fn prefer_viewport(_width: f64, _height: f64) {}
+
+/// Something the human should know when a session starts on `target`.
+pub fn session_hint(_target: &Target) -> Option<String> {
+    None
 }
 
 #[cfg(test)]

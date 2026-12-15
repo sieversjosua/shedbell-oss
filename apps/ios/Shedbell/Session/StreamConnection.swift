@@ -15,6 +15,9 @@ enum StreamEvent: Sendable {
     case notice(String)
     /// A login was typed; `password` false: its password field comes on the next page.
     case filled(password: Bool)
+    /// The shed ended the session on purpose (`{"t":"ended","reason":…}`): `replaced` when another
+    /// device opened one, `closed` when the request was closed. Never reconnected on its own.
+    case ended(reason: String)
 }
 
 /// The browser window and HTTPS host verified by the Mac.
@@ -35,6 +38,8 @@ struct ShedFocus: Equatable, Sendable {
     var site: String?
     var loginTarget: AutofillTarget?
     var onePassword: AutofillTarget?
+    /// A browser that doesn't show the shed its fields: no tap can make `field` appear.
+    var unreadable = false
 }
 
 /// A message from the shed on the `input` channel (docs/protocol.md).
@@ -45,8 +50,10 @@ private struct ShedMessage: Decodable {
     let site: String?
     let loginTarget: AutofillTarget?
     let onePassword: AutofillTarget?
+    let unreadable: Bool?
     let text: String?
     let password: Bool?
+    let reason: String?
 }
 
 struct StreamSetupError: LocalizedError {
@@ -173,11 +180,14 @@ private final class StreamSink {
             case "focus":
                 onEvent(.focus(ShedFocus(
                     field: message.field.flatMap(ShedFocus.Field.init), site: message.site,
-                    loginTarget: message.loginTarget, onePassword: message.onePassword)))
+                    loginTarget: message.loginTarget, onePassword: message.onePassword,
+                    unreadable: message.unreadable ?? false)))
             case "notice":
                 if let text = message.text { onEvent(.notice(text)) }
             case "filled":
                 onEvent(.filled(password: message.password ?? false))
+            case "ended":
+                onEvent(.ended(reason: message.reason ?? "closed"))
             default: break
             }
         default: break

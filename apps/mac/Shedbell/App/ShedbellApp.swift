@@ -7,14 +7,16 @@ import SwiftUI
 struct ShedbellApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var model = AppDelegate.model
+    @ObservedObject private var machines = AppDelegate.machines
 
     var body: some Scene {
         MenuBarExtra {
-            MenuContent().environmentObject(model)
+            MenuContent().environmentObject(model).environmentObject(machines)
         } label: {
             Image(nsImage: model.isReady || !model.daemonReachable ? MenuBarIcon.regular : MenuBarIcon.dimmed)
-            if !model.pending.isEmpty {
-                Text(String(model.pending.count))
+            let waiting = model.pending.count + machines.waiting.count
+            if waiting > 0 {
+                Text(String(waiting))
             }
         }
         .menuBarExtraStyle(.menu)
@@ -24,18 +26,22 @@ struct ShedbellApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static let model = AppModel()
+    /// The other Shedbell machines on the tailnet and their requests.
+    static let machines = Machines()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Under XCTest the app is only a host: no daemon, no windows, no single-instance exit.
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
         quitIfAlreadyRunning()
         Self.model.start()
+        Self.machines.start()
         let firstRun = !UserDefaults.standard.bool(forKey: "setupShown")
         UserDefaults.standard.set(true, forKey: "setupShown")
         openSetupSoon(always: firstRun)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Self.machines.stop()
         Self.model.stop()
     }
 

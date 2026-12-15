@@ -3,15 +3,40 @@ import SwiftUI
 /// The native menu behind the menu bar icon.
 struct MenuContent: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var machines: Machines
 
     var body: some View {
         Text(headline)
         if let detail {
             Text(detail)
         }
+        if !machines.waiting.isEmpty {
+            Divider()
+            Text("Waiting on other machines")
+            ForEach(machines.waiting) { item in
+                Button {
+                    machines.open(item)
+                } label: {
+                    Text(item.request.reason)
+                    Text(remoteDetail(item))
+                }
+            }
+        }
+        if !machines.sheds.isEmpty {
+            Divider()
+            Text("Control another machine")
+            ForEach(machines.sheds, id: \.id) { shed in
+                Button {
+                    machines.connect(to: shed)
+                } label: {
+                    Text(machineLabel(shed))
+                }
+                .disabled(machines.connecting.contains(shed.id))
+            }
+        }
         if !model.pending.isEmpty {
             Divider()
-            Text("Waiting for you")
+            Text("Waiting on this Mac")
             ForEach(model.pending) { request in
                 Menu {
                     Text(describe(request))
@@ -37,7 +62,8 @@ struct MenuContent: View {
     private var headline: String {
         guard model.daemonReachable else { return "Shedbell: starting…" }
         if model.status?.sessionActive == true { return "Shedbell: streaming to your iPhone" }
-        if !model.pending.isEmpty { return "Shedbell: \(model.pending.count) request\(model.pending.count == 1 ? "" : "s") waiting" }
+        let waiting = model.pending.count + machines.waiting.count
+        if waiting > 0 { return "Shedbell: \(waiting) request\(waiting == 1 ? "" : "s") waiting" }
         return model.isReady ? "Shedbell: ready" : "Shedbell: needs attention"
     }
 
@@ -56,7 +82,24 @@ struct MenuContent: View {
         }
     }
 
-    private func describe(_ request: HelpRequest) -> String {
+    private func remoteDetail(_ item: ShedRequest) -> String {
+        var parts = [item.shedName]
+        if let context = item.request.context { parts.append(context) }
+        if let created = item.request.createdAt {
+            parts.append(created.formatted(.relative(presentation: .named)))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func machineLabel(_ shed: ShedClient) -> String {
+        if machines.connecting.contains(shed.id) { return "\(shed.displayName): connecting…" }
+        switch machines.reachability(of: shed) {
+        case .unreachable?: return "\(shed.displayName) (unreachable)"
+        default: return shed.displayName
+        }
+    }
+
+    private func describe(_ request: LocalRequest) -> String {
         var parts = [model.age(of: request)]
         if let agent = request.agent, !agent.isEmpty { parts.insert(agent, at: 0) }
         if let app = request.app, !app.isEmpty { parts.append(app) }

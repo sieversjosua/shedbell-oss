@@ -9,12 +9,53 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::watch;
 
-use crate::protocol::{CreateRequest, Request, Status, now_ms};
+use crate::protocol::{CreateRequest, Kind, Request, Status, now_ms};
 
 /// Closed requests reloaded at startup.
 const HISTORY_LOAD: usize = 50;
 /// Pending requests older than this are not resurrected after a restart.
 const PENDING_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// A phone fetching a request is journaled the first time, then at most this often: the app
+/// polls, and every journal line stays on disk.
+const SEEN_JOURNAL_MS: u64 = 60_000;
+
+/// What `Store::update` changed: nothing, something minor (memory only), or something to journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    None,
+    Quiet,
+    Journal,
+}
+
+/// A push attempt's result went out (`Ok`) or failed with this reason.
+pub fn mark_pushed(request: &mut Request, outcome: &Result<(), String>, now: u64) -> Change {
+    match outcome {
+        Ok(()) => {
+            request.pushed_at = Some(now);
+            request.push_error = None;
+        }
+        Err(e) => request.push_error = Some(e.clone()),
+    }
+    Change::Journal
+}
+
+/// A phone fetched the request (or a list that included it). Only pending requests count.
+pub fn mark_seen(request: &mut Request, now: u64) -> Change {
+    if request.status != Status::Pending {
+        return Change::None;
+    }
+    let journal = request.seen_at.is_none_or(|t| now.saturating_sub(t) >= SEEN_JOURNAL_MS);
+    request.seen_at = Some(now);
+    if journal { Change::Journal } else { Change::Quiet }
+}
+
+/// A phone started a live session on the request.
+pub fn mark_session(request: &mut Request, now: u64) -> Change {
+    request.session_at = Some(now);
+    request.seen_at = Some(now);
+    Change::Journal
+}
 
 #[derive(Default)]
 pub struct Store {
@@ -52,8 +93,8 @@ impl Store {
         store
     }
 
-    pub fn create(&self, input: CreateRequest) -> Request {
-        self.insert(input, None)
+    pub fn create(&self, input: CreateRequest, kind: Kind) -> Request {
+        self.insert(input, kind, None)
     }
 
     pub fn create_approval(&self, approval: crate::approval::Approval) -> Request {
@@ -66,16 +107,17 @@ impl Store {
             ask: None,
             silent: false,
         };
-        self.insert(input, Some(std::sync::Arc::new(approval)))
+        self.insert(input, Kind::Agent, Some(std::sync::Arc::new(approval)))
     }
 
-    fn insert(&self, input: CreateRequest, approval: Option<std::sync::Arc<crate::approval::Approval>>) -> Request {
+    fn insert(&self, input: CreateRequest, kind: Kind, approval: Option<std::sync::Arc<crate::approval::Approval>>) -> Request {
         let now = now_ms();
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         let request = Request {
             // Pushes contain only this ID. The reserved non-hex prefix lets iOS skip WebRTC.
             id: if approval.is_some() { format!("r_op{now:x}{n:02x}") } else { format!("r_{now:x}{n:02x}") },
             approval,
+            kind,
             status: Status::Pending,
             reason: input.reason,
             login: input.login,
@@ -87,6 +129,10 @@ impl Store {
             note: None,
             ask: input.ask.filter(|s| !s.is_empty()),
             answer: None,
+            pushed_at: None,
+            push_error: None,
+            seen_at: None,
+            session_at: None,
         };
         let (tx, _) = watch::channel(request.clone());
         self.lock().insert(request.id.clone(), tx);
@@ -102,7 +148,7 @@ impl Store {
     /// Subscribe before reading the list. A concurrent change can cause an extra refresh,
     /// but can never be missed between the snapshot and the next wait.
     pub async fn revision_after(&self, since: Option<u64>) -> u64 {
-        let mut rx = self.revision.subscribe();
+        let mut rx = self.watch_changes();
         if let Some(since) = since {
             let _ = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
@@ -154,8 +200,25 @@ impl Store {
             true
         });
         let current = tx.borrow().clone();
+        drop(requests);
         if changed {
             self.revision.send_modify(|n| *n += 1);
+            self.record(&current);
+        }
+        Some(current)
+    }
+
+    /// Changes a request in place (delivery fields); `f` says whether that's worth a journal line.
+    pub fn update(&self, id: &str, f: impl FnOnce(&mut Request) -> Change) -> Option<Request> {
+        let requests = self.lock();
+        let tx = requests.get(id)?;
+        let mut change = Change::None;
+        tx.send_if_modified(|r| {
+            change = f(r);
+            !matches!(change, Change::None)
+        });
+        let current = tx.borrow().clone();
+        if matches!(change, Change::Journal) {
             self.record(&current);
         }
         Some(current)
@@ -181,6 +244,10 @@ impl Store {
         }
     }
 
+    pub fn watch_changes(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
     pub fn subscribe(&self, id: &str) -> Option<watch::Receiver<Request>> {
         self.lock().get(id).map(watch::Sender::subscribe)
     }
@@ -204,7 +271,7 @@ mod tests {
         tokio::pin!(wait);
         assert!(timeout(Duration::from_millis(10), &mut wait).await.is_err());
 
-        let request = store.create(serde_json::from_str(r#"{"reason":"test"}"#).unwrap());
+        let request = store.create(serde_json::from_str(r#"{"reason":"test"}"#).unwrap(), Kind::Agent);
         let created = timeout(Duration::from_secs(1), wait).await.unwrap();
         assert_ne!(created, initial);
 
@@ -213,5 +280,107 @@ mod tests {
         assert_ne!(closed, created);
         store.close(&request.id, Status::Resolved, None, None);
         assert_eq!(store.revision_after(None).await, closed);
+    }
+
+
+    #[test]
+    fn creating_and_closing_bump_the_inbox_version() {
+        let store = Store::default();
+        let changes = store.watch_changes();
+        let start = *changes.borrow();
+        let request = store.create(input(), Kind::Agent);
+        assert_eq!(*changes.borrow(), start + 1);
+        store.update(&request.id, |r| mark_seen(r, now_ms()));
+        assert_eq!(*changes.borrow(), start + 1, "seeing a request is not an inbox change");
+        store.close(&request.id, Status::Resolved, None, None);
+        assert_eq!(*changes.borrow(), start + 2);
+        store.close(&request.id, Status::Declined, None, None);
+        assert_eq!(*changes.borrow(), start + 2, "closing twice changes nothing");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_inbox_wakes_on_a_new_request() {
+        let store = std::sync::Arc::new(Store::default());
+        let mut changes = store.watch_changes();
+        let after = *changes.borrow();
+        let creator = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            creator.create(input(), Kind::Agent);
+        });
+        let woken = tokio::time::timeout(std::time::Duration::from_secs(2), changes.wait_for(|v| *v != after)).await;
+        assert!(matches!(woken, Ok(Ok(_))), "the waiter should wake when a request arrives");
+    }
+
+    fn input() -> CreateRequest {
+        CreateRequest { login: false, reason: "GitHub sign-in".into(), app: None, title: None, agent: None, ask: None, silent: false }
+    }
+
+    #[test]
+    fn delivery_fields_update_and_persist() {
+        let path = std::env::temp_dir().join(format!("shedbell-store-{}-{}.jsonl", std::process::id(), now_ms()));
+        let store = Store::with_history(path.clone());
+        let created = store.create(input(), Kind::Agent);
+        assert_eq!((created.pushed_at, created.seen_at, created.session_at), (None, None, None));
+
+        let failed = store.update(&created.id, |r| mark_pushed(r, &Err("relay unreachable".into()), 1_000)).unwrap();
+        assert_eq!(failed.push_error.as_deref(), Some("relay unreachable"));
+        assert_eq!(failed.pushed_at, None);
+        let pushed = store.update(&created.id, |r| mark_pushed(r, &Ok(()), 2_000)).unwrap();
+        assert_eq!((pushed.pushed_at, pushed.push_error.as_deref()), (Some(2_000), None), "success clears the error");
+
+        // Seen: journaled the first time, then only memory until a minute passed.
+        let mut r = pushed.clone();
+        assert_eq!(mark_seen(&mut r, 10_000), Change::Journal);
+        assert_eq!(mark_seen(&mut r, 20_000), Change::Quiet);
+        assert_eq!(r.seen_at, Some(20_000));
+        assert_eq!(mark_seen(&mut r, 80_000), Change::Journal);
+        store.update(&created.id, |r| mark_seen(r, 10_000));
+        store.update(&created.id, |r| mark_session(r, 30_000));
+
+        // Closed requests are not "seen" any more.
+        let closed = store.close(&created.id, Status::Resolved, None, None).unwrap();
+        let mut c = closed.clone();
+        assert_eq!(mark_seen(&mut c, 90_000), Change::None);
+
+        // The journal keeps the fields across a restart.
+        let reloaded = Store::with_history(path.clone()).get(&created.id).unwrap();
+        assert_eq!(reloaded.pushed_at, Some(2_000));
+        assert_eq!(reloaded.session_at, Some(30_000));
+        assert_eq!(reloaded.seen_at, Some(30_000));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn old_journal_lines_load_without_delivery_fields() {
+        let line = r#"{"id":"r_1","status":"pending","reason":"x","app":null,"title":null,"agent":null,"created_at":1,"updated_at":1,"note":null}"#;
+        let request: Request = serde_json::from_str(line).unwrap();
+        assert_eq!((request.pushed_at, request.push_error, request.seen_at, request.session_at), (None, None, None, None));
+    }
+
+    fn input_with(reason: &str) -> CreateRequest {
+        CreateRequest { login: false, reason: reason.into(), app: None, title: None, agent: None, ask: None, silent: true }
+    }
+
+    #[test]
+    fn journal_lines_without_kind_are_agent_requests() {
+        let path = std::env::temp_dir().join(format!("shedbell-store-{}.jsonl", now_ms()));
+        let line = format!(
+            r#"{{"id":"r_old","status":"pending","reason":"Sign in","app":null,"title":null,"agent":null,"created_at":{0},"updated_at":{0},"note":null}}"#,
+            now_ms()
+        );
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        let store = Store::with_history(path.clone());
+        assert_eq!(store.get("r_old").map(|r| r.kind), Some(Kind::Agent));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn kind_survives_the_journal() {
+        let path = std::env::temp_dir().join(format!("shedbell-store-kind-{}.jsonl", now_ms()));
+        let remote = Store::with_history(path.clone()).create(input_with("Remote session"), Kind::Remote);
+        let reloaded = Store::with_history(path.clone());
+        assert_eq!(reloaded.get(&remote.id).map(|r| r.kind), Some(Kind::Remote));
+        let _ = std::fs::remove_file(path);
     }
 }

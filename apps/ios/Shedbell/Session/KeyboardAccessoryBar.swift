@@ -36,14 +36,14 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
             textKey("Esc", label: "Escape") { $0.onKey(.escape) },
         ], to: editing)
 
-        add([
+        let arrowKeys = [
             arrowKey("arrow.left", label: "Left arrow", .left),
             arrowKey("arrow.up", label: "Up arrow", .up),
             arrowKey("arrow.down", label: "Down arrow", .down),
             arrowKey("arrow.right", label: "Right arrow", .right),
-        ], to: arrows)
-        let keys = arrows.arrangedSubviews.filter { $0 is UIButton }
-        for key in keys.dropFirst() { key.widthAnchor.constraint(equalTo: keys[0].widthAnchor).isActive = true }
+        ]
+        add(arrowKeys + [navigationMenu()], to: arrows)
+        for key in arrowKeys.dropFirst() { key.widthAnchor.constraint(equalTo: arrowKeys[0].widthAnchor).isActive = true }
         arrows.setContentHuggingPriority(.init(100), for: .horizontal)
         arrows.isHidden = true
 
@@ -70,7 +70,7 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
             self?.keyInput?.onLogin()
         }, for: .primaryActionTriggered)
 
-        // A saved login from this iPhone (Passwords, 1Password…), typed into the Mac's field.
+        // A saved login from this iPhone (Passwords, 1Password…), typed into the shed's field.
         loginKey = symbolKey("key", label: "Fill a saved login") { $0.onLogin() }
         // ⌘C on the shed; the shed's clipboard watcher then offers the text as an answer.
         let copy = symbolKey("doc.on.doc", label: "Copy on shed") { $0.onKey(.copy) }
@@ -261,6 +261,23 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
     ) -> UIButton {
         let button = key(keyConfiguration(symbol: symbol), label: label, width: Self.keyWidth, resting: resting)
         button.addAction(primaryAction(action), for: .primaryActionTriggered)
+        return button
+    }
+
+    /// Beside the arrows: the navigation keys a phone keyboard lacks, one tap each.
+    private func navigationMenu() -> UIButton {
+        let entries: [(String, String, InputEvent.Key)] = [
+            ("Home", "arrow.up.to.line", .home),
+            ("End", "arrow.down.to.line", .end),
+            ("Page Up", "chevron.up.2", .pageUp),
+            ("Page Down", "chevron.down.2", .pageDown),
+            ("Delete Forward", "delete.right", .forwardDelete),
+        ]
+        let button = key(keyConfiguration(symbol: "ellipsis"), label: "More keys", width: Self.keyWidth)
+        button.showsMenuAsPrimaryAction = true
+        button.menu = UIMenu(children: entries.map { title, symbol, key in
+            UIAction(title: title, image: UIImage(systemName: symbol)) { [weak self] _ in self?.press(key) }
+        })
         return button
     }
 

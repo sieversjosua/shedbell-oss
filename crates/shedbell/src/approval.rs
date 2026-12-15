@@ -106,7 +106,7 @@ mod tests {
             assert!(store.approve(&id, "request-1").is_none());
         }
         let ordinary =
-            store.create(serde_json::from_str(r#"{"reason":"help","approval":{}}"#).unwrap());
+            store.create(serde_json::from_str(r#"{"reason":"help","approval":{}}"#).unwrap(), crate::protocol::Kind::Agent);
         assert!(store.approve(&ordinary.id, "request-1").is_none());
         assert!(
             store

@@ -15,7 +15,6 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::json;
 
-const LOCAL: &str = "http://127.0.0.1:8641/v1/requests";
 const TIMEOUT: Duration = Duration::from_secs(3);
 /// Input more recent than this means a human is at the Mac and will see the terminal anyway.
 const AT_THE_MAC: f64 = 120.0;
@@ -90,7 +89,7 @@ async fn handle(event: Event) {
         "title": (!project.is_empty()).then_some(project.clone()),
         "agent": if project.is_empty() { "Claude Code".to_string() } else { format!("Claude Code · {project}") },
     });
-    let Ok(response) = reqwest::Client::new().post(LOCAL).json(&body).send().await else { return };
+    let Ok(response) = reqwest::Client::new().post(requests_url()).json(&body).send().await else { return };
     let created: serde_json::Value = response.json().await.unwrap_or_default();
     if let Some(id) = created["id"].as_str() {
         if let Some(dir) = state.parent() {
@@ -122,7 +121,7 @@ fn kind(event: &Event) -> Kind {
 async fn withdraw(state: &PathBuf) {
     let Ok(id) = std::fs::read_to_string(state) else { return };
     let _ = std::fs::remove_file(state);
-    let _ = reqwest::Client::new().post(format!("{LOCAL}/{}/cancel", id.trim())).send().await;
+    let _ = reqwest::Client::new().post(format!("{}/{}/cancel", requests_url(), id.trim())).send().await;
 }
 
 fn state_file(session: &str) -> PathBuf {
@@ -164,4 +163,9 @@ fn seconds_since_input() -> f64 {
 fn seconds_since_input() -> f64 {
     // No compositor-wide idle query yet. Only explicit hook_when_active opts into auto-ringing.
     0.0
+}
+
+/// The local API's requests (`SHEDBELL_LOCAL_PORT` for a side-by-side dev daemon).
+fn requests_url() -> String {
+    format!("http://127.0.0.1:{}/v1/requests", crate::net::local_port())
 }

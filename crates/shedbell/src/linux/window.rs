@@ -1,11 +1,34 @@
 //! Hyprland window selection and layout coordinates, shared by capture and input.
 
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+
+/// How long a browser takes to put a newly selected tab's title on its window.
+const TAB_SETTLE: Duration = Duration::from_millis(300);
+/// Window classes that are terminals (`org.omarchy.*` are terminal apps on Omarchy).
+const TERMINALS: [&str; 7] = ["foot", "kitty", "alacritty", "ghostty", "wezterm", "terminal", "org.omarchy."];
+
+// Note for the dispatches below: `hl.dsp.window.float` takes enable/disable; anything else toggles.
+
+/// The window's shape during a session when the phone doesn't say: what suits both a phone and a
+/// foldable, and narrow enough for sites to use their mobile layout.
+const DEFAULT_VIEWPORT: (f64, f64) = (640.0, 860.0);
+/// Room left around a shaped window, as a share of the monitor.
+const SHAPE_FIT: f64 = 0.94;
+/// How long a browser gets to take on the new size before capture starts.
+const SHAPE_SETTLE: Duration = Duration::from_millis(400);
+/// Words in the window classes of browsers, which hide their tabs and toolbar when told they are
+/// fullscreen: `google-chrome`, `chromium`, `org.mozilla.firefox`, `brave-browser`, `microsoft-edge`, `zen`.
+const BROWSERS: [&str; 8] = ["chrome", "chromium", "firefox", "brave", "vivaldi", "edge", "librewolf", "zen"];
+/// Hyprland's fullscreen mode that hides everything but the app's content.
+const FULLSCREEN: u8 = 2;
 
 pub const SCREEN: &str = "Screen";
 
@@ -37,6 +60,23 @@ struct Client {
     mapped: bool,
     hidden: bool,
     monitor: i32,
+    #[serde(default)]
+    floating: bool,
+    #[serde(default)]
+    fullscreen: u8,
+    /// Fullscreen as the app is told: it can differ from how Hyprland shows the window.
+    #[serde(rename = "fullscreenClient", default)]
+    fullscreen_client: u8,
+    #[serde(default)]
+    workspace: Workspace,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Workspace {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -50,6 +90,12 @@ pub struct Monitor {
     scale: f64,
     transform: u32,
     focused: bool,
+    #[serde(rename = "dpmsStatus", default = "awake")]
+    dpms_status: bool,
+}
+
+fn awake() -> bool {
+    true
 }
 
 impl Monitor {
@@ -116,23 +162,39 @@ pub enum Choice<'a> {
     Screen,
 }
 
+fn socket_path() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let instance = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    Some(PathBuf::from(runtime).join("hypr").join(instance).join(".socket.sock"))
+}
+
+/// A hyprctl command, over Hyprland's socket: this runs per pointer event, and starting hyprctl
+/// costs 2.5 ms against 0.15 ms here. `["-j", "clients"]` asks for JSON.
 pub fn command(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("hyprctl")
-        .args(args)
-        .output()
-        .map_err(|e| format!("hyprctl: {e}"))?;
-    if !output.status.success()
-        || String::from_utf8_lossy(&output.stdout)
-            .trim_start()
-            .starts_with("error:")
-    {
-        return Err(format!(
-            "hyprctl failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    let (flags, words) = match args {
+        ["-j", rest @ ..] => ("j", rest),
+        rest => ("", rest),
+    };
+    let path = socket_path().ok_or("not in a Hyprland session")?;
+    let mut socket = UnixStream::connect(path).map_err(|e| format!("Hyprland socket: {e}"))?;
+    socket.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+    socket.write_all(format!("{flags}/{}", words.join(" ")).as_bytes()).map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    socket.read_to_string(&mut reply).map_err(|e| e.to_string())?;
+    if reply.trim_start().starts_with("error:") {
+        return Err(format!("Hyprland: {reply}"));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(reply)
+}
+
+/// Turns sleeping displays back on; true if any slept. With DPMS off Hyprland renders nothing, so
+/// wf-recorder never gets a first frame and the phone waits on "Connecting".
+pub fn wake_displays() -> Result<bool, String> {
+    if monitors()?.iter().all(|m| m.dpms_status) {
+        return Ok(false);
+    }
+    command(&["dispatch", r#"hl.dsp.dpms({ action = "on" })"#])?;
+    Ok(true)
 }
 
 fn monitors() -> Result<Vec<Monitor>, String> {
@@ -214,29 +276,294 @@ pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
         };
         return Ok((Source::Display(m), t));
     }
-    let windows = clients()?;
-    let active = command(&["-j", "activewindow"])
-        .ok()
-        .and_then(|s| serde_json::from_str::<Client>(&s).ok());
-    let selected = match choice {
+    let mut windows = clients()?;
+    let address = match choice {
         Choice::Window(id) => windows
             .iter()
             .find(|c| window_id(&c.address) == Some(id))
-            .ok_or("window is gone")?,
+            .ok_or("window is gone")?
+            .address
+            .clone(),
         Choice::Hints { app, title, recent } => {
-            let matches = |c: &&Client| {
-                app.is_none_or(|a| c.class.to_lowercase().contains(&a.to_lowercase()))
-                    && title.is_none_or(|t| c.title.to_lowercase().contains(&t.to_lowercase()))
-            };
-            windows.iter().filter(matches).min_by_key(|c| {
-                (recent.iter().position(|id| Some(*id) == window_id(&c.address)).unwrap_or(usize::MAX),
-                 active.as_ref().is_none_or(|a| a.address != c.address))
-            }).ok_or("no window matches the requested app/title; use its Hyprland class or choose Screen")?
+            if let Some(title) = title {
+                if select_matching_tab(&windows, app, title) {
+                    std::thread::sleep(TAB_SETTLE);
+                    windows = clients()?;
+                }
+            }
+            let active = active_client();
+            choose(&windows, active.as_ref().map(|c| c.address.as_str()), app, title, recent)
+                .ok_or("no windows are open; choose Screen")?
+                .address
+                .clone()
         }
         Choice::Screen => unreachable!("handled above"),
     };
-    let target = target(selected, &monitors()?)?;
+    let monitors = monitors()?;
+    let by_address = |windows: Vec<Client>| windows.into_iter().find(|c| c.address == address).ok_or("window is gone");
+    let mut selected = by_address(windows)?;
+    if adopt_orphan(&selected, &monitors)? {
+        selected = by_address(clients()?)?;
+    }
+    if crate::net::flag("phone_shape", true) {
+        if let Err(e) = shape(&selected, &monitors) {
+            println!("[window] could not shape the window: {e}");
+        }
+    }
+    let target = target(&by_address(clients()?)?, &monitors)?;
     Ok((Source::Window(target.window_id), target))
+}
+
+/// When a display is unplugged, Hyprland keeps its workspaces but shows them on no monitor: their
+/// windows report monitor -1 and can't be captured. Moves the window's workspace onto the focused
+/// monitor (the session then focuses the window, which shows it). True if it moved.
+fn adopt_orphan(c: &Client, monitors: &[Monitor]) -> Result<bool, String> {
+    if monitors.iter().any(|m| m.id == c.monitor) {
+        return Ok(false);
+    }
+    let monitor = monitors
+        .iter()
+        .find(|m| m.focused)
+        .or_else(|| monitors.first())
+        .ok_or("no active monitor")?;
+    let workspace = if c.workspace.name.is_empty() { c.workspace.id.to_string() } else { c.workspace.name.clone() };
+    dispatch(&format!(
+        "hl.dsp.workspace.move({{workspace={},monitor={}}})",
+        lua_string(&workspace),
+        lua_string(&monitor.name)
+    ))?;
+    let started = Instant::now();
+    while started.elapsed() < SHAPE_SETTLE {
+        let now = clients()?.into_iter().find(|n| n.address == c.address).ok_or("window is gone")?;
+        if now.monitor == monitor.id {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    println!("[window] moved workspace {workspace} onto {}: its display is gone", monitor.name);
+    Ok(true)
+}
+
+/// A Lua string literal, for dispatch arguments.
+fn lua_string(text: &str) -> String {
+    let mut quoted = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' | '\\' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            '\n' => quoted.push_str("\\n"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+struct Shaped {
+    address: String,
+    floating: bool,
+    fullscreen: u8,
+    fullscreen_client: u8,
+    /// Whether the app was told it is fullscreen, to hide a browser's bars.
+    bars_hidden: bool,
+    at: [f64; 2],
+    size: [f64; 2],
+}
+
+/// The window currently in a phone's shape, and what it looked like before.
+static SHAPED: Mutex<Option<Shaped>> = Mutex::new(None);
+/// Live sessions (and sessions starting): a window goes back when the last one ends.
+static SESSIONS: AtomicUsize = AtomicUsize::new(0);
+static VIEWPORT: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+
+fn locked<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The viewer's free area for video in points (a phone's screen, a Mac's window), for the next session.
+pub fn prefer_viewport(width: f64, height: f64) {
+    *locked(&VIEWPORT) = (width >= 200.0 && height >= 200.0).then_some((width, height));
+}
+
+/// Held for a session's life, from before its window is chosen.
+pub struct SessionLease;
+
+impl SessionLease {
+    pub fn new() -> Self {
+        SESSIONS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        if SESSIONS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            restore_shape();
+        }
+    }
+}
+
+/// Fits the viewport's aspect into `area`, never upscaling it.
+fn phone_size(viewport: (f64, f64), area: Rect) -> (f64, f64) {
+    let fit = (area.width * SHAPE_FIT / viewport.0).min(area.height * SHAPE_FIT / viewport.1).min(1.0);
+    ((viewport.0 * fit).round(), (viewport.1 * fit).round())
+}
+
+/// Tiled windows arrive as wide strips the phone shows tiny. During a session the window floats in
+/// the viewer's shape (a phone, or a window on a Mac), so its page lays out for it and fills it: no
+/// pinch and pan. A window already shaped is only resized when the viewer's shape changed.
+///
+/// A browser is also told it is fullscreen while Hyprland keeps it in that shape: it then hides its
+/// tabs and toolbar, which otherwise take a sixth of a phone-sized window, and the page gets that room.
+fn shape(c: &Client, monitors: &[Monitor]) -> Result<(), String> {
+    let area = monitors.iter().find(|m| m.id == c.monitor).ok_or("window has no active monitor")?.frame();
+    let viewport = locked(&VIEWPORT).unwrap_or(DEFAULT_VIEWPORT);
+    let (width, height) = phone_size(viewport, area);
+    let window = format!("window=\"address:{}\"", c.address);
+    let shaped = locked(&SHAPED).as_ref().is_some_and(|s| s.address == c.address);
+    if shaped {
+        if (c.size[0] - width).abs() < 1.0 && (c.size[1] - height).abs() < 1.0 {
+            return Ok(());
+        }
+    } else {
+        restore_shape();
+        // Recorded before the first change, so a dispatch failing halfway still gets put back.
+        *locked(&SHAPED) = Some(Shaped {
+            address: c.address.clone(),
+            floating: c.floating,
+            fullscreen: c.fullscreen,
+            fullscreen_client: c.fullscreen_client,
+            bars_hidden: false,
+            at: c.at,
+            size: c.size,
+        });
+        if c.fullscreen != 0 {
+            dispatch(&format!("hl.dsp.window.fullscreen({{action=\"unset\",{window}}})"))?;
+        }
+        if !c.floating {
+            dispatch(&format!("hl.dsp.window.float({{action=\"enable\",{window}}})"))?;
+        }
+        if is_browser(&c.class) && crate::net::flag("hide_browser_bars", true) {
+            match fullscreen_client(&window, FULLSCREEN) {
+                Ok(()) => {
+                    if let Some(s) = locked(&SHAPED).as_mut() {
+                        s.bars_hidden = true;
+                    }
+                }
+                Err(e) => println!("[window] could not hide the browser's bars: {e}"),
+            }
+        }
+    }
+    dispatch(&format!("hl.dsp.window.resize({{x={width},y={height},{window}}})"))?;
+    let x = (area.x + (area.width - width) / 2.0).round();
+    let y = (area.y + (area.height - height) / 2.0).round();
+    dispatch(&format!("hl.dsp.window.move({{x={x},y={y},{window}}})"))?;
+    let started = Instant::now();
+    while started.elapsed() < SHAPE_SETTLE {
+        std::thread::sleep(Duration::from_millis(25));
+        let now = clients()?.into_iter().find(|n| n.address == c.address).ok_or("window is gone")?;
+        if (now.size[0] - width).abs() < 1.0 && (now.size[1] - height).abs() < 1.0 {
+            break;
+        }
+    }
+    println!("[window] shaped to {width}x{height} for the viewer");
+    Ok(())
+}
+
+/// Puts the shaped window back as it was, if one is shaped.
+pub fn restore_shape() {
+    let Some(shaped) = locked(&SHAPED).take() else { return };
+    let window = format!("window=\"address:{}\"", shaped.address);
+    // On its own: the window's shape still goes back if Hyprland refuses this.
+    if shaped.bars_hidden {
+        if let Err(e) = fullscreen_client(&window, shaped.fullscreen_client) {
+            println!("[window] could not show the browser's bars again: {e}");
+        }
+    }
+    let result = (|| {
+        if shaped.floating {
+            let [width, height] = shaped.size;
+            let [x, y] = shaped.at;
+            dispatch(&format!("hl.dsp.window.resize({{x={width},y={height},{window}}})"))?;
+            dispatch(&format!("hl.dsp.window.move({{x={x},y={y},{window}}})"))?;
+        } else {
+            dispatch(&format!("hl.dsp.window.float({{action=\"disable\",{window}}})"))?;
+        }
+        if shaped.fullscreen != 0 {
+            dispatch(&format!("hl.dsp.window.fullscreen({{action=\"set\",{window}}})"))?;
+        }
+        Ok::<(), String>(())
+    })();
+    if let Err(e) = result {
+        println!("[window] could not restore the window: {e}");
+    }
+}
+
+/// Tells the app whether it is fullscreen, without changing how Hyprland shows the window.
+fn fullscreen_client(window: &str, mode: u8) -> Result<(), String> {
+    dispatch(&format!("hl.dsp.window.fullscreen_state({{internal=0,client={mode},{window}}})"))
+}
+
+fn is_browser(class: &str) -> bool {
+    class.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|word| BROWSERS.contains(&word))
+}
+
+fn dispatch(call: &str) -> Result<(), String> {
+    let reply = command(&["dispatch", call])?;
+    if reply.trim() == "ok" { Ok(()) } else { Err(reply) }
+}
+
+/// Something the human should know when a session starts on `target`.
+pub fn session_hint(target: &Target) -> Option<String> {
+    (target.app.to_lowercase().contains("chrom") && !crate::atspi::readable(target.pid)).then(|| {
+        "Saved logins can't be filled in this browser. Quit it and open it from its launcher on the shed once.".to_string()
+    })
+}
+
+fn active_client() -> Option<Client> {
+    serde_json::from_str(&command(&["-j", "activewindow"]).ok()?).ok()
+}
+
+/// Letters and digits only: agents say "Google Chrome", Hyprland says `google-chrome`.
+fn normalized(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn app_matches(c: &Client, app: Option<&str>) -> bool {
+    app.is_none_or(|a| normalized(&c.class).contains(&normalized(a)))
+}
+
+fn title_matches(c: &Client, title: Option<&str>) -> bool {
+    title.is_none_or(|t| c.title.to_lowercase().contains(&t.to_lowercase()))
+}
+
+/// The page may be in a background tab, whose title no window shows: brings it forward.
+fn select_matching_tab(windows: &[Client], app: Option<&str>, title: &str) -> bool {
+    if windows.iter().any(|c| app_matches(c, app) && title_matches(c, Some(title))) {
+        return false;
+    }
+    let pids: HashSet<i32> = windows.iter().filter(|c| app_matches(c, app)).map(|c| c.pid).collect();
+    pids.into_iter().any(|pid| crate::atspi::select_tab(pid, title))
+}
+
+/// App + title, else the app's newest or frontmost window: a title hint is often stale. Else a window
+/// that just appeared or changed (agents often guess the wrong app), else the frontmost window.
+fn choose<'a>(
+    windows: &'a [Client],
+    active: Option<&str>,
+    app: Option<&str>,
+    title: Option<&str>,
+    recent: &[u32],
+) -> Option<&'a Client> {
+    let rank = |c: &&Client| {
+        (recent.iter().position(|id| Some(*id) == window_id(&c.address)).unwrap_or(usize::MAX),
+         active != Some(c.address.as_str()))
+    };
+    windows.iter().filter(|c| app_matches(c, app) && title_matches(c, title)).min_by_key(rank)
+        .or_else(|| windows.iter().filter(|c| app_matches(c, app)).min_by_key(rank))
+        .or_else(|| windows.iter().min_by_key(rank))
 }
 
 #[derive(serde::Serialize)]
@@ -296,10 +623,33 @@ pub fn raise(target: &Target) -> Result<(), String> {
 }
 
 pub fn is_front(id: u32) -> bool {
-    command(&["-j", "activewindow"])
-        .ok()
-        .and_then(|s| serde_json::from_str::<Client>(&s).ok())
-        .is_some_and(|c| window_id(&c.address) == Some(id))
+    active_client().is_some_and(|c| window_id(&c.address) == Some(id))
+}
+
+pub fn front_pid() -> Option<i32> {
+    active_client().map(|c| c.pid)
+}
+
+pub fn front_title() -> Option<String> {
+    active_client().map(|c| c.title)
+}
+
+pub fn front_is_terminal() -> bool {
+    active_client().is_some_and(|c| is_terminal(&c.class))
+}
+
+fn is_terminal(class: &str) -> bool {
+    let class = class.to_lowercase();
+    TERMINALS.iter().any(|t| class.contains(t))
+}
+
+/// Process ids of the open browser windows, by class.
+pub fn browsers() -> Vec<(String, i32)> {
+    let mut seen = HashSet::new();
+    clients().unwrap_or_default().into_iter()
+        .filter(|c| c.class.to_lowercase().contains("chrom") && seen.insert(c.pid))
+        .map(|c| (c.class, c.pid))
+        .collect()
 }
 
 pub struct Popup {
@@ -325,6 +675,12 @@ pub struct WindowWatcher {
 }
 
 impl WindowWatcher {
+    /// A watcher that never polls, for tests that don't look at windows.
+    #[cfg(test)]
+    pub fn idle() -> Arc<Self> {
+        Arc::new(Self { seen: Mutex::new(HashMap::new()) })
+    }
+
     pub fn spawn() -> Arc<Self> {
         let watcher = Arc::new(Self {
             seen: Mutex::new(HashMap::new()),
@@ -379,6 +735,89 @@ impl WindowWatcher {
 mod tests {
     use super::*;
 
+    fn client(address: &str, class: &str, title: &str) -> Client {
+        Client {
+            address: address.into(),
+            pid: 42,
+            class: class.into(),
+            title: title.into(),
+            at: [0.0, 0.0],
+            size: [800.0, 600.0],
+            mapped: true,
+            hidden: false,
+            monitor: 1,
+            floating: false,
+            fullscreen: 0,
+            fullscreen_client: 0,
+            workspace: Workspace::default(),
+        }
+    }
+
+    #[test]
+    fn phone_shape_fits_the_monitor_without_upscaling() {
+        let wide = Rect { x: 0.0, y: 0.0, width: 2560.0, height: 1440.0 };
+        assert_eq!(phone_size((430.0, 860.0), wide), (430.0, 860.0));
+        let small = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 };
+        assert_eq!(phone_size((430.0, 860.0), small), (338.0, 677.0));
+    }
+
+    #[test]
+    fn window_choice_falls_back_like_the_mac() {
+        let windows = [
+            client("0x1", "foot", "shell"),
+            client("0x2", "google-chrome", "Cloud Console - Google Chrome"),
+            client("0x3", "google-chrome", "Sign in - Cloudflare - Google Chrome"),
+        ];
+        let pick = |active, app, title, recent: &[u32]| {
+            choose(&windows, active, app, title, recent).map(|c| c.address.as_str())
+        };
+        // Agents use the name people see, not the class.
+        assert_eq!(pick(None, Some("Google Chrome"), Some("cloudflare"), &[]), Some("0x3"));
+        // A stale title still lands on the app, on its frontmost window.
+        assert_eq!(pick(Some("0x2"), Some("google-chrome"), Some("gone"), &[]), Some("0x2"));
+        // An app that isn't running: the window that just changed.
+        assert_eq!(pick(Some("0x1"), Some("Safari"), None, &[3]), Some("0x3"));
+        assert_eq!(pick(Some("0x1"), Some("Safari"), None, &[]), Some("0x1"));
+        assert_eq!(choose(&[], None, None, None, &[]).map(|c| c.pid), None);
+    }
+
+    #[test]
+    fn dispatch_strings_are_quoted_for_lua() {
+        assert_eq!(lua_string("3"), r#""3""#);
+        assert_eq!(lua_string(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
+
+    #[test]
+    fn orphaned_windows_parse_with_their_workspace() {
+        let json = r#"{"address":"0x5631c73d46b0","pid":1,"class":"google-chrome","title":"Amazon Sign In",
+            "at":[12,38],"size":[2536,1390],"mapped":true,"hidden":false,"monitor":-1,
+            "workspace":{"id":3,"name":"3"}}"#;
+        let c: Client = serde_json::from_str(json).unwrap();
+        assert_eq!((c.monitor, c.workspace.id, c.workspace.name.as_str()), (-1, 3, "3"));
+    }
+
+    #[test]
+    fn browsers_are_recognised_by_class() {
+        assert!(is_browser("google-chrome"));
+        assert!(is_browser("chromium"));
+        assert!(is_browser("org.mozilla.firefox"));
+        assert!(is_browser("brave-browser"));
+        assert!(is_browser("microsoft-edge"));
+        assert!(is_browser("zen"));
+        assert!(!is_browser("zenity"));
+        assert!(!is_browser("com.t3tools.T3Code"));
+        assert!(!is_browser("foot"));
+    }
+
+    #[test]
+    fn terminals_are_recognised_by_class() {
+        assert!(is_terminal("foot"));
+        assert!(is_terminal("com.mitchellh.ghostty"));
+        assert!(is_terminal("org.omarchy.agent"));
+        assert!(!is_terminal("google-chrome"));
+        assert!(!is_terminal("com.t3tools.T3Code"));
+    }
+
     #[test]
     fn fractional_scale_and_window_crop_use_layout_coordinates() {
         let monitor = Monitor {
@@ -391,6 +830,7 @@ mod tests {
             scale: 1.5,
             transform: 0,
             focused: true,
+            dpms_status: true,
         };
         assert_eq!(monitor.frame().width, 2560.0);
         let client = Client {
@@ -403,6 +843,10 @@ mod tests {
             mapped: true,
             hidden: false,
             monitor: 1,
+            floating: false,
+            fullscreen: 0,
+            fullscreen_client: 0,
+            workspace: Workspace::default(),
         };
         assert_eq!(
             clipped_frame(&client, &monitor).unwrap(),

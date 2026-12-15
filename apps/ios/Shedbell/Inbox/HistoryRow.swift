@@ -9,27 +9,38 @@ struct HistoryRow: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Image(systemName: symbol)
+                .font(.body)
                 .foregroundStyle(tint)
-                .frame(width: 18)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(request.reason)
-                    .font(.subheadline)
+                .frame(minWidth: 22)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(request.reason)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let date = request.updatedAt ?? request.createdAt {
+                        Text(date, format: .dateTime.hour().minute())
+                            .font(.footnote)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text(outcome)
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 8)
-            if let date = request.updatedAt ?? request.createdAt {
-                Text(date, format: .dateTime.hour().minute())
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.tertiary)
+                if let source {
+                    Text(source)
+                        .font(.footnote)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
             }
         }
         .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
     }
 
     private var label: String {
@@ -41,8 +52,15 @@ struct HistoryRow: View {
         }
     }
 
-    private var detail: String {
-        [label, request.note, request.context, shedName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    /// "Couldn't fix · Needs an admin password"
+    private var outcome: String {
+        [label, request.note].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// Who asked, and on which shed.
+    private var source: String? {
+        let parts = [request.agent, shedName].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var symbol: String {

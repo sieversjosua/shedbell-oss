@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::ops::RangeInclusive;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +27,10 @@ const FPS: u32 = 60;
 const INITIAL_BITRATE: u64 = 1_500_000;
 const MAX_BITRATE: u64 = 12_000_000;
 const MIN_BITRATE: u64 = 500_000;
+/// Where the bandwidth estimate starts. It also sets the pacer's speed, and it can't rise on a mostly
+/// static page: at 1.5 Mbps a 16 KB repaint took 100 ms to leave. Overuse still lowers it within
+/// moments. Only for Linux so far; the Mac encoder follows the estimate and needs its own tuning.
+const INITIAL_ESTIMATE: u64 = if cfg!(target_os = "linux") { MAX_BITRATE } else { INITIAL_BITRATE };
 /// Longest side of the encoded video. Phones are ~2600 px tall; more only costs bandwidth.
 const MAX_DIMENSION: f64 = 1920.0;
 /// Windows that appeared or changed this long before a request count as "the agent just opened it".
@@ -52,8 +57,29 @@ pub struct Sessions {
 
 struct Active {
     request_id: String,
-    stop: oneshot::Sender<()>,
+    stop: oneshot::Sender<EndReason>,
     control: mpsc::UnboundedSender<Control>,
+}
+
+/// Why the shed ends a session on purpose. The viewer is told (`{"t":"ended","reason":…}`) so it
+/// doesn't reconnect on its own: two devices doing that would take the one stream from each other
+/// forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndReason {
+    /// Another device opened a session on this shed.
+    Replaced,
+    /// The request was resolved, declined or cancelled.
+    Closed,
+}
+
+impl EndReason {
+    fn message(self) -> String {
+        let reason = match self {
+            EndReason::Replaced => "replaced",
+            EndReason::Closed => "closed",
+        };
+        serde_json::json!({ "t": "ended", "reason": reason }).to_string()
+    }
 }
 
 enum Control {
@@ -72,22 +98,36 @@ impl Sessions {
     }
 
     /// Starts streaming the request's window to the phone that sent `offer`, replacing any
-    /// running session.
-    pub async fn start(&self, request: &Request, offer: SdpOffer, host: IpAddr) -> Result<SdpAnswer, String> {
+    /// running session. Video goes out from `host`, on a port from `ports` (the LAN's fixed range,
+    /// so a firewall can allow it) or any port.
+    pub async fn start(
+        &self,
+        request: &Request,
+        offer: SdpOffer,
+        host: IpAddr,
+        ports: Option<RangeInclusive<u16>>,
+    ) -> Result<SdpAnswer, String> {
         let (app, title) = (request.app.clone(), request.title.clone());
         let recent = self.watcher.changed_since(request.created_at.saturating_sub(RECENT_BEFORE_REQUEST_MS));
-        let (source, target) = pick(move || {
-            window::resolve_source(Choice::Hints { app: app.as_deref(), title: title.as_deref(), recent: &recent })
-        })
-        .await?;
+        let lease = window::SessionLease::new();
+        // A task of its own holds the lease until the pick is done: if the phone gives up
+        // meanwhile, the blocking work still finishes and may shape a window, which the lease
+        // has to put back.
+        let picking = tokio::spawn(async move {
+            let picked = pick(move || {
+                window::resolve_source(Choice::Hints { app: app.as_deref(), title: title.as_deref(), recent: &recent })
+            });
+            picked.await.map(|picked| (lease, picked))
+        });
+        let (lease, (source, target)) = picking.await.map_err(|e| e.to_string())??;
 
         let mut rtc = RtcConfig::new()
             .clear_codecs()
             .enable_h264(true)
-            .enable_bwe(Some(Bitrate::bps(INITIAL_BITRATE)))
+            .enable_bwe(Some(Bitrate::bps(INITIAL_ESTIMATE)))
             .set_stats_interval(Some(Duration::from_secs(1)))
             .build(Instant::now());
-        let socket = UdpSocket::bind((host, 0)).await.map_err(|e| e.to_string())?;
+        let socket = bind_udp(host, ports).await?;
         crate::net::mark_interactive_video(&socket);
         let local = socket.local_addr().map_err(|e| e.to_string())?;
         rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
@@ -121,7 +161,7 @@ impl Sessions {
             control: control_tx,
         });
         if let Some(previous) = previous {
-            let _ = previous.stop.send(());
+            let _ = previous.stop.send(EndReason::Replaced);
         }
         let notices = self.lock().as_ref().map(|a| a.control.clone()).ok_or("session vanished")?;
         let shown_focus = Arc::new(Mutex::new(None));
@@ -135,7 +175,8 @@ impl Sessions {
             awaiting_keyframe: true,
             epoch: Instant::now(),
             frame: Arc::new(Mutex::new(target.frame)),
-            input_tx: spawn_injector(notices, shown_focus.clone(), overlays.clone()),
+            input_tx: spawn_injector(notices.clone(), shown_focus.clone(), overlays.clone()),
+            notices,
             stats,
             capture,
             frame_tx,
@@ -157,6 +198,7 @@ impl Sessions {
         tokio::spawn(async move {
             peer.run(frame_rx, stop_rx, control_rx).await;
             println!("[session] ended");
+            drop(lease);
         });
         Ok(answer)
     }
@@ -174,14 +216,22 @@ impl Sessions {
         result.await.map_err(|_| "session ended".to_string())?
     }
 
-    /// Ends the session if it belongs to `request_id`.
-    pub fn stop_for(&self, request_id: &str) {
+    /// Ends the session if it belongs to `request_id`, telling its viewer why.
+    pub fn stop_for(&self, request_id: &str, reason: EndReason) {
         let mut current = self.lock();
         if current.as_ref().is_some_and(|a| a.request_id == request_id) {
             if let Some(active) = current.take() {
-                let _ = active.stop.send(());
+                let _ = active.stop.send(reason);
             }
         }
+    }
+
+    /// Whether a phone is connected to `request_id`'s session. A session whose phone left stays
+    /// recorded until the next one replaces it, but its media loop has ended by then.
+    pub fn is_live_for(&self, request_id: &str) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|a| a.request_id == request_id && !a.control.is_closed())
     }
 
     /// Whether a phone is streaming right now (for `/v1/status`).
@@ -189,9 +239,29 @@ impl Sessions {
         self.lock().is_some()
     }
 
+    /// The request a session is streaming right now, if any. A session that ended on its own (the
+    /// phone went away) has dropped its control receiver.
+    pub fn active_request(&self) -> Option<String> {
+        self.lock().as_ref().filter(|a| !a.control.is_closed()).map(|a| a.request_id.clone())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Active>> {
         self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// The session's UDP socket: the first free port of `ports`, or any port.
+async fn bind_udp(host: IpAddr, ports: Option<RangeInclusive<u16>>) -> Result<UdpSocket, String> {
+    let Some(ports) = ports else {
+        return UdpSocket::bind((host, 0)).await.map_err(|e| e.to_string());
+    };
+    let (first, last) = (*ports.start(), *ports.end());
+    for port in ports {
+        if let Ok(socket) = UdpSocket::bind((host, port)).await {
+            return Ok(socket);
+        }
+    }
+    Err(format!("UDP ports {first}–{last} on {host} are all in use"))
 }
 
 /// Resolves a capture source off the async runtime and raises the window: macOS throttles
@@ -458,6 +528,8 @@ struct Peer {
     frame: Arc<Mutex<Rect>>,
     /// Input is injected on its own thread: typing paces itself and must not stall media.
     input_tx: std::sync::mpsc::Sender<(InputMessage, Target)>,
+    /// Back into the media loop, for findings of blocking work.
+    notices: mpsc::UnboundedSender<Control>,
     stats: Arc<Stats>,
     /// The running capture; replacing it stops the old one.
     capture: Capture,
@@ -491,7 +563,7 @@ impl Peer {
     async fn run(
         mut self,
         mut frames: mpsc::UnboundedReceiver<Frame>,
-        mut stop: oneshot::Receiver<()>,
+        mut stop: oneshot::Receiver<EndReason>,
         mut control: mpsc::UnboundedReceiver<Control>,
     ) {
         let mut buf = vec![0u8; 2000];
@@ -512,7 +584,12 @@ impl Peer {
             };
             let socket = self.socket.clone();
             tokio::select! {
-                _ = &mut stop => return,
+                ended = &mut stop => {
+                    if let Ok(reason) = ended {
+                        self.end(reason).await;
+                    }
+                    return;
+                }
                 Some(message) = control.recv() => match message {
                     Control::Switch(choice, reply) => {
                         let _ = reply.send(self.switch(choice, None).await);
@@ -636,7 +713,8 @@ impl Peer {
     }
 
     /// Tells the phone which kind of field has focus and on which site:
-    /// `{"t":"focus","field":"password","site":"account.mirakl.net"}`, only when it changes.
+    /// `{"t":"focus","field":"password","site":"account.mirakl.net","unreadable":false}`, only when
+    /// it changes.
     async fn follow_focus(&mut self) {
         if self.input.is_none() || !self.connected {
             return;
@@ -683,13 +761,28 @@ impl Peer {
         let (login_target, one_password) = (now.login_target.as_ref(), now.one_password.as_ref());
         #[cfg(not(target_os = "macos"))]
         let (login_target, one_password) = ((), ());
+        #[cfg(target_os = "linux")]
+        let unreadable = now.unreadable;
+        #[cfg(not(target_os = "linux"))]
+        let unreadable = false;
         let message = serde_json::json!({
-            "t": "focus", "field": now.field, "site": now.site, "loginTarget": login_target, "onePassword": one_password,
+            "t": "focus", "unreadable": unreadable, "field": now.field, "site": now.site, "loginTarget": login_target, "onePassword": one_password,
         });
         if self.send_input(&message.to_string()) {
             println!("[focus] {:?} on {}", now.field, now.site.as_deref().unwrap_or("-"));
             *lock(&self.focus) = Some(now);
         }
+    }
+
+    /// Tells the viewer why the session ends, then closes the connection. The message goes out
+    /// before the close, so the viewer sees it instead of a dropped connection.
+    async fn end(&mut self, reason: EndReason) {
+        if self.send_input(&reason.message()) {
+            println!("[session] told the viewer: {reason:?}");
+        }
+        let _ = self.drain().await;
+        let _ = self.rtc.close();
+        let _ = self.drain().await;
     }
 
     /// Tells the phone that text was copied on the shed: `{"t":"clipboard","len":N}` on `input`.
@@ -819,6 +912,13 @@ impl Peer {
                     "input" => {
                         self.input = Some(id);
                         *lock(&self.focus) = None;
+                        // Asks the accessibility bus: blocking, so off the media loop.
+                        let (target, notices) = (self.target.clone(), self.notices.clone());
+                        tokio::task::spawn_blocking(move || {
+                            if let Some(text) = window::session_hint(&target) {
+                                let _ = notices.send(Control::Notice(text));
+                            }
+                        });
                     }
                     "tick" => self.tick = Some(id),
                     _ => {}
@@ -902,5 +1002,17 @@ impl Peer {
         self.stats.sent_frames.fetch_add(1, Relaxed);
         self.last_media = Instant::now();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EndReason;
+
+    #[test]
+    fn end_messages_name_the_reason() {
+        let parse = |r: EndReason| serde_json::from_str::<serde_json::Value>(&r.message()).unwrap();
+        assert_eq!(parse(EndReason::Replaced), serde_json::json!({ "t": "ended", "reason": "replaced" }));
+        assert_eq!(parse(EndReason::Closed), serde_json::json!({ "t": "ended", "reason": "closed" }));
     }
 }

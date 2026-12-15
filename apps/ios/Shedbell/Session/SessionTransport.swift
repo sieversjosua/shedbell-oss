@@ -18,12 +18,15 @@ protocol SessionTransport: AnyObject {
 final class WebRTCTransport: SessionTransport {
     private let client: ShedClient
     private let requestID: String
+    /// The area the video gets, in points, for the shed to shape the window to.
+    private let viewport: CGSize?
     private var connection: StreamConnection?
     private var closed = false
 
-    init(client: ShedClient, requestID: String) {
+    init(client: ShedClient, requestID: String, viewport: CGSize?) {
         self.client = client
         self.requestID = requestID
+        self.viewport = viewport
     }
 
     /// Resolving the shed's name goes through Tailscale's DNS; when this iPhone's tunnel is stuck it
@@ -56,7 +59,7 @@ final class WebRTCTransport: SessionTransport {
             throw CancellationError()
         }
         self.connection = connection
-        let answer = try await client.openSession(requestID: requestID, offer: offer)
+        let answer = try await client.openSession(requestID: requestID, offer: offer, viewport: viewport)
         guard !closed, !Task.isCancelled else { throw CancellationError() }
         // On failure the core reports the reason through `onEvent`.
         connection.start(answer: answer)

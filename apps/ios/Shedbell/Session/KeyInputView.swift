@@ -222,6 +222,9 @@ final class KeyInputView: UIView, UITextInput {
             (UIKeyCommand.inputLeftArrow, .left), (UIKeyCommand.inputRightArrow, .right),
             (UIKeyCommand.inputUpArrow, .up), (UIKeyCommand.inputDownArrow, .down),
             (UIKeyCommand.inputEscape, .escape),
+            (UIKeyCommand.inputHome, .home), (UIKeyCommand.inputEnd, .end),
+            (UIKeyCommand.inputPageUp, .pageUp), (UIKeyCommand.inputPageDown, .pageDown),
+            (UIKeyCommand.inputDelete, .forwardDelete),
         ]
         return keys.map { input, _ in
             let command = UIKeyCommand(input: input, modifierFlags: [], action: #selector(hardwareKey(_:)))
@@ -237,6 +240,11 @@ final class KeyInputView: UIView, UITextInput {
         case UIKeyCommand.inputUpArrow: onKey(.up)
         case UIKeyCommand.inputDownArrow: onKey(.down)
         case UIKeyCommand.inputEscape: onKey(.escape)
+        case UIKeyCommand.inputHome: onKey(.home)
+        case UIKeyCommand.inputEnd: onKey(.end)
+        case UIKeyCommand.inputPageUp: onKey(.pageUp)
+        case UIKeyCommand.inputPageDown: onKey(.pageDown)
+        case UIKeyCommand.inputDelete: onKey(.forwardDelete)
         default: break
         }
     }

@@ -19,8 +19,12 @@ enum InputEvent {
 
     enum Key {
         case enter, backspace, tab, escape, left, right, up, down
+        /// ⌦, and the navigation keys a phone keyboard lacks.
+        case forwardDelete, home, end, pageUp, pageDown
         /// ⌘C / ⌘A on the shed.
         case copy, selectAll
+        /// ⌘Tab and ⌘Space on a Mac (Ctrl on a Linux shed, which maps ⌘ to Ctrl).
+        case switchApp, spotlight
 
         fileprivate var wire: (k: String, mods: [String]) {
             switch self {
@@ -32,8 +36,15 @@ enum InputEvent {
             case .right: ("right", [])
             case .up: ("up", [])
             case .down: ("down", [])
+            case .forwardDelete: ("delete", [])
+            case .home: ("home", [])
+            case .end: ("end", [])
+            case .pageUp: ("pageup", [])
+            case .pageDown: ("pagedown", [])
             case .copy: ("c", ["cmd"])
             case .selectAll: ("a", ["cmd"])
+            case .switchApp: ("tab", ["cmd"])
+            case .spotlight: ("space", ["cmd"])
             }
         }
     }
@@ -51,6 +62,9 @@ enum InputEvent {
     case login(user: String, password: String, target: AutofillTarget? = nil)
     case onePassword(AutofillTarget)
     case key(Key)
+    /// Any key the shed knows by name (`"z"`, `"f5"`, `"enter"`) with modifiers (`"cmd"`, `"shift"`,
+    /// `"alt"`, `"ctrl"`): a real keyboard's shortcuts, sent as they are pressed.
+    case keyCombo(String, mods: [String])
 
     var json: String? {
         let data: Data?
@@ -74,6 +88,8 @@ enum InputEvent {
             data = try? Self.encoder.encode(OnePassword(target: target))
         case .key(let key):
             data = try? Self.encoder.encode(KeyPress(k: key.wire.k, mods: key.wire.mods))
+        case .keyCombo(let key, let mods):
+            data = try? Self.encoder.encode(KeyPress(k: key, mods: mods))
         }
         return data.map { String(decoding: $0, as: UTF8.self) }
     }

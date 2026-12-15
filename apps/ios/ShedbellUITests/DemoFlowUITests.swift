@@ -71,10 +71,7 @@ final class DemoFlowUITests: XCTestCase {
     }
 
     func testDemoFlow() throws {
-        let tryDemo = app.buttons["Try the Demo"]
-        XCTAssertTrue(tryDemo.waitForExistence(timeout: 10))
-        screenshot("demo-setup")
-        tryDemo.tap()
+        openDemo(captureSetup: true)
 
         // Inbox: the sign-in request right away, the code request rings in a few seconds later.
         let signIn = row("Quarry sign-in")
@@ -92,6 +89,10 @@ final class DemoFlowUITests: XCTestCase {
         screenshot("demo-session")
         pad.move(to: Target.emailField)
         pad.click()
+        screenshot("demo-before-keyboard")
+        let login = row("AutoFill Login")
+        XCTAssertTrue(login.waitForExistence(timeout: 3))
+        XCTAssertLessThanOrEqual(login.frame.maxY, app.buttons["Show keyboard"].frame.minY)
         app.buttons["Show keyboard"].tap()
         pause(0.8)
         pad.type("alex@example.com")
@@ -163,7 +164,7 @@ final class DemoFlowUITests: XCTestCase {
     }
 
     func testLandscapeSession() {
-        app.buttons["Try the Demo"].tap()
+        openDemo()
         let code = row("Nimbus CLI login")
         XCTAssertTrue(code.waitForExistence(timeout: 12))
         code.tap()
@@ -194,7 +195,7 @@ final class DemoFlowUITests: XCTestCase {
     /// The keyboard slides over the bottom bar: only the video makes room for it, and all of it is
     /// back in place once the keyboard is gone. It stays gone, too.
     func testKeyboardOnlyMovesTheVideo() throws {
-        app.buttons["Try the Demo"].tap()
+        openDemo()
         let signIn = row("Quarry sign-in")
         XCTAssertTrue(signIn.waitForExistence(timeout: 5))
         signIn.tap()
@@ -220,7 +221,7 @@ final class DemoFlowUITests: XCTestCase {
 
     /// The arrows take the row on request, and the next keyboard starts without them.
     func testArrowKeysTakeTheRowOnRequest() throws {
-        app.buttons["Try the Demo"].tap()
+        openDemo()
         let signIn = row("Quarry sign-in")
         XCTAssertTrue(signIn.waitForExistence(timeout: 5))
         signIn.tap()
@@ -286,15 +287,18 @@ final class DemoFlowUITests: XCTestCase {
         signIn.tap()
         var pad = try Trackpad(app: app)
         pause(1)
+        let window = pad.canvas.frame
         pad.move(to: Target.passwordField)
         pad.click()
         let password = app.buttons.matching(NSPredicate(format: "label CONTAINS 'AutoFill Password'")).firstMatch
         XCTAssertTrue(password.waitForExistence(timeout: 3))
+        XCTAssertEqual(pad.canvas.frame, window)
         password.tap()
         let secret = app.webViews.secureTextFields["Password"]
         XCTAssertTrue(secret.waitForExistence(timeout: 5))
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
         XCTAssertTrue(secret.isHittable)
+        XCTAssertLessThanOrEqual(secret.frame.maxY, app.keyboards.firstMatch.frame.minY)
         XCTAssertFalse(app.webViews.textFields["Username"].exists)
         screenshot("inline-password")
         secret.typeText("example")
@@ -418,10 +422,11 @@ final class DemoFlowUITests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func openDemo() {
+    private func openDemo(captureSetup: Bool = false) {
         let tryDemo = app.buttons["Try the Demo"]
         XCTAssertTrue(tryDemo.waitForExistence(timeout: 10))
         pause(1)
+        if captureSetup { screenshot("demo-setup") }
         // iPhone Duo unfolded: it sits under the pinned button until the page scrolls.
         if app.frame.height < 700 { app.swipeUp() }
         tryDemo.tap()

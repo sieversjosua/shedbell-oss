@@ -19,6 +19,7 @@ change it first, then the code.
 | POST | `/v1/requests` | `{reason, app?, title?, agent?, ask?, login?, silent?}` | `Request` |
 | GET | `/v1/requests/{id}/wait` | `?timeout_s=N` (≤ 600) | `Request` (returns early when status ≠ `pending`) |
 | POST | `/v1/requests/{id}/cancel` | – | `Request` |
+| POST | `/v1/lan/reset` | – | `{sid}`: `shedbell lan reset` (see Local network API) |
 
 - `reason`: one line for the human, e.g. "GitHub login needed in Chrome".
 - `app`: owning application name of the target window, e.g. "Google Chrome".
@@ -40,16 +41,18 @@ equal the shed owner's. Others get 403.
 
 | method | path | body | response |
 |---|---|---|---|
-| GET | `/v1/requests` | – | `[Request]`, newest first, `pending` ones only unless `?all=1` |
+| GET | `/v1/requests` | – | `[Request]` of kind `agent`, newest first, `pending` ones only unless `?all=1` |
+| GET | `/v1/changes?after=` | – | `{version}`: long poll for inboxes. Answers once a request was created or closed since version `after`, else after 25 s; at once without `after`. Then fetch `/v1/requests`. |
+| POST | `/v1/remote` | `{app?, title?, device?}` | `Request` of kind `remote` (see "Remote sessions") |
 | GET | `/v1/requests/{id}` | – | `Request` |
-| POST | `/v1/requests/{id}/session` | str0m/browser SDP offer JSON `{type:"offer", sdp}` | SDP answer JSON |
+| POST | `/v1/requests/{id}/session?w=&h=` | str0m/browser SDP offer JSON `{type:"offer", sdp}`. Optional query parameters `w` and `h` give the preferred window size in logical points. Linux shapes the window on connection. Sheds without resizing ignore them. | SDP answer JSON |
 | POST | `/v1/requests/{id}/resolve` | `{note?, answer?}` | `Request` |
 | GET | `/v1/requests/{id}/windows` | – | `[{id, app, title}]` windows the session can switch to |
 | POST | `/v1/requests/{id}/target` | `{window: id}` or `{screen: true}` | 204; switches the live session, no reconnect |
 | POST | `/v1/requests/{id}/decline` | `{note?}` | `Request` |
 | POST | `/v1/devices` | `{push_handle?, apns_token?, environment: "development"\|"production", name}` | 204. The app sends both; the shed uses the handle via the relay, or the raw token in direct mode. |
 | GET | `/v1/time` | – | epoch ms as text (clock offset estimation) |
-| GET | `/v1/requests/{id}/clipboard` | – | `{text}`: the shed's clipboard as plain text (≤ 4 KB, trimmed); 404 if empty, not text, or marked private (`org.nspasteboard.ConcealedType`/`TransientType`, i.e. password managers), or the request is unknown or not pending; 413 if longer than 4 KB. Never logged. |
+| GET | `/v1/requests/{id}/clipboard` | – | `{text}`: the shed's clipboard as plain text (≤ 4 KB, trimmed); 404 if empty, not text, or marked private (`org.nspasteboard.ConcealedType`/`TransientType`, on Linux `x-kde-passwordManagerHint`, i.e. password managers), or the request is unknown or not pending; 413 if longer than 4 KB. Never logged. |
 
 ### Foreground inbox
 
@@ -64,6 +67,7 @@ An older shed omits the header, so the iPhone falls back to polling every three 
 ```json
 {
   "id": "r_8f3k2m",
+  "kind": "agent | remote",
   "status": "pending | resolved | declined | cancelled",
   "reason": "GitHub login needed in Chrome",
   "login": true,
@@ -78,6 +82,22 @@ An older shed omits the header, so the iPhone falls back to polling every three 
 }
 ```
 
+`kind` is `agent` when absent (journals and sheds from before remote sessions).
+
+### Remote sessions
+
+The owner connects to a shed without an agent asking. `POST /v1/remote` creates a silent request
+(no push) of kind `remote` with reason "Remote session", `app` defaulting to `"Screen"` (the whole
+screen) and `agent` set to `device`. The phone then opens it like any other request: `/session`,
+`/windows`, `/target`, `/clipboard` all work.
+
+- One remote session per shed: creating one cancels any other pending remote request.
+- No agent waits for it, so the phone ends it with `/resolve` when the human leaves. A remote request
+  with no connected phone for 2 minutes is cancelled by the shed.
+- Remote requests never appear in `GET /v1/requests` or in `/v1/status` `pending`, so older apps never
+  list them as agents waiting. They do keep the display awake while pending.
+- Sheds without remote sessions answer 404 (or 405): the app says to update Shedbell on that Mac.
+
 ## Session (WebRTC)
 
 - The app creates the offer: one **recvonly H.264 video** m-line and one **data channel labelled `input`**
@@ -86,8 +106,17 @@ An older shed omits the header, so the iPhone falls back to polling every three 
   answers. On macOS, the encoder holds the latest surface until WebRTC can send video. The first
   frame is a keyframe even if the window stays still. A new session replaces the previous one.
 - Video frame = the target window's content, exactly. Input coordinates are normalized to it.
-- Resolving, declining or cancelling the request ends its session (the phone sees the connection close
-  and re-fetches the request).
+- Resolving, declining or cancelling the request ends its session: the shed sends `ended` with reason
+  `closed`, closes the connection, and the phone re-fetches the request.
+- A viewer whose session was replaced (another device opened one on this shed, or a newer remote session
+  cancelled its request) gets `ended` with reason `replaced`. It must not reconnect on its own, or two
+  devices take the stream from each other forever; it says "Opened on another device" and offers a
+  manual Reconnect.
+- Viewers reconnect quietly after other drops (network, a shed-side capture failure), a few times with
+  backoff. The retry budget only refills after the stream stayed up for 25 s, so a session that fails
+  right after connecting ends in the Reconnect card instead of looping.
+- Linux sheds float the target window in that shape for the session (640 × 860 pt without `w`/`h`, `phone_shape=0` in `~/.shedbell/flags` turns it off) and put it back when the last session ends. Browsers are told they are fullscreen meanwhile, so they hide their tabs and toolbar (`hide_browser_bars=0` turns that off).
+- Linux sheds focus a page's login field by themselves when nothing has focus, up to six times per page: the username before a password field, else the password field, else a lone field labelled like a login.
 - Errors: 404 unknown request, 409 request not pending, 422 target window not found / capture failed
   (body: plain-text reason).
 
@@ -101,17 +130,28 @@ An older shed omits the header, so the iPhone falls back to polling every three 
 {"t": "fill", "s": "<saved password>", "field": "password" | "text"}
 {"t": "login", "user": "me@example.com", "s": "<saved password>", "target": {"site": "accounts.example.com", "window": 42}}
 {"t": "onepassword", "target": {"site": "accounts.example.com", "window": 42}}
-{"t": "key", "k": "enter" | "backspace" | "tab" | "escape" | "left" | "right" | "up" | "down" | "a" | "c", "mods": ["cmd", "shift", "alt", "ctrl"]}
+{"t": "key", "k": "enter" | "backspace" | "tab" | "escape" | "left" | "right" | "up" | "down" | "space" | "delete" | "home" | "end" | "pageup" | "pagedown" | "f1" … "f12" | "<char>", "mods": ["cmd", "shift", "alt", "ctrl"]}
 ```
+
+- `key`: `<char>` is one character: a letter (either case; `"Z"` = `"z"`), a digit, or one of
+  `` ` - = [ ] \ ; ' , . / ``. Unknown keys are rejected. On macOS a character key presses the key
+  that types it on the shed's keyboard layout (⌘Z stays ⌘Z on German QWERTZ), read when the daemon
+  starts (a layout switch needs a restart); characters the layout has no plain key for use the US key
+  position. On Linux `cmd` is sent as `ctrl`. Typing text goes through `text`, not `key`.
 
 Shed → phone (data channel `input`, JSON text):
 
 ```json
 {"t": "clipboard", "len": 46}
-{"t": "focus", "field": "password" | "text" | null, "site": "account.mirakl.net" | null}
+{"t": "focus", "field": "password" | "text" | null, "site": "account.mirakl.net" | null, "unreadable": true | false}
 {"t": "notice", "text": "Not typed: the field with focus on your Mac isn't a password field. …"}
 {"t": "filled", "password": true | false}
+{"t": "ended", "reason": "replaced" | "closed"}
 ```
+
+- `ended`: the shed ends the session on purpose, right before closing the connection (see "Session").
+  Viewers treat an unknown `reason` like `closed`; apps ignore unknown `t`, so older apps just see the
+  connection drop.
 
 - For a verified Chrome or Safari window on Mac, `focus` includes
   `"loginTarget": {"site":"accounts.example.com","window":42}` even without a Mac vault.
@@ -135,13 +175,18 @@ Shed → phone (data channel `input`, JSON text):
   login button with the site, and puts its inline AutoFill fields at that site's address so a password manager
   can match it (`SiteFormSheet`; never loaded from the network). A text field soon after a password
   went in on the same site offers "Enter code", sent as `paste`.
+  On Linux the same comes from AT-SPI (`object:state-changed:focused` events, role `password text` =
+  password; an editable `entry`, `text` or `combo box` = text; the nearest `document web`'s `URI`).
+  Chromium reports only with `--force-renderer-accessibility=form-controls`. Without it `unreadable` is
+  true: `field` can't become non-null, so the app says that instead of asking for a tap on the field.
 - `fill` types a saved login like `text`, but only if the focused field is of kind `field` (checked right
   before typing); otherwise nothing is typed and the shed sends a `notice`. A password never lands in a
   visible field. Sheds that don't send `focus` get plain `text` from the app instead.
 - `login` types a whole saved login: into a focused password field the password; into a focused text
   field the username, then Tab, then the password if a password field has focus within 600 ms. The shed
-  answers `filled` (`password: false`: a two-step login, the app keeps the password for the next page
-  and offers "Type password" there). Nothing focused: a `notice`, nothing typed.
+  answers `filled`. With `password: false`, the app offers to fill the password on the next step
+  for up to two minutes. Losing focus during navigation preserves it. A different host clears it.
+  Nothing focused: a `notice`, nothing typed.
 - `focus` reports a lost focus only after 1.2 s, and keeps the last field while a popup is over the
   window: clicking into a field and the dropdowns it opens (autofill lists, password-manager prompts)
   take Accessibility focus for a moment. With the whole screen shown, it follows the app in front.
@@ -170,7 +215,9 @@ input coordinates map to the region shown.
   (the clipboard watcher then offers the text to the phone), `a` + `cmd` selects all.
 - `text` (and `fill`) is typed one key event per character. `paste` puts `s` on the shed's clipboard and presses
   ⌘V (the shed's previous clipboard is restored shortly after); use it for pasted content, which
-  fields like split one-time-code inputs only accept as a paste.
+  fields like split one-time-code inputs only accept as a paste. On Linux the shortcut is Ctrl+V, in
+  terminals Ctrl+Shift+V (and `c` + `cmd` Ctrl+Shift+C, since Ctrl+C would interrupt the program there);
+  the pasted text is marked secret for clipboard managers.
 - A click is `down` then `up` at the same position. `button` is optional (default `left`). The shed
   counts presses within 400 ms and 6 pt as double/triple clicks, so the app just sends two clicks.
 - The video does not include the mouse cursor; the app draws it locally at the position it last sent
@@ -215,17 +262,105 @@ Sheds must not hold the app's APNs key, so pushes go through a small stateless r
 - Shed config: `~/.shedbell/push.json` `{"relay": "https://push.shedbell.com"}` (default). A shed with
   `~/.shedbell/apns.json` keeps pushing directly (developer and self-hosting mode).
 
+## Local network API (`<shed LAN address>:8642`, HTTPS)
+
+The daemon accepts enrolled LAN clients over pinned HTTPS. The iPhone and Mac apps currently
+connect over Tailscale. The 1Password approval endpoint requires the owner's Tailscale identity
+and is unavailable over the LAN.
+
+- **Listener**: TCP 8642 on all interfaces, TLS 1.3 only, with a self-signed ECDSA P-256 certificate the
+  shed generates once (`~/.shedbell/lan/cert.pem` + `key.pem`, 0600). Its **fingerprint** is
+  base64url(SHA-256(certificate DER)), no padding. The phone pins it; there is no CA.
+- **Who may connect**: only peers from private addresses (IPv4 10/8, 172.16/12, 192.168/16, 169.254/16,
+  100.64/10; IPv6 fc00::/7, fe80::/10; loopback for tests). Others are closed without a response.
+- **Auth**: `Authorization: Bearer <device token>` on every request. Tokens are 256-bit random,
+  base64url; the shed stores only SHA-256 hashes (`~/.shedbell/lan/devices.json`:
+  `[{device_id, name, token_sha256, created_at, last_seen_at}]`, at most 16 devices, oldest unused dropped).
+  Missing or unknown token: 401 (body: plain-text reason). More than 20 failures from one address in
+  10 minutes: 429 for the rest of that window.
+- **Off switch**: `lan=0` in `~/.shedbell/flags` (no listener, no advertisement). Default on.
+- **Discovery**: Bonjour/DNS-SD service `_shedbell._tcp` on port 8642, instance name = `sid`, TXT
+  `v=1`, `sid=<shed id>`. `sid` is the first 16 hex characters of SHA-256(certificate DER): random,
+  because the certificate's key is, and it changes with the certificate (so it doesn't leak the tailnet
+  name or account to the local network). Uses the system responder (mDNSResponder on macOS,
+  Avahi or an in-process responder on Linux).
+- **Video**: a session requested over the LAN binds its UDP socket to the local address the request
+  arrived on, port from 8643–8652 (fixed range, so a firewall can allow it; on Linux with ufw:
+  `ufw allow proto tcp from 192.168.0.0/16 to any port 8642` and
+  `ufw allow proto udp from 192.168.0.0/16 to any port 8643:8652`). WebRTC's DTLS fingerprint travels in
+  the SDP over the pinned TLS connection, so the media is authenticated end to end as before.
+
+| method | path | auth | body | response |
+|---|---|---|---|---|
+| POST | `/v1/lan/enroll` | tailnet: owner (whois); LAN: `code` from the pairing QR | `{device_id, name, code?}` | `LanEnrollment`; 401 bad or expired code (counts as a failure), 503 while `lan=0` |
+| GET | `/v1/lan` | tailnet owner or LAN token | – | `LanInfo` |
+| Other phone routes except 1Password approval | | LAN token | | as on the tailnet |
+
+```json
+// LanInfo
+{"sid": "3f9c0a7d5e21b864", "fingerprint": "q8N…", "port": 8642, "addresses": ["192.168.178.20"], "enabled": true}
+// LanEnrollment = LanInfo + the device's token (shown once; re-enrolling the same device_id replaces it)
+{"sid": "…", "fingerprint": "…", "port": 8642, "addresses": ["192.168.178.20"], "enabled": true, "token": "…"}
+```
+
+- `device_id`: a random id the app makes once per installation (UUID), `name`: the iPhone's name.
+- `addresses`: the shed's current RFC 1918 IPv4 addresses on physical interfaces (no tailnet, loopback,
+  link-local, VPN tunnels or VM/container bridges), best first (the default route's first, then
+  Ethernet/Wi-Fi, then the rest). Clients can cache them for networks that block multicast.
+- Successful authenticated responses can include `Shedbell-LAN: <sid>;<comma-separated addresses>` for address discovery.
+- `shedbell lan reset` makes a new certificate and `sid` and forgets every device token (phones re-enroll
+  over the tailnet, or by scanning a new pairing code).
+
+## Phone contact and delivery (agent feedback)
+
+The shed records what it knows about each request reaching the human, so an agent isn't left waiting in
+silence:
+
+- `Request` gains `pushed_at` (ms, last successful push), `push_error` (text, last failed push, cleared on
+  success), `seen_at` (ms, last time a phone fetched it: `GET /v1/requests/{id}` or a list that included it
+  while pending), `session_at` (ms, last session start). All optional, `null` until they happen.
+- `/v1/status` gains `phone: {last_contact_at, via: "tailnet" | "lan" | null, last_trouble?}`: the last
+  authenticated request from any phone (since the daemon started), `lan: {enabled, port, addresses,
+  devices, last_contact_at, error?}` (`lan.last_contact_at`: newest `last_seen_at` of the enrolled devices,
+  kept across restarts), and `session_request`: the id of the request a live session is streaming, or
+  `null`.
+- `POST /v1/requests/{id}/report` also takes `{"t": "reach", "waited_ms", "via": "tailnet"|"lan",
+  "tailnet": "working"|"slow"|"stuck"|"off"}` from the app when it reached the shed only after retrying or
+  over the LAN. Logged (`[reach] …`) and kept as `phone.last_trouble` (`{request_id, at, waited_ms, via,
+  tailnet}`, unknown values `null`) in `/v1/status` for the Mac app.
+
+The MCP `wait` result for a still-pending request explains the delivery state in one sentence, the first
+that applies (what the phone did beats what the push did): session active on this request → "the human is
+working on it right now"; seen or session started → "the human looked at it N min ago"; push failed or no
+phone registered → "the human was not notified (reason), tell them in your chat"; pushed ≥ 90 s ago and
+never seen → "the notification went out N min ago but the iPhone hasn't opened the request; if it matters
+now, also tell the human in your chat"; otherwise nothing. `request_human` looks after 5 s: if nobody was
+notified, the whole wait is capped at 60 s so the agent hears it soon.
+
+The 0.2.1 Tailscale warning (and its 60 s wait cap) stays for when the phone has no way in: Tailscale down
+on the shed and the LAN path off, failing, or never used. It is left out when a phone reached the shed
+over the LAN in the last 10 minutes, or already fetched this request; it becomes a softer note ("the
+iPhone can still open it over the Wi-Fi when it's on the same network", no cap) when a phone used the LAN
+path in the last 30 days.
+
 ## Pairing (QR)
 
 The Mac app shows a QR code with
 
 ```
 shedbell://pair?v=1&host=<MagicDNS name>&ip=<tailnet IPv4>&name=<shed display name>&owner=<login name>
+  &sid=<shed id>&fp=<LAN certificate fingerprint>&lan=<private IPv4s, comma-separated>&code=<enroll code>
 ```
 
-- No secret: authorization stays Tailscale identity (the phone must be logged in as `owner`). The app
-  scans it (camera or the system camera via the `shedbell://` URL), tries `host` then `ip` on port 8640,
-  and shows a clear error if the phone is on another tailnet account or Tailscale is off.
+- `sid`, `fp`, `lan`, `code` (added with the local network API; absent when `lan=0`): enough to pair and
+  enroll over the LAN alone, when Tailscale on the phone doesn't work yet. `code` is 128-bit random
+  base64url, valid 15 minutes from when `/v1/pairing` made it, usable by several phones in that window;
+  the shed keeps the last 3 codes. `/v1/pairing` (polled while the pairing window is open) returns the
+  same code until it is 5 minutes old, so the QR code stays put and a scanned code has ≥ 10 minutes
+  left. `lan` is left out when the shed has no such address. Clients may ignore these parameters.
+
+- Treat the QR code as a secret while the enrollment code is valid. The current iPhone app uses
+  the Tailscale address and owner identity. It ignores the LAN extensions.
 - Parsing: `v` defaults to 1; a higher `v` asks the user to update the app. At least one of `host` / `ip` is
   required; `ip` must be IPv4 (the receive core is IPv4-only). `name` and `owner` are optional (display only).
   Unknown parameters are ignored, so later versions can add fields.
@@ -235,13 +370,17 @@ shedbell://pair?v=1&host=<MagicDNS name>&ip=<tailnet IPv4>&name=<shed display na
 
 | method | path | response |
 |---|---|---|
-| GET | `/v1/status` | `{version, tailscale: {ok, ip, host, owner, error?}, permissions: {screen_recording, accessibility}, push: {mode: "relay"\|"direct"\|"off", devices}, pending, session_active, stay_awake: {while_agents, agents_working}}` |
+| GET | `/v1/status` | `{version, tailscale: {ok, ip, host, owner, error?}, permissions: {screen_recording, accessibility}, push: {mode: "relay"\|"direct"\|"off", devices}, pending, session_active, session_request, stay_awake: {while_agents, agents_working}, phone, lan}` (`phone`, `lan`, `session_request`: see Phone contact and delivery) |
 | GET | `/v1/pairing` | `{url}`: the pairing URL above |
 | GET | `/v1/requests` | `[Request]`, pending only (`?all=1` for history); same shape as on the tailnet |
+| GET | `/v1/doctor` | Linux only: `[{name, ok, fix}]`, what `shedbell doctor` prints |
 
 - `/v1/status` always answers, also while Tailscale is down (`tailscale.ok: false` + `error`); `/v1/pairing`
   returns 503 with the reason until the shed has a tailnet address.
 - `permissions` are what macOS grants the daemon's responsible process (Shedbell.app).
+- Development: `SHEDBELL_HOME` (instead of `~/.shedbell`), `SHEDBELL_LOCAL_PORT`, `SHEDBELL_TAILNET_PORT`,
+  `SHEDBELL_LAN_PORT` (session UDP then uses the next 10 ports) run a second daemon beside the installed
+  one; the CLI, MCP server and hook honour `SHEDBELL_LOCAL_PORT` too.
 
 ## 1Password approvals
 

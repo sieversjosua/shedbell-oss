@@ -1,11 +1,13 @@
-//! HTTP APIs: local (agents, via MCP) and tailnet (the phone). See docs/protocol.md.
+//! HTTP APIs: local (agents, via MCP) and the phone's, served on the tailnet (Tailscale identity)
+//! and on the local network (pinned TLS + device token). See docs/protocol.md.
 
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Path, Query, Request as HttpRequest, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -13,13 +15,18 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use str0m::change::{SdpAnswer, SdpOffer};
 
-use crate::protocol::{CreateRequest, Device, Finish, Request, Status, TargetChoice};
+use crate::lan::{Conn, Lan, LanEnrollment, LanInfo, Via};
+use crate::protocol::{CreateRequest, Device, Finish, Kind, RemoteStart, Request, Status, TargetChoice, now_ms};
 use crate::push::Push;
 use crate::session::Sessions;
-use crate::store::Store;
+use crate::status::PhoneContact;
+use crate::store::{self, Store};
 use crate::tailscale::Tailscale;
 
 const MAX_WAIT: Duration = Duration::from_secs(600);
+/// A remote session with no phone connected for this long is cancelled.
+const REMOTE_IDLE_MS: u64 = 2 * 60 * 1000;
+const REMOTE_SWEEP: Duration = Duration::from_secs(15);
 
 pub struct App {
     pub store: Store,
@@ -27,28 +34,74 @@ pub struct App {
     pub push: Push,
     pub awake: crate::power::StayAwake,
     pub tailscale: Tailscale,
+    pub lan: Arc<Lan>,
+    pub phone: Mutex<PhoneContact>,
+}
+
+impl App {
+    /// A phone made an authenticated request.
+    fn contact(&self, via: Via) {
+        let mut phone = self.phone.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        phone.last_contact_at = Some(now_ms());
+        phone.via = Some(via);
+    }
+
+    pub fn phone_contact(&self) -> PhoneContact {
+        self.phone.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
 }
 
 type Shared = State<Arc<App>>;
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 
 pub fn local(app: Arc<App>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/v1/requests", post(create).get(list))
         .route("/v1/1password", post(request_approval))
         .route("/v1/requests/{id}/wait", get(wait))
         .route("/v1/requests/{id}/cancel", post(cancel))
         .route("/v1/status", get(status))
         .route("/v1/pairing", get(pairing))
-        .route("/v1/debug/windows", get(debug_windows))
+        .route("/v1/lan/reset", post(lan_reset))
+        .route("/v1/debug/windows", get(debug_windows));
+    #[cfg(target_os = "linux")]
+    let router = router.route("/v1/doctor", get(doctor));
+    router.with_state(app)
+}
+
+/// Run in the daemon, whose environment is the desktop session's; a shell over SSH sees none of it.
+#[cfg(target_os = "linux")]
+async fn doctor() -> Json<Vec<crate::doctor::Check>> {
+    Json(tokio::task::spawn_blocking(crate::doctor::checks).await.unwrap_or_default())
+}
+
+/// The tailnet API: the phone's routes for the shed owner's devices (Tailscale identity).
+pub fn tailnet(app: Arc<App>) -> Router {
+    phone_routes()
+        .route("/v1/requests/{id}/1password", get(approval).post(approve))
+        .route("/v1/lan/enroll", post(enroll))
+        .layer(middleware::from_fn_with_state(app.clone(), lan_header))
+        .layer(middleware::from_fn_with_state(app.clone(), owner_only))
         .with_state(app)
 }
 
-pub fn tailnet(app: Arc<App>) -> Router {
+/// The local network API: the same routes for enrolled devices (bearer token). Enrolling itself
+/// takes a pairing code instead, so it sits outside the token check.
+pub fn lan(app: Arc<App>) -> Router {
+    phone_routes()
+        .layer(middleware::from_fn_with_state(app.clone(), lan_header))
+        .layer(middleware::from_fn_with_state(app.clone(), lan_token))
+        .route("/v1/lan/enroll", post(enroll).layer(middleware::from_fn_with_state(app.clone(), lan_header)))
+        .with_state(app)
+}
+
+/// Every route the phone uses, whichever way it came in.
+fn phone_routes() -> Router<Arc<App>> {
     Router::new()
-        .route("/v1/requests", get(list))
+        .route("/v1/requests", get(phone_list))
+        .route("/v1/changes", get(changes))
+        .route("/v1/remote", post(remote))
         .route("/v1/requests/{id}", get(fetch))
-        .route("/v1/requests/{id}/1password", get(approval).post(approve))
         .route("/v1/requests/{id}/session", post(session))
         .route("/v1/requests/{id}/resolve", post(resolve))
         .route("/v1/requests/{id}/decline", post(decline))
@@ -58,34 +111,144 @@ pub fn tailnet(app: Arc<App>) -> Router {
         .route("/v1/requests/{id}/report", post(report))
         .route("/v1/devices", post(register))
         .route("/v1/time", get(time))
-        .layer(middleware::from_fn_with_state(app.clone(), owner_only))
-        .with_state(app)
+        .route("/v1/lan", get(lan_info))
 }
 
 /// Only the shed owner's own devices may see or control anything.
-async fn owner_only(
-    State(app): Shared,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    request: HttpRequest,
-    next: Next,
-) -> Response {
-    match (app.tailscale.whois(peer.ip()).await, app.tailscale.owner()) {
-        (Some(login), Some(owner)) if login == owner => next.run(request).await,
+async fn owner_only(State(app): Shared, ConnectInfo(conn): ConnectInfo<Conn>, request: HttpRequest, next: Next) -> Response {
+    let peer = conn.peer.ip();
+    match (app.tailscale.whois(peer).await, app.tailscale.owner()) {
+        (Some(login), Some(owner)) if login == owner => {
+            app.contact(Via::Tailnet);
+            next.run(request).await
+        }
         other => {
-            println!("[api] refused {} ({other:?})", peer.ip());
+            println!("[api] refused {peer} ({other:?})");
             StatusCode::FORBIDDEN.into_response()
         }
     }
 }
 
+/// Enrolled devices only, by bearer token; repeated failures from one address get 429.
+async fn lan_token(State(app): Shared, ConnectInfo(conn): ConnectInfo<Conn>, request: HttpRequest, next: Next) -> Response {
+    let peer = conn.peer.ip();
+    // `lan=0` also ends connections opened before it.
+    if !app.lan.enabled() {
+        return lan_off().into_response();
+    }
+    if app.lan.limited(peer) {
+        return too_many().into_response();
+    }
+    let token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let Some(token) = token else {
+        app.lan.failed(peer);
+        return (StatusCode::UNAUTHORIZED, "missing device token: enroll this phone first").into_response();
+    };
+    if app.lan.authenticate(token).is_none() {
+        app.lan.failed(peer);
+        println!("[lan] {peer}: unknown device token");
+        return (StatusCode::UNAUTHORIZED, "unknown device token: enroll this phone again").into_response();
+    }
+    app.contact(Via::Lan);
+    next.run(request).await
+}
+
+/// `Shedbell-LAN: <sid>;<addresses>` on the phone API's answers, so the phone's cache stays current.
+/// Inside the caller checks, and only on success: enrolling checks its pairing code in the handler,
+/// and a refused caller must not learn the shed's private addresses.
+async fn lan_header(State(app): Shared, request: HttpRequest, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    if !response.status().is_success() {
+        return response;
+    }
+    if let Some(value) = app.lan.header().and_then(|h| HeaderValue::from_str(&h).ok()) {
+        response.headers_mut().insert("shedbell-lan", value);
+    }
+    response
+}
+
+fn lan_off() -> (StatusCode, String) {
+    (StatusCode::SERVICE_UNAVAILABLE, "the local network path is off on this shed (lan=0)".into())
+}
+
+fn too_many() -> (StatusCode, String) {
+    (StatusCode::TOO_MANY_REQUESTS, "too many failed attempts from this address; try again in 10 minutes".into())
+}
+
+#[derive(Deserialize)]
+struct Enroll {
+    device_id: String,
+    name: String,
+    code: Option<String>,
+}
+
+/// Issues a LAN token: over the tailnet `owner_only` already checked the caller; on the LAN the
+/// pairing QR's code stands in for that.
+async fn enroll(State(app): Shared, ConnectInfo(conn): ConnectInfo<Conn>, Json(body): Json<Enroll>) -> ApiResult<LanEnrollment> {
+    let peer = conn.peer.ip();
+    if conn.via == Via::Lan && app.lan.limited(peer) {
+        return Err(too_many());
+    }
+    let device_id = body.device_id.trim();
+    let name = body.name.trim();
+    if device_id.is_empty() || device_id.len() > 128 || name.len() > 128 {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, "send device_id (≤ 128 characters) and name".into()));
+    }
+    if !app.lan.enabled() {
+        return Err(lan_off());
+    }
+    // Last, so a malformed request can't use up a code: the first phone to enroll with it owns it.
+    if conn.via == Via::Lan && !body.code.as_deref().is_some_and(|c| app.lan.redeem_code(c, device_id)) {
+        app.lan.failed(peer);
+        println!("[lan] {peer}: enrollment with a missing, expired or used pairing code");
+        return Err((StatusCode::UNAUTHORIZED, "pairing code missing, expired or used by another phone: show the QR code on the shed again".into()));
+    }
+    let info = app.lan.info().ok_or_else(lan_unavailable)?;
+    let name = if name.is_empty() { "iPhone" } else { name };
+    let token = app.lan.enroll(device_id, name).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let how = match conn.via {
+        Via::Tailnet => "over the tailnet",
+        Via::Lan => "with a pairing code",
+    };
+    println!("[lan] enrolled {name} {how}");
+    app.contact(conn.via);
+    Ok(Json(LanEnrollment { info, token }))
+}
+
+async fn lan_info(State(app): Shared) -> ApiResult<LanInfo> {
+    app.lan.info().map(Json).ok_or_else(lan_unavailable)
+}
+
+fn lan_unavailable() -> (StatusCode, String) {
+    (StatusCode::SERVICE_UNAVAILABLE, "the shed has no certificate for the local network".into())
+}
+
+/// `shedbell lan reset`.
+async fn lan_reset(State(app): Shared) -> ApiResult<serde_json::Value> {
+    let sid = app.lan.reset().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(serde_json::json!({ "sid": sid })))
+}
+
 async fn create(State(app): Shared, Json(input): Json<CreateRequest>) -> Json<Request> {
     let silent = input.silent;
-    let request = app.store.create(input);
+    let request = app.store.create(input, Kind::Agent);
     app.awake.set(true);
     println!("[api] new request {}: {}{}", request.id, request.reason, if silent { " (silent)" } else { "" });
     if !silent {
-        let notify = (app.clone(), request.clone());
-        tokio::spawn(async move { notify.0.push.notify(&notify.1).await });
+        let (app, pushed) = (app.clone(), request.clone());
+        tokio::spawn(async move {
+            let outcome = app.push.notify(&pushed).await;
+            if let Err(e) = &outcome {
+                println!("[push] {}: nobody notified: {e}", pushed.id);
+            }
+            app.store.update(&pushed.id, |r| store::mark_pushed(r, &outcome, now_ms()));
+        });
     }
     Json(request)
 }
@@ -129,24 +292,123 @@ struct ListQuery {
     since: Option<u64>,
 }
 
-async fn list(State(app): Shared, Query(q): Query<ListQuery>) -> impl IntoResponse {
+/// Agent requests only. Remote sessions are reached through `/v1/remote`, so phones and Mac apps
+/// that predate them never show one as an agent waiting.
+async fn list(State(app): Shared, Query(q): Query<ListQuery>) -> Json<Vec<Request>> {
+    Json(app.store.list(q.all == Some(1)).into_iter().filter(|r| r.kind == Kind::Agent).collect())
+}
+
+/// The owner connects without an agent asking: a silent request for the whole screen (or the
+/// window in `app` / `title`), which the phone then opens like any other. One remote session per
+/// shed, like the stream itself, so an earlier one ends.
+async fn remote(State(app): Shared, body: Option<Json<RemoteStart>>) -> Json<Request> {
+    let start = body.map(|b| b.0).unwrap_or_default();
+    for earlier in app.store.list(false).into_iter().filter(|r| r.kind == Kind::Remote) {
+        // Its viewer hears it was replaced, not merely closed: it says so instead of an end.
+        app.sessions.stop_for(&earlier.id, crate::session::EndReason::Replaced);
+        let note = Some("Replaced by a newer remote session".to_string());
+        let _ = close(&app, &earlier.id, Status::Cancelled, Finish { note, answer: None });
+    }
+    let input = CreateRequest {
+        reason: "Remote session".into(),
+        login: false,
+        app: Some(start.app.filter(|s| !s.is_empty()).unwrap_or_else(|| "Screen".into())),
+        title: start.title,
+        agent: start.device,
+        ask: None,
+        silent: true,
+    };
+    let request = app.store.create(input, Kind::Remote);
+    app.awake.set(true);
+    println!("[api] remote session {} from {}", request.id, request.agent.as_deref().unwrap_or("a phone"));
+    Json(request)
+}
+
+/// Remote sessions have no agent to close them. One without a connected phone for
+/// `REMOTE_IDLE_MS` (app killed, phone gone) is cancelled, so the display may sleep again.
+pub async fn sweep_remote(app: Arc<App>) {
+    let mut idle_since: HashMap<String, u64> = HashMap::new();
+    let mut tick = tokio::time::interval(REMOTE_SWEEP);
+    loop {
+        tick.tick().await;
+        let now = now_ms();
+        let remote: Vec<Request> =
+            app.store.list(false).into_iter().filter(|r| r.kind == Kind::Remote).collect();
+        idle_since.retain(|id, _| remote.iter().any(|r| &r.id == id));
+        for request in remote {
+            if app.sessions.is_live_for(&request.id) {
+                idle_since.remove(&request.id);
+                continue;
+            }
+            let since = *idle_since.entry(request.id.clone()).or_insert(now);
+            if now.saturating_sub(since) >= REMOTE_IDLE_MS {
+                let note = Some("No phone connected for 2 minutes".to_string());
+                let _ = close(&app, &request.id, Status::Cancelled, Finish { note, answer: None });
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ChangesQuery {
+    after: Option<u64>,
+}
+
+/// How long `/v1/changes` holds a request open when nothing changes.
+const CHANGES_WAIT: Duration = Duration::from_secs(25);
+
+/// Long poll for inboxes: answers once a request was created or closed since version `after`, or
+/// after `CHANGES_WAIT` without one. Without `after` it answers at once. Body: `{"version": n}`.
+async fn changes(State(app): Shared, Query(q): Query<ChangesQuery>) -> Json<serde_json::Value> {
+    let mut changes = app.store.watch_changes();
+    if let Some(after) = q.after {
+        let _ = tokio::time::timeout(CHANGES_WAIT, changes.wait_for(|version| *version != after)).await;
+    }
+    let version = *changes.borrow();
+    Json(serde_json::json!({ "version": version }))
+}
+
+/// The phone's list: like the local one (agent requests only), but the pending requests in it
+/// count as seen.
+async fn phone_list(State(app): Shared, Query(q): Query<ListQuery>) -> impl IntoResponse {
     let revision = app.store.revision_after(q.since).await;
-    ([("x-shedbell-revision", revision.to_string())], Json(app.store.list(q.all == Some(1))))
+    let now = now_ms();
+    let requests = app.store.list(q.all == Some(1));
+    let requests = requests
+        .into_iter()
+        .filter(|r| r.kind == Kind::Agent)
+        .map(|r| match r.status {
+            Status::Pending => app.store.update(&r.id, |r| store::mark_seen(r, now)).unwrap_or(r),
+            _ => r,
+        })
+        .collect::<Vec<_>>();
+    ([("x-shedbell-revision", revision.to_string())], Json(requests))
 }
 
 async fn fetch(State(app): Shared, Path(id): Path<String>) -> ApiResult<Request> {
-    app.store.get(&id).map(Json).ok_or(not_found())
+    app.store.update(&id, |r| store::mark_seen(r, now_ms())).map(Json).ok_or(not_found())
+}
+
+#[derive(Deserialize)]
+struct Viewport {
+    w: Option<f64>,
+    h: Option<f64>,
 }
 
 async fn session(
     State(app): Shared,
+    ConnectInfo(conn): ConnectInfo<Conn>,
     Path(id): Path<String>,
+    Query(viewport): Query<Viewport>,
     headers: axum::http::HeaderMap,
     Json(offer): Json<SdpOffer>,
 ) -> ApiResult<SdpAnswer> {
     // "Shedbell/202610270927 CFNetwork/… Darwin/…": which app build is connecting, for support.
     if let Some(agent) = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()) {
         println!("[session] app: {}", agent.split(' ').next().unwrap_or(agent));
+    }
+    if let (Some(width), Some(height)) = (viewport.w, viewport.h) {
+        crate::window::prefer_viewport(width, height);
     }
     let request = app.store.get(&id).ok_or(not_found())?;
     if request.approval.is_some() {
@@ -161,15 +423,30 @@ async fn session(
             "The shed's screen is locked. Unlock it (Screen Sharing or in person); Shedbell can't type into the lock screen.".into(),
         ));
     }
-    let host: IpAddr = app
-        .tailscale
-        .ip()
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Tailscale is down on the shed".to_string()))?;
-    app.sessions
-        .start(&request, offer, host)
-        .await
-        .map(Json)
-        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))
+    let (host, ports) = match conn.via {
+        Via::Tailnet => {
+            let ip = app.tailscale.ip().ok_or((StatusCode::SERVICE_UNAVAILABLE, "Tailscale is down on the shed".to_string()))?;
+            (ip, None)
+        }
+        // The address the phone reached us on is one it can send video to.
+        Via::Lan => (lan_host(&app, conn.local.ip())?, Some(crate::net::lan_udp_ports())),
+    };
+    let answer = app.sessions.start(&request, offer, host, ports).await.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    app.store.update(&id, |r| store::mark_session(r, now_ms()));
+    Ok(Json(answer))
+}
+
+/// The receive core is IPv4-only: a phone that came in over IPv6 gets the shed's best IPv4 address.
+fn lan_host(app: &App, local: IpAddr) -> Result<IpAddr, (StatusCode, String)> {
+    match local.to_canonical() {
+        IpAddr::V4(v4) => Ok(IpAddr::V4(v4)),
+        IpAddr::V6(_) => app
+            .lan
+            .addresses()
+            .first()
+            .map(|a| IpAddr::V4(*a))
+            .ok_or((StatusCode::SERVICE_UNAVAILABLE, "the shed has no IPv4 address on the local network".into())),
+    }
 }
 
 async fn resolve(State(app): Shared, Path(id): Path<String>, body: Option<Json<Finish>>) -> ApiResult<Request> {
@@ -237,16 +514,33 @@ async fn time() -> String {
     format!("{:.3}", crate::protocol::now_ms() as f64)
 }
 
-/// Diagnostics from the phone (benchmarks); one log line per report.
-async fn report(Path(id): Path<String>, Json(body): Json<serde_json::Value>) -> StatusCode {
-    println!("[view] {id} {body}");
+/// Diagnostics from the phone (benchmarks, and how hard it was to reach the shed); one log line per
+/// report.
+async fn report(State(app): Shared, Path(id): Path<String>, Json(body): Json<serde_json::Value>) -> StatusCode {
+    if body["t"] == "reach" {
+        // Only the documented values: this ends up in the log and in `/v1/status`.
+        let pick = |key: &str, allowed: &[&'static str]| body[key].as_str().and_then(|v| allowed.iter().find(|a| **a == v).copied());
+        let via = pick("via", &["tailnet", "lan"]);
+        let tailnet = pick("tailnet", &["working", "slow", "stuck", "off"]);
+        let waited = body["waited_ms"].as_u64();
+        println!(
+            "[reach] {id} after {} ms via {} (Tailscale on the phone: {})",
+            waited.map_or("?".into(), |ms| ms.to_string()),
+            via.unwrap_or("?"),
+            tailnet.unwrap_or("?")
+        );
+        let trouble = serde_json::json!({"request_id": id, "at": now_ms(), "waited_ms": waited, "via": via, "tailnet": tailnet});
+        app.phone.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_trouble = Some(trouble);
+    } else {
+        println!("[view] {id} {body}");
+    }
     StatusCode::NO_CONTENT
 }
 
 fn close(app: &App, id: &str, status: Status, finish: Finish) -> ApiResult<Request> {
     let clean = |s: Option<String>| s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let request = app.store.close(id, status, clean(finish.note), clean(finish.answer)).ok_or(not_found())?;
-    app.sessions.stop_for(id);
+    app.sessions.stop_for(id, crate::session::EndReason::Closed);
     app.awake.set(!app.store.list(false).is_empty());
     println!("[api] {id} → {:?}", request.status);
     Ok(Json(request))
@@ -325,4 +619,163 @@ async fn approve(State(app): Shared, Path(id): Path<String>, Json(body): Json<De
     }
     app.awake.set(!app.store.list(false).is_empty());
     StatusCode::NO_CONTENT
+}
+
+/// The local network API end to end: a real TLS listener on loopback, a client that pins the
+/// certificate like the phone does.
+#[cfg(test)]
+mod lan_tests {
+    use super::*;
+    use crate::protocol::CreateRequest;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+
+    /// Accepts exactly the certificate with this fingerprint, as the app does.
+    #[derive(Debug)]
+    struct Pinned {
+        fingerprint: String,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    }
+
+    impl ServerCertVerifier for Pinned {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            if crate::lan::fingerprints(end_entity.as_ref()).1 == self.fingerprint {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("certificate fingerprint mismatch".into()))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("TLS 1.2 is not offered".into()))
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.provider.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    fn pinned_client(fingerprint: &str) -> reqwest::Client {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pinned { fingerprint: fingerprint.to_string(), provider }))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        reqwest::Client::builder().tls_backend_preconfigured(config).build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn enroll_with_a_pairing_code_then_use_the_token() {
+        let home = std::env::temp_dir().join(format!("shedbell-lan-api-{}-{}", std::process::id(), now_ms()));
+        let lan = Arc::new(Lan::load(home.join("lan"), 0));
+        lan.set_listening(true, None);
+        let app = Arc::new(App {
+            store: Store::default(),
+            sessions: Sessions::new(crate::window::WindowWatcher::idle()),
+            push: Push::load_from(&home),
+            awake: crate::power::StayAwake::default(),
+            tailscale: Tailscale::new(),
+            lan: lan.clone(),
+            phone: Mutex::default(),
+        });
+        let pending = app
+            .store
+            .create(serde_json::from_value::<CreateRequest>(serde_json::json!({"reason": "GitHub sign-in"})).unwrap(), Kind::Agent);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("https://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let mut tasks = tokio::task::JoinSet::new();
+        let incoming = crate::lan::accept(lan.clone(), vec![listener], &mut tasks);
+        let service = super::lan(app.clone()).into_make_service_with_connect_info::<Conn>();
+        tasks.spawn(async move {
+            let _ = axum::serve(incoming, service).await;
+        });
+
+        let identity = lan.identity().unwrap();
+        let client = pinned_client(&identity.fingerprint);
+
+        let refused = client.get(format!("{base}/v1/requests")).send().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert!(refused.headers().get("shedbell-lan").is_none(), "refused callers don't learn the addresses");
+        assert!(refused.text().await.unwrap().contains("enroll"));
+        let wrong = client.get(format!("{base}/v1/requests")).bearer_auth("not-a-token").send().await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        let enroll = |code: &str| {
+            client
+                .post(format!("{base}/v1/lan/enroll"))
+                .json(&serde_json::json!({"device_id": "6F1C-test", "name": "Test iPhone", "code": code}))
+                .send()
+        };
+        let guessed = enroll("guessed").await.unwrap();
+        assert_eq!(guessed.status(), StatusCode::UNAUTHORIZED);
+        assert!(guessed.headers().get("shedbell-lan").is_none());
+        let code = lan.pairing_code().unwrap();
+        let enrolled = enroll(&code).await.unwrap();
+        assert_eq!(enrolled.status(), StatusCode::OK);
+        let header = enrolled.headers().get("shedbell-lan").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        assert!(header.starts_with(&format!("{};", identity.sid)), "Shedbell-LAN: {header}");
+        let enrollment: serde_json::Value = enrolled.json().await.unwrap();
+        assert_eq!(enrollment["sid"], identity.sid.as_str());
+        assert_eq!(enrollment["fingerprint"], identity.fingerprint.as_str());
+        assert_eq!(enrollment["enabled"], true);
+        let token = enrollment["token"].as_str().unwrap().to_string();
+
+        // LAN enrollment grants session access, but cannot authorize a 1Password request.
+        let approval = format!("{base}/v1/requests/{}/1password", pending.id);
+        for request in [client.get(&approval), client.post(&approval)] {
+            let response = request.bearer_auth(&token).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        let listed = client.get(format!("{base}/v1/requests")).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        assert!(listed.headers().get("shedbell-lan").is_some(), "enrolled phones get the addresses");
+        let revision = listed.headers()["x-shedbell-revision"].to_str().unwrap().parse::<u64>().unwrap();
+        let changes: serde_json::Value =
+            client.get(format!("{base}/v1/changes")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+        assert_eq!(changes["version"], revision);
+        let requests: Vec<Request> = listed.json().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, pending.id);
+        assert!(requests[0].seen_at.is_some(), "the phone's list marks pending requests seen");
+        let info: serde_json::Value =
+            client.get(format!("{base}/v1/lan")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+        assert_eq!(info["sid"], identity.sid.as_str());
+
+        let contact = app.phone_contact();
+        assert_eq!(contact.via, Some(Via::Lan));
+        assert!(lan.status().last_contact_at.is_some());
+        assert_eq!(lan.status().devices, 1);
+
+        let impostor = pinned_client("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        assert!(impostor.get(format!("{base}/v1/time")).bearer_auth(&token).send().await.is_err(), "pin mismatch must fail");
+
+        tasks.abort_all();
+        let _ = std::fs::remove_dir_all(home);
+    }
 }

@@ -119,7 +119,7 @@ struct DemoPage: Equatable, Sendable {
             }
         case .key(let key):
             effect = press(key)
-        case .login, .onePassword:
+        case .login, .onePassword, .keyCombo:
             break // The transport handles login requests.
         }
         hover = pointer.value.flatMap { element(at: $0) }
@@ -250,6 +250,13 @@ struct DemoPage: Equatable, Sendable {
             }
             // Browsers don't copy out of password fields.
             if focus == .emailField, fieldSelected, !email.isEmpty { return .copied(email) }
+        case .home, .pageUp:
+            if focusedField == nil { scroll(by: -400) }
+        case .end, .pageDown:
+            if focusedField == nil { scroll(by: 400) }
+        case .forwardDelete, .switchApp, .spotlight:
+            // The demo is one browser window: nothing to switch to or search.
+            break
         }
         return nil
     }

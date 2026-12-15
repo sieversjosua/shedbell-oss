@@ -24,15 +24,18 @@ protocol ShedService: Sendable {
     func windows(requestID: String) async throws -> [ShedWindow]
     /// Points the running session at a window, or the whole screen when `windowID` is nil.
     func setTarget(requestID: String, windowID: UInt32?) async throws
+    /// Starts a remote session on the whole screen (`POST /v1/remote`): a request the human opened
+    /// themselves, which the app opens like any other and resolves when they leave.
+    func startRemote(device: String) async throws -> HelpRequest
 
     /// A fresh transport for one connection attempt to the request's window.
-    @MainActor func makeTransport(requestID: String) -> SessionTransport
+    @MainActor func makeTransport(requestID: String, viewport: CGSize) -> SessionTransport
 }
 
 extension ShedClient: ShedService {
     var id: String { host }
 
-    @MainActor func makeTransport(requestID: String) -> SessionTransport {
-        WebRTCTransport(client: self, requestID: requestID)
+    @MainActor func makeTransport(requestID: String, viewport: CGSize) -> SessionTransport {
+        WebRTCTransport(client: self, requestID: requestID, viewport: viewport)
     }
 }
