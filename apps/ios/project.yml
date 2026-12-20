@@ -51,6 +51,8 @@ targets:
             UTTypeConformsTo: [public.json]
         UILaunchScreen: {}
         UIRequiresFullScreen: true
+        # The brand is black on white; no dark mode.
+        UIUserInterfaceStyle: Light
         UIBackgroundModes:
           - remote-notification
         CADisableMinimumFrameDurationOnPhone: true

@@ -10,13 +10,16 @@ struct SessionView: View {
     @State private var keyboardActive = false
     /// How far the keyboard for the shed covers the video area.
     @State private var keyboardOverlap: CGFloat = 0
-    @FocusState private var answerFocused: Bool
     @State private var isZoomed = false
     @State private var resetZoomToken = 0
     @State private var showDecline = false
     @State private var declineNote = ""
-    /// The answer field's text; Done sends it too.
+    /// The finish sheet's answer; kept while the session is open.
     @State private var answerDraft = ""
+    /// The finish sheet, and how it opened.
+    @State private var finish: FinishMode?
+    /// "I couldn't fix it" in the sheet: the decline note asks once the sheet is gone.
+    @State private var declineAfterSheet = false
     @State private var showDoneNote = false
     @State private var showWindows = false
     @State private var doneNote = ""
@@ -83,13 +86,13 @@ struct SessionView: View {
         .overlay(alignment: .bottom) {
             if barsFloat && session.loginFill.picker == nil { floating(bottomBar, maxWidth: 480) }
         }
-        // Local fields stay above the keyboard. SessionCanvas handles the remote keyboard.
-        .ignoresSafeArea(answerFocused || session.loginFill.picker != nil ? [] : .keyboard, edges: .bottom)
-        .animation(.smooth(duration: 0.3), value: answerFocused)
-        .background(Color.black.ignoresSafeArea())
-        .foregroundStyle(.white)
-        .preferredColorScheme(.dark)
-        .statusBarHidden()
+        // Only the AutoFill fields ride on the keyboard. SessionCanvas moves the video for the
+        // shed's keyboard; nothing else moves.
+        .ignoresSafeArea(session.loginFill.picker != nil ? [] : .keyboard, edges: .bottom)
+        .background(Theme.background.ignoresSafeArea())
+        .foregroundStyle(.black)
+        .preferredColorScheme(.light)
+        .statusBarHidden(barsFloat)
         .persistentSystemOverlays(.hidden)
         .animation(.easeInOut(duration: 0.2), value: session.phase)
         .animation(.easeInOut(duration: 0.2), value: isZoomed)
@@ -114,9 +117,32 @@ struct SessionView: View {
                 shed: session.shed,
                 requestID: session.requestID,
                 reason: session.request?.reason ?? "this request",
-                outcome: outcome))
+                outcome: outcome,
+                request: session.request))
         }
         .sensoryFeedback(.success, trigger: session.isFinished) { _, finished in finished }
+        .sheet(item: $finish, onDismiss: {
+            if declineAfterSheet {
+                declineAfterSheet = false
+                showDecline = true
+            }
+        }) { mode in
+            FinishSheet(
+                agent: session.request?.agent,
+                prompt: session.request?.ask ?? "Anything to send back?",
+                copiedLength: session.copiedTextLength,
+                pullOnOpen: mode == .pullCopied,
+                fetchCopied: { try await session.copiedText() },
+                send: { answer in
+                    finish = nil
+                    session.resolve(answer: answer)
+                },
+                decline: {
+                    declineAfterSheet = true
+                    finish = nil
+                },
+                text: $answerDraft)
+        }
         .sheet(isPresented: $showWindows) {
             WindowPicker(load: { try await session.windows() }, choose: { await session.show(windowID: $0) })
         }
@@ -154,8 +180,9 @@ struct SessionView: View {
         return bar
             .padding(.vertical, 2)
             .frame(maxWidth: maxWidth)
-            .background(Color(white: 0.08).opacity(0.82), in: panel)
-            .overlay(panel.strokeBorder(.white.opacity(0.1), lineWidth: 1))
+            .background(Theme.card.opacity(0.94), in: panel)
+            .overlay(panel.strokeBorder(Theme.line, lineWidth: 1))
+            .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
     }
@@ -165,7 +192,7 @@ struct SessionView: View {
             Button {
                 if session.isRemote { disconnect() } else { model.closeSession() }
             } label: {
-                Image(systemName: "xmark")
+                Image(systemName: session.isRemote ? "xmark" : "chevron.left")
             }
             .buttonStyle(RoundChromeButtonStyle())
             .accessibilityLabel(session.isRemote ? "Disconnect" : "Back to inbox")
@@ -177,11 +204,11 @@ struct SessionView: View {
                 if session.isRemote {
                     Text("Remote session")
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(Theme.muted)
                 } else if let context = session.request?.context {
                     Text(context)
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(Theme.muted)
                         .lineLimit(1)
                 }
             }
@@ -203,18 +230,18 @@ struct SessionView: View {
         }
         .padding(.horizontal, barsFloat ? 10 : 16)
         .padding(.vertical, 8)
+        .background {
+            if !barsFloat {
+                Theme.card.ignoresSafeArea(edges: .top)
+                    .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
+            }
+        }
     }
 
     private var bottomBar: some View {
         VStack(spacing: 0) {
-            if let ask = session.request?.ask {
-                AnswerBar(
-                    prompt: ask,
-                    copiedLength: session.copiedTextLength,
-                    fetchCopied: { try await session.copiedText() },
-                    send: { session.resolve(answer: $0) },
-                    text: $answerDraft,
-                    focused: $answerFocused)
+            if session.request?.ask != nil, let length = session.copiedTextLength, !isEnded {
+                copiedCard(length)
             }
             actionRow
         }
@@ -223,6 +250,14 @@ struct SessionView: View {
             loginOptions
                 .fixedSize(horizontal: false, vertical: true)
                 .alignmentGuide(.top) { $0[.bottom] }
+        }
+        .animation(.spring(duration: 0.3), value: session.copiedTextLength)
+        .sensoryFeedback(.impact(weight: .light), trigger: session.copiedTextLength) { _, length in length != nil }
+        .background {
+            if !barsFloat {
+                Theme.card.ignoresSafeArea(edges: .bottom)
+                    .overlay(alignment: .top) { Theme.line.frame(height: 1) }
+            }
         }
         .accessibilityHidden(keyboardActive)
     }
@@ -247,15 +282,58 @@ struct SessionView: View {
                     } label: {
                         Image(systemName: "ellipsis")
                             .frame(width: 50, height: 50)
-                            .background(.white.opacity(0.14), in: Circle())
+                            .background(Theme.soft, in: Circle())
                     }
                     .accessibilityLabel("More login options")
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
-            .background(.black.opacity(0.85))
+            .background {
+                Theme.card.overlay(alignment: .top) { Theme.line.frame(height: 1) }
+            }
         }
+    }
+
+    /// Something was just copied on the Mac and the agent wants an answer: one tap sends it.
+    private func copiedCard(_ length: Int) -> some View {
+        Button {
+            finish = .pullCopied
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "doc.on.clipboard.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Theme.waiting, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Copied on the Mac")
+                        .font(.subheadline.weight(.semibold))
+                    Text(length == 1 ? "1 character" : "\(length) characters")
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .monospacedDigit()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Send it")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 36)
+                    .background(Color.black, in: Capsule())
+            }
+            .foregroundStyle(.black)
+            .padding(10)
+            .background(Theme.background, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(PressableStyle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Use text copied on the shed, \(length) characters")
+        .accessibilityHint("Opens the answer with it filled in, to check before sending.")
+        .accessibilityAddTraits(.isButton)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     private var canOfferMac: Bool {
@@ -265,7 +343,6 @@ struct SessionView: View {
 
     private func startLogin() {
         keyboardActive = false
-        answerFocused = false
         session.loginFill.start()
     }
 
@@ -284,9 +361,8 @@ struct SessionView: View {
                 Spacer()
                 Button { session.loginFill.cancelPicker() } label: {
                     Image(systemName: "xmark")
-                        .frame(width: 44, height: 44)
-                        .background(.white.opacity(0.14), in: Circle())
                 }
+                .buttonStyle(RoundChromeButtonStyle())
                 .accessibilityLabel("Cancel AutoFill")
             }
             .padding(.horizontal, 16)
@@ -294,8 +370,11 @@ struct SessionView: View {
                 .id(picker.id)
                 .frame(height: 60)
         }
-        .padding(.top, 6)
-        .background(.black)
+        .padding(.top, 10)
+        .background {
+            Theme.card.ignoresSafeArea(edges: .bottom)
+                .overlay(alignment: .top) { Theme.line.frame(height: 1) }
+        }
     }
 
     private func useOnePassword(_ target: AutofillTarget) {
@@ -350,10 +429,7 @@ struct SessionView: View {
             .disabled(!canInteract)
 
             Menu {
-                Button("Switch App (⌘Tab)", systemImage: "square.on.square") { session.send(.key(.switchApp)) }
-                // Spotlight by default; Raycast or Alfred where they took the shortcut over.
-                Button("Search (⌘Space)", systemImage: "magnifyingglass") { session.send(.key(.spotlight)) }
-                Button("Escape", systemImage: "escape") { session.send(.key(.escape)) }
+                shortcuts
             } label: {
                 Image(systemName: "command")
                     .accessibilityLabel("Shortcuts")
@@ -379,11 +455,15 @@ struct SessionView: View {
         model.endRemote(on: session.shed, requestID: session.requestID)
     }
 
+    @ViewBuilder private var shortcuts: some View {
+        Button("Switch App (⌘Tab)", systemImage: "square.on.square") { session.send(.key(.switchApp)) }
+        // Spotlight by default; Raycast or Alfred where they took the shortcut over.
+        Button("Search (⌘Space)", systemImage: "magnifyingglass") { session.send(.key(.spotlight)) }
+        Button("Escape", systemImage: "escape") { session.send(.key(.escape)) }
+    }
+
     private var requestActionRow: some View {
         HStack(spacing: 10) {
-            Button("Can't fix") { showDecline = true }
-                .buttonStyle(BarButtonStyle())
-
             Button {
                 keyboardActive = true
             } label: {
@@ -393,20 +473,31 @@ struct SessionView: View {
             .buttonStyle(BarButtonStyle(iconOnly: true))
             .disabled(!canInteract)
 
+            Menu {
+                Button("Done with note…", systemImage: "text.bubble") { showDoneNote = true }
+                Button("Can't fix…", systemImage: "xmark.circle", role: .destructive) { showDecline = true }
+                Section("Keys") { shortcuts.disabled(!canInteract) }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .accessibilityLabel("More")
+            }
+            .buttonStyle(BarButtonStyle(iconOnly: true))
+
             Button {
-                // Text in the answer field goes along: people fill it, then reach for Done.
-                session.resolve(answer: answerDraft)
+                if session.request?.ask != nil {
+                    // The agent wants something back: say what, then finish.
+                    finish = .answer
+                } else {
+                    session.resolve()
+                }
             } label: {
                 ZStack {
                     Text("Done").opacity(session.isFinishing ? 0 : 1)
-                    if session.isFinishing { ProgressView().tint(.black) }
+                    if session.isFinishing { ProgressView().tint(.white) }
                 }
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(BarButtonStyle(prominent: true))
-            .contextMenu {
-                Button("Done with note…", systemImage: "text.bubble") { showDoneNote = true }
-            }
         }
         .disabled(session.isFinishing || isEnded)
         .padding(.horizontal, 16)
@@ -428,25 +519,21 @@ struct SessionView: View {
         switch session.phase {
         case .connecting where !session.hasVideo, .live where !session.hasVideo:
             VStack(spacing: 14) {
-                ProgressView().tint(.white)
-                Text(model.sheds.count > 1 ? "Connecting to \(session.shed.displayName)…" : "Connecting to your shed…")
+                ProgressView().tint(.black)
+                Text(model.sheds.count > 1 ? "Connecting to \(session.shed.displayName)…" : "Connecting to your Mac…")
                     .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(Theme.muted)
             }
             .transition(.opacity)
         case .disconnected(let message):
             StatusCard(symbol: "wifi.exclamationmark", message: message) {
                 Button("Reconnect") { session.connect() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.white)
-                    .foregroundStyle(.black)
+                    .buttonStyle(PrimaryButtonStyle(height: 48))
             }
         case .shedNeedsAttention(let message):
             StatusCard(symbol: "desktopcomputer.trianglebadge.exclamationmark", title: "\(session.shed.displayName) needs a hand", message: message) {
                 Button("Try Again") { session.connect() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.white)
-                    .foregroundStyle(.black)
+                    .buttonStyle(PrimaryButtonStyle(height: 48))
             }
         case .ended(let message) where session.isRemote:
             StatusCard(symbol: "desktopcomputer", message: message) {
@@ -456,19 +543,15 @@ struct SessionView: View {
                         model.closeSession()
                         model.connect(to: shed)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.white)
-                    .foregroundStyle(.black)
+                    .buttonStyle(PrimaryButtonStyle(height: 48))
                     Button("Back to Inbox") { model.closeSession() }
-                        .foregroundStyle(.white.opacity(0.8))
+                        .buttonStyle(SoftButtonStyle(height: 48))
                 }
             }
         case .ended(let message):
             StatusCard(symbol: "checkmark.circle", message: message) {
                 Button("Back to Inbox") { model.closeSession(handled: session.key) }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.white)
-                    .foregroundStyle(.black)
+                    .buttonStyle(PrimaryButtonStyle(height: 48))
             }
         default:
             EmptyView()
@@ -483,10 +566,14 @@ struct SessionView: View {
             } label: {
                 Label("Fit", systemImage: "arrow.down.right.and.arrow.up.left")
                     .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.black)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .background(Theme.card, in: Capsule())
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.trailing, 16)
             .padding(.bottom, barsFloat && !keyboardActive ? 84 : 14)
             .transition(.opacity.combined(with: .scale(scale: 0.9)))
         }
@@ -517,20 +604,28 @@ struct SessionView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Approve passkey with this iPhone")
                             .font(.subheadline.weight(.semibold))
-                        Text("Works when this iPhone is near the shed")
+                        Text("Works when this iPhone is near the Mac")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.muted)
                     }
                 }
+                .foregroundStyle(.black)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .background(.ultraThinMaterial, in: Capsule())
+                .background(Theme.card, in: Capsule())
+                .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
             }
             .buttonStyle(.plain)
             .padding(.top, 72)
             .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
+}
+
+/// How the finish sheet opened: from Done, or from the copied-text card (pulls the Mac's clipboard).
+private enum FinishMode: String, Identifiable {
+    case answer, pullCopied
+    var id: String { rawValue }
 }
 
 /// The round buttons in the session's top bar: one size, the bottom bar's quiet fill.
@@ -542,9 +637,9 @@ struct RoundChromeButtonStyle: ButtonStyle {
         let side = min(self.side, 48)
         configuration.label
             .font(.system(size: side * 0.4, weight: .semibold))
-            .foregroundStyle(.white)
+            .foregroundStyle(.black)
             .frame(width: side, height: side)
-            .background(.white.opacity(configuration.isPressed ? 0.26 : 0.14), in: Circle())
+            .background(configuration.isPressed ? Theme.line : Theme.soft, in: Circle())
             .contentShape(Circle())
             .opacity(isEnabled ? 1 : 0.4)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
@@ -557,17 +652,17 @@ private struct BarButtonStyle: ButtonStyle {
     var iconOnly = false
     @Environment(\.isEnabled) private var isEnabled
 
-    private static let height: CGFloat = 46
+    private static let height: CGFloat = 50
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.body.weight(prominent ? .semibold : .medium))
-            .foregroundStyle(prominent ? Color.black : Color.white)
+            .foregroundStyle(prominent ? Color.white : Color.black)
             .padding(.horizontal, iconOnly ? 0 : 22)
             .frame(width: iconOnly ? Self.height : nil)
             .frame(minHeight: Self.height)
-            .background(prominent ? Color.white : Color.white.opacity(0.14), in: Capsule())
-            .contentShape(Capsule())
+            .background(prominent ? Color.black : Theme.soft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.4)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
@@ -588,11 +683,11 @@ private struct ConnectionBadge: View {
             }
             Text(label)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.8))
+                .foregroundStyle(Theme.muted)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.white.opacity(0.1), in: Capsule())
+        .background(Theme.soft, in: Capsule())
         .accessibilityElement(children: .combine)
     }
 
@@ -602,11 +697,11 @@ private struct ConnectionBadge: View {
 
     private var color: Color {
         switch phase {
-        case .live: .green
-        case .connecting: .yellow
-        case .disconnected: .red
-        case .shedNeedsAttention: .orange
-        case .ended, .closed: .gray
+        case .live: Theme.done
+        case .connecting: Theme.waiting
+        case .disconnected: Theme.decline
+        case .shedNeedsAttention: Theme.waiting
+        case .ended, .closed: Theme.muted
         }
     }
 
@@ -629,24 +724,25 @@ struct StatusCard<Action: View>: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.6)
+            Theme.background.opacity(0.85)
             VStack(spacing: 10) {
                 Image(systemName: symbol)
-                    .font(.system(size: 34, weight: .regular))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.white.opacity(0.75))
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(.black)
+                    .frame(width: 60, height: 60)
+                    .background(Theme.soft, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .padding(.bottom, 4)
                     .accessibilityHidden(true)
                 if let title {
                     Text(title)
                         .font(.headline)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.black)
                         .multilineTextAlignment(.center)
                 }
                 Text(message)
                     .font(.subheadline)
                     .multilineTextAlignment(.center)
-                    .foregroundStyle(.white.opacity(0.75))
+                    .foregroundStyle(Theme.muted)
                 action
                     .controlSize(.large)
                     .padding(.top, 10)
@@ -654,7 +750,8 @@ struct StatusCard<Action: View>: View {
             .padding(.horizontal, 24)
             .padding(.vertical, 28)
             .frame(maxWidth: 340)
-            .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+            .shadow(color: .black.opacity(0.08), radius: 20, y: 8)
             .padding(24)
         }
         .transition(.opacity)

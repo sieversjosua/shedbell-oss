@@ -13,11 +13,10 @@ struct DemoPill: View {
         Text("DEMO")
             .font(.caption2.weight(.bold))
             .tracking(0.8)
-            .foregroundStyle(style == .onDark ? Color.white : Color.purple)
+            .foregroundStyle(style == .onDark ? Color.white : Color.black)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(style == .onDark ? AnyShapeStyle(Color.purple.gradient) : AnyShapeStyle(Color.purple.opacity(0.15)),
-                        in: Capsule())
+            .background(style == .onDark ? Color.black : Theme.soft, in: Capsule())
             .accessibilityLabel("Demo")
     }
 }
@@ -33,15 +32,19 @@ struct DemoBanner: View {
     private var banner: some View {
         HStack(alignment: .center, spacing: 12) {
             DemoPill()
-            Text("A simulated shed on this iPhone. Open a request to try it.")
+            Text("A simulated Mac on this iPhone. Open a request to try it.")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             Button("Leave", action: leave)
                 .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.black)
                 .buttonStyle(.borderless)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
 

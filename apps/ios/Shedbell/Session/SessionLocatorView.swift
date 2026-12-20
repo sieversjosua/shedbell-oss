@@ -9,28 +9,25 @@ struct SessionLocatorView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Theme.background.ignoresSafeArea()
             switch route.target {
             case .locating, .shed:
                 VStack(spacing: 14) {
-                    ProgressView().tint(.white)
-                    Text("Connecting to your shed…")
+                    ProgressView().tint(.black)
+                    Text("Connecting to your Mac…")
                         .font(.footnote)
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(Theme.muted)
                 }
                 .transition(.opacity)
             case .missing(let title, let message, let canRetry):
                 StatusCard(symbol: "questionmark.app.dashed", title: title, message: message) {
-                    HStack(spacing: 10) {
+                    VStack(spacing: 10) {
+                        Button("Back to Inbox") { model.closeSession() }
+                            .buttonStyle(PrimaryButtonStyle(height: 48))
                         if canRetry {
                             Button("Try Again") { model.retryLocating() }
-                                .buttonStyle(.bordered)
-                                .tint(.white)
+                                .buttonStyle(SoftButtonStyle(height: 48))
                         }
-                        Button("Back to Inbox") { model.closeSession() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.white)
-                            .foregroundStyle(.black)
                     }
                 }
             }
@@ -40,7 +37,7 @@ struct SessionLocatorView: View {
                 Button {
                     model.closeSession()
                 } label: {
-                    Image(systemName: "xmark")
+                    Image(systemName: "chevron.left")
                 }
                 .buttonStyle(RoundChromeButtonStyle())
                 .accessibilityLabel("Back to inbox")
@@ -49,9 +46,8 @@ struct SessionLocatorView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
         }
-        .foregroundStyle(.white)
-        .preferredColorScheme(.dark)
-        .statusBarHidden()
+        .foregroundStyle(.black)
+        .preferredColorScheme(.light)
         .animation(.easeInOut(duration: 0.2), value: route)
     }
 }

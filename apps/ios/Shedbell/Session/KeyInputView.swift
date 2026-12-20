@@ -41,7 +41,7 @@ final class KeyInputView: UIView, UITextInput {
     var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
     var inlinePredictionType: UITextInlinePredictionType = .no
     var keyboardType: UIKeyboardType = .default
-    var keyboardAppearance: UIKeyboardAppearance = .dark
+    var keyboardAppearance: UIKeyboardAppearance = .light
     var returnKeyType: UIReturnKeyType = .default
 
     override init(frame: CGRect) {

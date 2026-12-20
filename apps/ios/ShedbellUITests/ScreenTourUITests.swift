@@ -152,14 +152,14 @@ final class ScreenTourUITests: XCTestCase {
         shot("18-remote-offline")
     }
 
-    func test19UndoBar() {
+    func test19DoneScreen() {
         openDemoSession("Quarry sign-in")
         let done = app.buttons["Done"]
         XCTAssertTrue(done.waitForExistence(timeout: 5))
         pause(1)
         done.tap()
         pause(1.2)
-        shot("19-undo")
+        shot("19-done")
     }
 
     func test20SessionLandscape() {

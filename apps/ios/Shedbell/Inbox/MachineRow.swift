@@ -40,7 +40,7 @@ struct MachineRow: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(name)
                 .font(.body)
-                .foregroundStyle(Color.primary)
+                .foregroundStyle(.black)
                 .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
             StatusDot(label: status, color: dotColor)
         }
@@ -54,10 +54,10 @@ struct MachineRow: View {
                 .opacity(isConnecting ? 0 : 1)
             if isConnecting { ProgressView().controlSize(.small) }
         }
-        .foregroundStyle(.tint)
+        .foregroundStyle(.black)
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
-        .background(.fill.tertiary, in: Capsule())
+        .background(Theme.soft, in: Capsule())
         .fixedSize()
     }
 
@@ -72,9 +72,9 @@ struct MachineRow: View {
 
     private var dotColor: Color {
         switch reachability {
-        case .reachable: .green
-        case .unreachable: .red
-        case .checking, nil: .gray
+        case .reachable: Theme.done
+        case .unreachable: Theme.decline
+        case .checking, nil: Theme.line
         }
     }
 }
@@ -107,7 +107,7 @@ struct MachineGlyph: View {
             .font(.system(size: side * 0.46, weight: .medium))
             .foregroundStyle(.white)
             .frame(width: side, height: side)
-            .background(Color.gray.gradient, in: RoundedRectangle(cornerRadius: side * 0.26, style: .continuous))
+            .background(Color.black, in: RoundedRectangle(cornerRadius: side * 0.26, style: .continuous))
             .accessibilityHidden(true)
     }
 
