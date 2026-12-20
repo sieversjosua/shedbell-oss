@@ -11,7 +11,10 @@ final class FakeShed: ShedService, @unchecked Sendable {
     private var failure: ShedError?
     private var delay: Duration
     private var _resolved: [String] = []
+    private var _remoteStarts = 0
     private var _lookups = 0
+    private var _stream: [StreamEvent]?
+    private var _opens = 0
     private let onInbox: (@Sendable (UInt64?) async throws -> InboxSnapshot)?
 
     init(
@@ -28,9 +31,25 @@ final class FakeShed: ShedService, @unchecked Sendable {
 
     var resolved: [String] { lock.withLock { _resolved } }
     var lookups: Int { lock.withLock { _lookups } }
+    var remoteStarts: Int { lock.withLock { _remoteStarts } }
 
     func fail(with error: ShedError?) {
         lock.withLock { failure = error }
+    }
+
+    /// Session connections open and then deliver `events`.
+    func stream(_ events: [StreamEvent]) {
+        lock.withLock { _stream = events }
+    }
+
+    /// Session connections opened so far.
+    var opens: Int { lock.withLock { _opens } }
+
+    fileprivate func opened() -> [StreamEvent]? {
+        lock.withLock {
+            _opens += 1
+            return _stream
+        }
     }
 
     private func answer() async throws -> [HelpRequest] {
@@ -61,13 +80,38 @@ final class FakeShed: ShedService, @unchecked Sendable {
     func windows(requestID: String) async throws -> [ShedWindow] { [] }
     func setTarget(requestID: String, windowID: UInt32?) async throws {}
 
-    @MainActor func makeTransport(requestID: String) -> SessionTransport { NoTransport() }
+    /// A remote request (`r_remote_<n>`), which `request(id:)` then knows.
+    func startRemote(device: String) async throws -> HelpRequest {
+        _ = try await answer()
+        return lock.withLock {
+            _remoteStarts += 1
+            let request = HelpRequest(
+                id: "r_remote_\(_remoteStarts)", kind: .remote, status: .pending, reason: "Remote session",
+                app: "Screen", agent: device)
+            requests.append(request)
+            return request
+        }
+    }
+
+    @MainActor private(set) var viewports: [CGSize] = []
+
+    @MainActor func makeTransport(requestID: String, viewport: CGSize) -> SessionTransport {
+        viewports.append(viewport)
+        return FakeTransport(shed: self)
+    }
 }
 
 @MainActor
-private final class NoTransport: SessionTransport {
+private final class FakeTransport: SessionTransport {
+    let shed: FakeShed
+
+    init(shed: FakeShed) {
+        self.shed = shed
+    }
+
     func open(playout: PlayoutBuffer, onEvent: @escaping @Sendable (StreamEvent) -> Void) async throws {
-        throw ShedError.unreachable
+        guard let events = shed.opened() else { throw ShedError.unreachable }
+        events.forEach(onEvent)
     }
 
     func send(_ event: InputEvent) {}

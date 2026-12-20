@@ -100,9 +100,27 @@ struct SessionCanvas: UIViewRepresentable {
     let onPasskeyLink: @MainActor (URL?) -> Void
     var diagnostics: Diagnostics?
 
+    @MainActor
     final class Coordinator {
         var resetZoomToken = 0
-        var keyboardActive = false
+        private var keyboardActive = false
+
+        func setKeyboardActive(_ active: Bool, for input: KeyInputView) {
+            // A redraw before UIKit reports a dismissal must not reopen the keyboard.
+            guard active != keyboardActive else { return }
+            keyboardActive = active
+            // Changing focus inside updateUIView can re-enter SwiftUI's focus graph
+            // and hang the main thread. Only apply the latest request after the update.
+            DispatchQueue.main.async { [weak self, weak input] in
+                guard self?.keyboardActive == active, let input, input.window != nil,
+                      input.isFirstResponder != active else { return }
+                if active {
+                    _ = input.becomeFirstResponder()
+                } else {
+                    _ = input.resignFirstResponder()
+                }
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -147,16 +165,7 @@ struct SessionCanvas: UIViewRepresentable {
             }
         }
 
-        // On change only: the keyboard leaves before `keyboardActive` hears of it, and an update in
-        // that gap must not call it back.
-        if keyboardActive != context.coordinator.keyboardActive {
-            context.coordinator.keyboardActive = keyboardActive
-            if keyboardActive {
-                _ = view.keyInput.becomeFirstResponder()
-            } else if view.keyInput.isFirstResponder {
-                _ = view.keyInput.resignFirstResponder()
-            }
-        }
+        context.coordinator.setKeyboardActive(keyboardActive, for: view.keyInput)
 
         if resetZoomToken != context.coordinator.resetZoomToken {
             context.coordinator.resetZoomToken = resetZoomToken

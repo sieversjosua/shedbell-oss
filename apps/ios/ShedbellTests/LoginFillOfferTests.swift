@@ -60,6 +60,7 @@ final class LoginFillOfferTests: XCTestCase {
         XCTAssertEqual(actual, ["t": "login", "user": "alex", "s": "example",
                                 "target": ["site": target.site, "window": 42]])
         fill.shedFilled(password: false)
+        fill.shedFocusChanged(ShedFocus())
         fill.shedFocusChanged(ShedFocus(field: .password, site: target.site, loginTarget: target))
         XCTAssertEqual(fill.offer, .typePassword(site: target.site))
         fill.start()
@@ -105,6 +106,56 @@ final class LoginFillOfferTests: XCTestCase {
         let fill = LoginFill { _ in }
         fill.shedFocusChanged(focus(.text))
         XCTAssertEqual(fill.offer, .pickLogin(site: "account.mirakl.net", field: .text))
+    }
+
+    func testTwoStepLoginSurvivesNavigationOnlyForTheSameSite() {
+        var passwords = [String]()
+        let fill = LoginFill { event in
+            if case .fill(let value, .password) = event { passwords.append(value) }
+        }
+        let site = "accounts.google.com"
+        fill.shedFocusChanged(focus(.text, site))
+        fill.fill(username: "alex", password: "example", into: .text, site: site)
+        fill.shedFilled(password: false)
+        fill.shedFocusChanged(focus(nil, nil))
+        XCTAssertNil(fill.offer)
+        fill.shedFocusChanged(focus(.password, site))
+        guard fill.offer == .typePassword(site: site) else { return XCTFail("asked for a second login") }
+        fill.start()
+        XCTAssertEqual(passwords, ["example"])
+        XCTAssertEqual(fill.offer, .pickLogin(site: site, field: .password))
+    }
+
+    func testTwoStepLoginCannotMoveToAnotherWindowOnTheSameSite() {
+        let fill = LoginFill { _ in }
+        let target = AutofillTarget(site: "login.example.com", window: 42)
+        fill.shedFocusChanged(ShedFocus(field: .text, site: target.site, loginTarget: target))
+        fill.fill(username: "alex", password: "example", into: .text, site: target.site)
+        fill.shedFilled(password: false)
+        fill.shedFocusChanged(ShedFocus())
+        let other = AutofillTarget(site: target.site, window: 43)
+        fill.shedFocusChanged(ShedFocus(field: .password, site: target.site, loginTarget: other))
+        XCTAssertEqual(fill.offer, .pickLogin(site: target.site, field: .password))
+    }
+
+    func testChangingSiteDropsTheSavedPassword() {
+        for site in [nil, "example.com"] {
+            let fill = LoginFill { _ in }
+            fill.shedFocusChanged(focus(.text))
+            fill.fill(username: "alex", password: "example", into: .text, site: "account.mirakl.net")
+            fill.shedFilled(password: false)
+            fill.shedFocusChanged(focus(.password, site))
+            XCTAssertEqual(fill.offer, .pickLogin(site: site, field: .password))
+            fill.shedFocusChanged(focus(.password))
+            XCTAssertEqual(fill.offer, .pickLogin(site: "account.mirakl.net", field: .password))
+        }
+    }
+
+    func testPickerResultIsDiscardedIfTheSiteChangedWhileOpen() {
+        let fill = LoginFill { _ in XCTFail("sent a login to a different site") }
+        fill.shedFocusChanged(focus(.password))
+        fill.shedFocusChanged(focus(.password, "example.com"))
+        fill.fill(username: "", password: "example", into: .password, site: "account.mirakl.net")
     }
 
     func testTextFieldAfterAPasswordOffersTheCode() {

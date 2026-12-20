@@ -1,0 +1,108 @@
+import XCTest
+@testable import Shedbell
+
+final class RetryBudgetTests: XCTestCase {
+    private let start = ContinuousClock.now
+
+    func testSpendsEveryDelayThenAsksTheHumanAndStartsOver() {
+        var budget = RetryBudget()
+        let delays = RetryBudget.delays.indices.map { _ in budget.nextDelay(at: start) }
+        XCTAssertEqual(delays, RetryBudget.delays)
+        XCTAssertNil(budget.nextDelay(at: start), "spent: the Reconnect card")
+        XCTAssertEqual(budget.nextDelay(at: start), RetryBudget.delays[0], "the next drop starts over")
+    }
+
+    /// A shed that drops every stream right after it starts must not get its budget back each time.
+    func testShortLivedStreamsDontRefill() {
+        var budget = RetryBudget()
+        var now = start
+        for delay in RetryBudget.delays {
+            budget.streamUp(at: now)
+            now += .seconds(3)
+            XCTAssertEqual(budget.nextDelay(at: now), delay)
+        }
+        budget.streamUp(at: now)
+        XCTAssertNil(budget.nextDelay(at: now + .seconds(3)))
+    }
+
+    func testStableStreamRefills() {
+        var budget = RetryBudget()
+        for _ in 0..<4 { _ = budget.nextDelay(at: start) }
+        budget.streamUp(at: start)
+        budget.streamUp(at: start + .seconds(20)) // a later frame doesn't restart the clock
+        XCTAssertEqual(budget.nextDelay(at: start + RetryBudget.stableAfter), RetryBudget.delays[0])
+    }
+
+    func testResetStartsOver() {
+        var budget = RetryBudget()
+        for _ in 0..<5 { _ = budget.nextDelay(at: start) }
+        budget.reset()
+        XCTAssertEqual(budget.nextDelay(at: start), RetryBudget.delays[0])
+    }
+}
+
+/// The shed ending a session on purpose is final until the human reconnects.
+@MainActor
+final class SessionEndTests: XCTestCase {
+    func testShortCanvasKeepsItsAspectAndResizesOnlyOnReconnect() {
+        let shed = FakeShed("a", requests: [pending("r_1", at: 1)])
+        let session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed)
+        defer { session.stop() }
+
+        session.start(viewport: CGSize(width: 466, height: 502))
+        let taller = CGSize(width: 402, height: 705)
+        session.start(viewport: taller)
+        XCTAssertEqual(shed.viewports, [CGSize(width: 594, height: 640)])
+        session.connect()
+        XCTAssertEqual(shed.viewports.last, taller)
+    }
+
+    func testReplacedSessionWaitsForTheHuman() async throws {
+        let shed = FakeShed("a", requests: [pending("r_1", at: 1)])
+        shed.stream([.connected, .ended(reason: "replaced")])
+        let session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed)
+        session.start()
+        try await waitUntil { session.phase == .disconnected("Opened on another device.") }
+        session.scenePhaseChanged(.active)
+        // Longer than the first quiet retries.
+        try await Task.sleep(for: .milliseconds(1500))
+        XCTAssertEqual(session.phase, .disconnected("Opened on another device."))
+        XCTAssertEqual(shed.opens, 1)
+
+        session.connect()
+        try await waitUntil { shed.opens == 2 }
+        session.stop()
+    }
+
+    func testClosedSessionIsNotRetried() async throws {
+        let shed = FakeShed("a", requests: [pending("r_1", at: 1)])
+        shed.stream([.connected, .ended(reason: "closed")])
+        let session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed)
+        session.start()
+        try await waitUntil { session.phase == .disconnected("The session ended.") }
+        try await Task.sleep(for: .milliseconds(1500))
+        XCTAssertEqual(shed.opens, 1)
+        session.stop()
+    }
+
+    func testDroppedSessionRetriesQuietly() async throws {
+        let shed = FakeShed("a", requests: [pending("r_1", at: 1)])
+        shed.stream([.connected, .disconnected("disconnected")])
+        let session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed)
+        session.start()
+        try await waitUntil { shed.opens >= 2 }
+        if case .disconnected = session.phase { XCTFail("a drop retries before asking the human") }
+        session.stop()
+    }
+
+    private func waitUntil(timeout: TimeInterval = 5, _ condition: @MainActor () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else {
+                XCTFail("timed out")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+}

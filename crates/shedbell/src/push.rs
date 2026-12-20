@@ -61,7 +61,8 @@ enum Delivery {
     Sent,
     /// The token is gone for good (APNs 410, or the relay's 410): forget the device.
     Gone,
-    Failed,
+    /// Why, in a few words an agent can repeat to the human.
+    Failed(String),
 }
 
 impl Push {
@@ -69,7 +70,7 @@ impl Push {
         Self::load_from(&config_dir())
     }
 
-    fn load_from(dir: &Path) -> Self {
+    pub(crate) fn load_from(dir: &Path) -> Self {
         let mode = mode_from(dir);
         let client = match &mode {
             // APNs speaks HTTP/2 only.
@@ -135,31 +136,43 @@ impl Push {
     }
 
     /// Alerts every registered phone. The payload carries no request details (see protocol.md).
-    pub async fn notify(&self, request: &Request) {
+    /// `Ok` if at least one phone's push went out, else why none did (for `Request.push_error`).
+    pub async fn notify(&self, request: &Request) -> Result<(), String> {
         let devices = self.lock().clone();
+        if matches!(self.mode, Mode::Off) {
+            return Err("pushes are turned off on this machine".into());
+        }
+        if devices.is_empty() {
+            return Err("no iPhone is paired with this machine".into());
+        }
         let mut gone = Vec::new();
+        let mut sent = false;
+        let mut failure = None;
         for device in devices {
             let delivery = match &self.mode {
-                Mode::Off => return,
+                Mode::Off => return Err("pushes are turned off on this machine".into()),
                 Mode::Relay { url } => match &device.push_handle {
                     Some(handle) => self.via_relay(url, handle, request).await,
                     None => {
                         println!("[push] {} has no push handle (update the app); skipped", device.name);
-                        continue;
+                        Delivery::Failed(format!("{} needs an app update to get notifications", device.name))
                     }
                 },
                 Mode::Direct { .. } => match &device.apns_token {
                     Some(token) => self.direct(token, device.environment, request).await,
                     None => {
                         println!("[push] {} has no APNs token for direct mode; skipped", device.name);
-                        continue;
+                        Delivery::Failed(format!("{} has no APNs token for direct mode", device.name))
                     }
                 },
             };
             match delivery {
-                Delivery::Sent => {}
-                Delivery::Gone => gone.push(device),
-                Delivery::Failed => {}
+                Delivery::Sent => sent = true,
+                Delivery::Gone => {
+                    failure = Some(format!("{} is no longer registered for notifications", device.name));
+                    gone.push(device);
+                }
+                Delivery::Failed(why) => failure = Some(why),
             }
         }
         if !gone.is_empty() {
@@ -172,6 +185,7 @@ impl Push {
             }
             self.save(&devices);
         }
+        if sent { Ok(()) } else { Err(failure.unwrap_or_else(|| "the push did not go out".into())) }
     }
 
     async fn via_relay(&self, relay: &str, handle: &str, request: &Request) -> Delivery {
@@ -190,24 +204,24 @@ impl Push {
             Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => {
                 let retry = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).unwrap_or("?").to_string();
                 println!("[push] relay rate limit for …{} (retry after {retry} s)", tail(handle));
-                Delivery::Failed
+                Delivery::Failed("the push relay's rate limit was hit".into())
             }
             Ok(r) => {
                 let status = r.status();
                 let body = r.text().await.unwrap_or_default();
                 println!("[push] relay {status} for …{}: {}", tail(handle), body.chars().take(200).collect::<String>());
-                Delivery::Failed
+                Delivery::Failed(format!("the push relay answered {status}"))
             }
             Err(e) => {
                 println!("[push] relay unreachable: {e}");
-                Delivery::Failed
+                Delivery::Failed("the push relay is unreachable from this machine".into())
             }
         }
     }
 
     async fn direct(&self, device: &str, environment: ApnsEnvironment, request: &Request) -> Delivery {
-        let Mode::Direct { config, .. } = &self.mode else { return Delivery::Failed };
-        let Some(token) = self.provider_token() else { return Delivery::Failed };
+        let Mode::Direct { config, .. } = &self.mode else { return Delivery::Failed("not in direct mode".into()) };
+        let Some(token) = self.provider_token() else { return Delivery::Failed("signing the APNs token failed".into()) };
         let payload = json!({
             "aps": {
                 "alert": {"title": "Shedbell", "body": "An agent needs you"},
@@ -240,11 +254,11 @@ impl Push {
             Ok(r) => {
                 let status = r.status();
                 println!("[push] APNs {status} for …{}: {}", tail(device), r.text().await.unwrap_or_default());
-                if status == StatusCode::GONE { Delivery::Gone } else { Delivery::Failed }
+                if status == StatusCode::GONE { Delivery::Gone } else { Delivery::Failed(format!("APNs answered {status}")) }
             }
             Err(e) => {
                 println!("[push] send failed: {e}");
-                Delivery::Failed
+                Delivery::Failed("APNs is unreachable from this machine".into())
             }
         }
     }
@@ -319,8 +333,17 @@ fn mode_from(dir: &Path) -> Mode {
     }
 }
 
+/// `~/.shedbell`, or `$SHEDBELL_HOME` for a second (development) daemon beside the live one.
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".shedbell")
+    match std::env::var_os("SHEDBELL_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => home_dir().join(".shedbell"),
+    }
+}
+
+/// The user's home directory (not affected by `SHEDBELL_HOME`).
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
 /// The last characters of a token or handle: enough to tell phones apart in logs, useless to anyone else.
@@ -361,6 +384,7 @@ mod tests {
         Request {
             id: id.into(),
             approval: None,
+            kind: crate::protocol::Kind::Agent,
             status: Status::Pending,
             reason: "test".into(),
             login: false,
@@ -372,6 +396,10 @@ mod tests {
             note: None,
             ask: None,
             answer: None,
+            pushed_at: None,
+            push_error: None,
+            seen_at: None,
+            session_at: None,
         }
     }
 
@@ -438,6 +466,16 @@ mod tests {
         assert!(!std::fs::read_to_string(dir.join("devices.json")).unwrap().contains("null"));
     }
 
+    #[tokio::test]
+    async fn notify_says_why_nobody_was_reached() {
+        let dir = temp_dir("why");
+        let push = Push::load_from(&dir);
+        assert_eq!(push.notify(&request("r_1")).await, Err("no iPhone is paired with this machine".into()));
+        std::fs::write(dir.join("push.json"), r#"{"relay": ""}"#).unwrap();
+        let off = Push::load_from(&dir);
+        assert!(off.notify(&request("r_1")).await.unwrap_err().contains("turned off"));
+    }
+
     #[test]
     fn tails_are_short() {
         assert_eq!(tail("0123456789abcdef"), "abcdef");
@@ -463,7 +501,7 @@ mod tests {
         push.register(device("Gone", Some("gone-handle"), Some("token-b")));
         push.register(device("Old app", None, Some("token-c")));
 
-        push.notify(&request("r_abc123")).await;
+        assert_eq!(push.notify(&request("r_abc123")).await, Ok(()), "one phone got it");
 
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 2, "devices without a handle are skipped in relay mode");
@@ -531,7 +569,7 @@ mod tests {
         assert_eq!(push.mode().0, "relay");
         push.register(device("Live", Some(&live), None));
         push.register(device("Dead", Some(&dead), None));
-        push.notify(&request("r_e2e1")).await;
+        assert_eq!(push.notify(&request("r_e2e1")).await, Ok(()), "the live phone was reached");
 
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 2);

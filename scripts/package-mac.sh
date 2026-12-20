@@ -36,5 +36,17 @@ codesign --force --options runtime --timestamp --sign "$IDENTITY" \
   --entitlements apps/mac/Shedbell/Shedbell.entitlements "$APP"
 
 codesign --verify --deep --strict --verbose=2 "$APP"
+
+# The daemon must find this Mac's tailnet address in the environment Shedbell.app gives it, which
+# has no TERM or SHLVL. From a terminal Tailscale's CLI behaves differently: 0.2.0 shipped a daemon
+# that worked in every test and stayed localhost-only under the app (Tailscale 1.104.5 ran its GUI).
+if [ "${SHEDBELL_SKIP_TAILSCALE_CHECK:-0}" != 1 ]; then
+  if ! env -i HOME="$HOME" USER="$USER" PATH=/usr/bin:/bin:/usr/sbin:/sbin __CFBundleIdentifier=com.shedbell.mac \
+      "$APP/Contents/Helpers/shedbell" tailscale </dev/null; then
+    echo "The helper can't read Tailscale's status in the app's environment (output above)." >&2
+    echo "Fix that before shipping, or set SHEDBELL_SKIP_TAILSCALE_CHECK=1 if Tailscale is off on this Mac." >&2
+    exit 1
+  fi
+fi
 echo "$APP ($VERSION build $BUILD)"
 echo "MCP command for agents: /Applications/Shedbell.app/Contents/Helpers/shedbell mcp"

@@ -2,7 +2,7 @@ name: Shedbell
 options:
   bundleIdPrefix: com.shedbell
   deploymentTarget:
-    macOS: "14.0"
+    macOS: "15.0"
   createIntermediateGroups: true
 settings:
   base:
@@ -19,13 +19,45 @@ targets:
         excludes:
           - "Info.plist"
           - "Shedbell.entitlements"
+      # Shared with the iPhone app: the tailnet client, the inbox across machines, and the
+      # session's video and input path (WebRTC via the Rust receive core).
+      - path: ../ios/Shedbell/Shed/ShedClient.swift
+        group: Shared
+      - path: ../ios/Shedbell/Shed/ShedService.swift
+        group: Shared
+      - path: ../ios/Shedbell/Shed/HelpRequest.swift
+        group: Shared
+      - path: ../ios/Shedbell/Shed/ShedAddress.swift
+        group: Shared
+      - path: ../ios/Shedbell/Shed/PairingLink.swift
+        group: Shared
+      - path: ../ios/Shedbell/Shed/ShedStore.swift
+        group: Shared
+      - path: ../ios/Shedbell/Shed/ShedReachability.swift
+        group: Shared
+      - path: ../ios/Shedbell/Shed/TailnetInterface.swift
+        group: Shared
+      - path: ../ios/Shedbell/Inbox/InboxModel.swift
+        group: Shared
+      - path: ../ios/Shedbell/Session/SessionTransport.swift
+        group: Shared
+      - path: ../ios/Shedbell/Session/StreamConnection.swift
+        group: Shared
+      - path: ../ios/Shedbell/Session/H264Decoder.swift
+        group: Shared
+      - path: ../ios/Shedbell/Session/PlayoutBuffer.swift
+        group: Shared
+      - path: ../ios/Shedbell/Session/RetryBudget.swift
+        group: Shared
+      - path: ../ios/Shedbell/Session/InputEvent.swift
+        group: Shared
     preBuildScripts:
       - name: Build Rust core
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
           cd "$PROJECT_DIR/../.."
-          PATH="$PWD/scripts/swiftpm:$PATH" cargo build --locked --release -p shedbell
+          PATH="$PWD/scripts/swiftpm:$PATH" cargo build --locked --release -p shedbell -p shedbell-rx
         basedOnDependencyAnalysis: false
     postBuildScripts:
       # The Rust daemon/MCP binary ships inside the bundle: Contents/Helpers/shedbell.
@@ -53,8 +85,17 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSUIElement: true
-        LSMinimumSystemVersion: "14.0"
+        LSMinimumSystemVersion: "15.0"
         NSHumanReadableCopyright: "© Josua Sievers"
+        # Plain HTTP only inside the tailnet: other machines' Shedbell API at their MagicDNS names
+        # (`<machine>.<tailnet>.ts.net`; WireGuard encrypts it). This Mac's own daemon on 127.0.0.1
+        # needs no exception: ATS exempts loopback. Tailnet IPs (100.x) stay blocked; the app
+        # only uses the names Tailscale reports.
+        NSAppTransportSecurity:
+          NSExceptionDomains:
+            ts.net:
+              NSIncludesSubdomains: true
+              NSExceptionAllowsInsecureHTTPLoads: true
         NSSupportsAutomaticTermination: false
         NSSupportsSuddenTermination: false
     settings:
@@ -68,6 +109,12 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         COMBINE_HIDPI_IMAGES: YES
         GENERATE_INFOPLIST_FILE: NO
+        SWIFT_OBJC_BRIDGING_HEADER: ../ios/Shedbell/Session/Bridging.h
+        HEADER_SEARCH_PATHS: $(PROJECT_DIR)/../../crates/shedbell-rx/include
+        LIBRARY_SEARCH_PATHS: $(PROJECT_DIR)/../../target/release
+        OTHER_LDFLAGS: -lshedbell_rx -framework Security -framework CryptoKit
+        # The Rust cores (daemon and receive core) are built for Apple silicon only.
+        ARCHS: arm64
   ShedbellTests:
     type: bundle.unit-test
     platform: macOS
@@ -81,6 +128,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_IDENTITY: "Apple Development"
         CODE_SIGN_STYLE: Manual
+        HEADER_SEARCH_PATHS: $(PROJECT_DIR)/../../crates/shedbell-rx/include
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/Shedbell.app/Contents/MacOS/Shedbell
         BUNDLE_LOADER: $(TEST_HOST)
 schemes:

@@ -60,6 +60,14 @@ pub fn describe_link() -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 
+/// `https://user@account.example.com:443/login?x` → `account.example.com`. Web pages only.
+pub fn web_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?.trim_end_matches('.');
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
 /// Runtime switches in `~/.shedbell/flags` (`name=0|1` per line), read on every call so A/B
 /// tests need no restart. Missing names use `default`.
 pub fn flag(name: &str, default: bool) -> bool {
@@ -73,4 +81,47 @@ pub fn flag(name: &str, default: bool) -> bool {
             })
         })
         .unwrap_or(default)
+}
+
+/// Ports, each overridable so a development daemon can run beside the live one
+/// (`SHEDBELL_LOCAL_PORT`, `SHEDBELL_TAILNET_PORT`, `SHEDBELL_LAN_PORT`; see docs/protocol.md).
+fn port(var: &str, default: u16) -> u16 {
+    std::env::var(var).ok().and_then(|v| v.trim().parse().ok()).filter(|p| *p != 0).unwrap_or(default)
+}
+
+/// The local API (MCP, CLI, Mac app): 127.0.0.1:8641.
+pub fn local_port() -> u16 {
+    port("SHEDBELL_LOCAL_PORT", 8641)
+}
+
+/// The tailnet API: `<tailnet IP>:8640`.
+pub fn tailnet_port() -> u16 {
+    port("SHEDBELL_TAILNET_PORT", 8640)
+}
+
+/// The local network API: TCP 8642.
+pub fn lan_port() -> u16 {
+    port("SHEDBELL_LAN_PORT", 8642)
+}
+
+/// UDP ports for sessions requested over the LAN: the ten after the LAN port (8643–8652), fixed
+/// so a firewall can allow them.
+pub fn lan_udp_ports() -> std::ops::RangeInclusive<u16> {
+    let base = lan_port();
+    base.saturating_add(1)..=base.saturating_add(10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::web_host;
+
+    #[test]
+    fn hosts_of_web_pages_only() {
+        assert_eq!(web_host("https://account.example.com/login?x=1").as_deref(), Some("account.example.com"));
+        assert_eq!(web_host("https://user@LOGIN.example.org:443/").as_deref(), Some("login.example.org"));
+        assert_eq!(web_host("http://localhost:3000").as_deref(), Some("localhost"));
+        assert_eq!(web_host("https://example.com").as_deref(), Some("example.com"));
+        assert_eq!(web_host("chrome://settings"), None);
+        assert_eq!(web_host("file:///Users/x/a.html"), None);
+    }
 }

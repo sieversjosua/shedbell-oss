@@ -48,7 +48,7 @@ struct SettingsView: View {
                         }
                     Button(action: save) {
                         HStack {
-                            Text(saved ? "Added" : "Add Shed")
+                            Label(saved ? "Added" : "Add Shed", systemImage: "plus.circle")
                             Spacer()
                             if check.isChecking {
                                 ProgressView()
@@ -69,11 +69,21 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    LabeledContent("Permission", value: permissionLabel)
-                    LabeledContent("Shed registration", value: registrationLabel)
+                    LabeledContent {
+                        Text(permissionLabel)
+                    } label: {
+                        Label("Permission", systemImage: push.authorization == .denied ? "bell.slash" : "bell.badge")
+                    }
+                    LabeledContent {
+                        Text(registrationLabel)
+                    } label: {
+                        Label("Shed Registration", systemImage: "antenna.radiowaves.left.and.right")
+                    }
                     if push.authorization == .denied {
-                        Button("Open iOS Settings") {
+                        Button {
                             if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        } label: {
+                            Label("Open iOS Settings", systemImage: "arrow.up.forward.app")
                         }
                     }
                 } header: {
@@ -87,7 +97,11 @@ struct SettingsView: View {
                 if model.demo == nil { demoSection }
 
                 Section {
-                    LabeledContent("Version", value: Self.version)
+                    LabeledContent {
+                        Text(Self.version)
+                    } label: {
+                        Label("Version", systemImage: "info.circle")
+                    }
                 }
             }
             .navigationTitle("Settings")
@@ -206,43 +220,46 @@ private struct ShedRow: View {
     let reachability: InboxModel.Reachability?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(shed.displayName)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 8)
-                if let reachability { status(reachability) }
-            }
-            Text(shed.host)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            if let owner = shed.owner {
-                Text(owner).lineLimit(1)
-            }
-            if case .unreachable(let message) = reachability {
-                Text(message)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 2)
+        HStack(alignment: .top, spacing: 12) {
+            MachineGlyph(name: shed.displayName)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(shed.displayName)
+                        .font(.body)
+                        .foregroundStyle(Color.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let reachability { status(reachability) }
+                }
+                Group {
+                    Text(shed.host)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let owner = shed.owner {
+                        Label(owner, systemImage: "person.crop.circle")
+                            .labelStyle(.compact)
+                            .lineLimit(1)
+                    }
+                }
+                .font(.footnote)
+                .foregroundStyle(Color.secondary)
+                if case .unreachable(let message) = reachability {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
+                }
             }
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
         .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
     }
 
     private func status(_ reachability: InboxModel.Reachability) -> some View {
-        let (label, color): (String, Color) = switch reachability {
-        case .checking: ("Checking", .secondary)
-        case .reachable: ("Online", .green)
-        case .unreachable: ("Unreachable", .orange)
-        }
-        return HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(label)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+        switch reachability {
+        case .checking: StatusDot(label: "Checking", color: .gray)
+        case .reachable: StatusDot(label: "Online", color: .green)
+        case .unreachable: StatusDot(label: "Unreachable", color: .orange)
         }
     }
 }

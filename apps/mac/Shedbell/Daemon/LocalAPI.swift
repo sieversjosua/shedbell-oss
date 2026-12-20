@@ -34,7 +34,7 @@ struct ShedStatus: Decodable, Equatable {
     }
 }
 
-struct HelpRequest: Decodable, Equatable, Identifiable {
+struct LocalRequest: Decodable, Equatable, Identifiable {
     var id: String
     var status: String
     var reason: String
@@ -88,7 +88,7 @@ struct LocalAPI {
         try await get("/v1/pairing")
     }
 
-    func pendingRequests() async throws -> [HelpRequest] {
+    func pendingRequests() async throws -> [LocalRequest] {
         try await get("/v1/requests")
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import UserNotifications
 
 /// Which request's session is on screen, and on which shed. Changing it swaps the session cover;
@@ -92,6 +93,9 @@ final class AppModel: ObservableObject {
     @Published var incomingPairing: IncomingPairing?
     @Published private(set) var pendingFinish: PendingFinish?
     @Published var finishError: String?
+    /// The shed a remote session is being started on.
+    @Published private(set) var connecting: String?
+    @Published var connectError: String?
 
     static let undoWindow: Duration = .seconds(5)
     private var finishTask: Task<Void, Never>?
@@ -222,6 +226,33 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Connects to a shed's screen without an agent asking (`POST /v1/remote`).
+    func connect(to shed: any ShedService) {
+        guard connecting == nil, activeSession == nil else { return }
+        connecting = shed.id
+        let device = UIDevice.current.name
+        Task { [weak self] in
+            do {
+                let request = try await shed.startRemote(device: device)
+                guard let self, self.connecting == shed.id else { return }
+                self.connecting = nil
+                self.open(SessionRoute(id: request.id, shed: shed, request: request))
+            } catch {
+                guard let self, self.connecting == shed.id else { return }
+                self.connecting = nil
+                if error is CancellationError { return }
+                self.connectError = error.localizedDescription
+            }
+        }
+    }
+
+    /// Leaves a remote session and tells the shed right away: no agent is waiting, so there is
+    /// nothing to undo. If the shed doesn't hear it, it ends the session itself after 2 minutes.
+    func endRemote(on shed: any ShedService, requestID: String) {
+        closeSession()
+        Task { try? await shed.resolve(requestID: requestID, note: nil, answer: nil) }
+    }
+
     /// Asks the sheds that didn't answer again (or all of them).
     func retryLocating() {
         guard let route = activeSession, route.shed == nil else { return }
@@ -258,7 +289,7 @@ final class AppModel: ObservableObject {
         asked: [any ShedService], unanswered: [any ShedService], errors: [ShedError]
     ) async -> (String, String) {
         if unanswered.isEmpty {
-            return ("Request not found", "None of your sheds knows this request. The agent may have withdrawn it, or it came from a Mac that isn't paired with this iPhone.")
+            return ("Request not found", "None of your sheds knows this request. The agent may have withdrawn it, or it came from a shed that isn't paired with this iPhone.")
         }
         if unanswered.count == asked.count {
             // Nobody answered: most likely this iPhone's Tailscale, so say that if it is.
@@ -266,10 +297,10 @@ final class AppModel: ObservableObject {
             let reason = await ShedReachability.explain(errors.first ?? .unreachable, shedName: first.displayName)
             let title = asked.count == 1 ? "Can't reach \(first.displayName)" : "Can't reach your sheds"
             if reason.hasPrefix("Tailscale") || asked.count == 1 { return (title, reason) }
-            return (title, "None of your sheds answered. Check that your Macs are awake and Shedbell is running.")
+            return (title, "None of your sheds answered. Check that your sheds are awake and Shedbell is running.")
         }
         let names = ListFormatter.localizedString(byJoining: unanswered.map(\.displayName))
-        return ("Request not found", "The sheds that answered don't know this request. \(names) didn't answer, so it may be there: check that the Mac is awake, then try again.")
+        return ("Request not found", "The sheds that answered don't know this request. \(names) didn't answer, so it may be there: check that it's awake, then try again.")
     }
 
     /// `handled`: the request was resolved or declined, so drop it from the list right away.

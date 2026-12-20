@@ -10,6 +10,8 @@ enum ShedError: LocalizedError, Equatable {
     /// `message`: the shed's plain-text reason, when it sent one.
     case server(status: Int, message: String?)
     case badResponse
+    /// The shed's Shedbell predates remote sessions.
+    case remoteUnsupported
 
     var errorDescription: String? {
         switch self {
@@ -29,6 +31,8 @@ enum ShedError: LocalizedError, Equatable {
             "The shed reported an error (HTTP \(status))."
         case .badResponse:
             "The shed sent an unexpected response."
+        case .remoteUnsupported:
+            "This shed's Shedbell is too old for remote sessions. Update it, then connect again."
         }
     }
 }
@@ -84,6 +88,7 @@ struct ShedClient: Sendable {
         try decode(HelpRequest.self, from: try await perform("GET", "/v1/requests/\(escape(id))"))
     }
 
+    #if os(iOS)
     func approval(id: String) async throws -> LoginApproval {
         try decode(LoginApproval.self, from: try await perform("GET", "/v1/requests/\(escape(id))/1password"))
     }
@@ -93,13 +98,27 @@ struct ShedClient: Sendable {
             "POST", "/v1/requests/\(escape(id))/1password", body: try encode(["accessRequestId": accessRequestId]))
     }
 
+    #endif
+
     /// Posts the SDP offer and returns the answer JSON verbatim. Starting capture can take a moment.
-    func openSession(requestID: String, offer: String) async throws -> String {
-        let data = try await perform(
-            "POST", "/v1/requests/\(escape(requestID))/session", body: Data(offer.utf8), timeout: 15)
+    func openSession(requestID: String, offer: String, viewport: CGSize?) async throws -> String {
+        var path = "/v1/requests/\(escape(requestID))/session"
+        if let area = viewport, area.width > 0, area.height > 0 {
+            path += "?w=\(Int(area.width))&h=\(Int(area.height))"
+        }
+        let data = try await perform("POST", path, body: Data(offer.utf8), timeout: 15)
         let answer = String(decoding: data, as: UTF8.self)
         guard !answer.isEmpty else { throw ShedError.badResponse }
         return answer
+    }
+
+    func startRemote(device: String) async throws -> HelpRequest {
+        let body = try encode(RemoteStart(device: device))
+        do {
+            return try decode(HelpRequest.self, from: try await perform("POST", "/v1/remote", body: body, timeout: 10))
+        } catch ShedError.notFound, ShedError.server(405, _) {
+            throw ShedError.remoteUnsupported
+        }
     }
 
     func resolve(requestID: String, note: String? = nil, answer: String? = nil) async throws {
@@ -152,6 +171,10 @@ struct ShedClient: Sendable {
     private struct Note: Encodable {
         let note: String?
         let answer: String?
+    }
+
+    private struct RemoteStart: Encodable {
+        let device: String
     }
 
     private struct Clipboard: Decodable {

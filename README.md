@@ -82,7 +82,9 @@ The shortcut may submit the form automatically and returns no sign-in result.
 
 The Rust daemon checks the Tailscale login of incoming devices. A paired phone can view and
 control the desktop, including switching to other windows or the screen. The local agent API
-listens on loopback. Request history in `~/.shedbell/history.jsonl` can include notes and answers.
+listens on loopback. The daemon also advertises its [LAN API](docs/protocol.md)
+on port 8642 by default. Keep pairing codes private. Set `lan=0` in `~/.shedbell/flags` to disable
+the LAN listener and discovery. Request history in `~/.shedbell/history.jsonl` can include notes and answers.
 Keep secrets out of reasons and titles, which can also appear in logs.
 
 The optional [push relay](services/relay/README.md) takes a device token at registration.

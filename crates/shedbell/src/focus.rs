@@ -133,7 +133,7 @@ pub fn read_window(pid: i32, window: u32, login_requested: bool) -> Focus {
         }
         let page = page_url(focused);
         let document = if offer || page.is_none() { window_url(app_ref) } else { None };
-        let site = field.and_then(|_| page.as_deref().or(document.as_deref()).and_then(host));
+        let site = field.and_then(|_| page.as_deref().or(document.as_deref()).and_then(crate::net::web_host));
         // The daemon has no AppKit run loop. Query live AX state instead of the cached
         // NSRunningApplication.isActive property, and distinguish windows of the same app.
         let login_target = document.as_deref()
@@ -174,14 +174,6 @@ unsafe fn page_url(mut element: CFType) -> Option<String> {
     None
 }
 
-/// `https://user@account.mirakl.net:443/login?x` → `account.mirakl.net`. Web pages only.
-fn host(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit('@').next()?.split(':').next()?.trim_end_matches('.');
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
-}
-
 unsafe fn copy(element: AXUIElementRef, attribute: &str) -> Option<CFType> {
     let attr = CFString::new(attribute);
     let mut value: CFTypeRef = std::ptr::null();
@@ -197,7 +189,7 @@ unsafe fn string(element: AXUIElementRef, attribute: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AutofillTarget, Focus, host};
+    use super::{AutofillTarget, Focus};
 
     #[test]
     fn universal_autofill_requires_a_matching_https_page() {
@@ -240,15 +232,5 @@ mod tests {
             current.login_target = other;
             assert!(!current.allows_login(&target, super::Field::Password));
         }
-    }
-
-    #[test]
-    fn hosts_of_web_pages_only() {
-        assert_eq!(host("https://account.mirakl.net/login?x=1").as_deref(), Some("account.mirakl.net"));
-        assert_eq!(host("https://user@CCP.netcup.net:443/").as_deref(), Some("ccp.netcup.net"));
-        assert_eq!(host("http://localhost:3000").as_deref(), Some("localhost"));
-        assert_eq!(host("https://example.com").as_deref(), Some("example.com"));
-        assert_eq!(host("chrome://settings"), None);
-        assert_eq!(host("file:///Users/x/a.html"), None);
     }
 }

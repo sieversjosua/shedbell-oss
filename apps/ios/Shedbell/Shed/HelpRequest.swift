@@ -1,7 +1,12 @@
 import Foundation
 
-/// A help request from an agent on the shed (`Request` in docs/protocol.md).
+/// A help request from an agent on the shed, or a remote session the human started
+/// (`Request` in docs/protocol.md).
 struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
+    enum Kind: String, Decodable, Sendable {
+        case agent, remote
+    }
+
     enum Status: String, Decodable, Sendable {
         case pending, resolved, declined, cancelled, unknown
 
@@ -12,6 +17,8 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
     }
 
     let id: String
+    /// `agent` when the shed doesn't say (sheds from before remote sessions).
+    let kind: Kind
     let status: Status
     let reason: String
     let app: String?
@@ -24,6 +31,8 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
     let ask: String?
     let answer: String?
 
+    var isRemote: Bool { kind == .remote }
+
     /// Secondary line: who is asking and which window it is about.
     var context: String? {
         let parts = [agent, app, title].compactMap { $0 }.filter { !$0.isEmpty }
@@ -31,17 +40,18 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, status, reason, app, title, agent, note, ask, answer
+        case id, kind, status, reason, app, title, agent, note, ask, answer
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
 
     init(
-        id: String, status: Status, reason: String, app: String? = nil, title: String? = nil,
+        id: String, kind: Kind = .agent, status: Status, reason: String, app: String? = nil, title: String? = nil,
         agent: String? = nil, createdAt: Date? = nil, updatedAt: Date? = nil, note: String? = nil,
         ask: String? = nil, answer: String? = nil
     ) {
         self.id = id
+        self.kind = kind
         self.status = status
         self.reason = reason
         self.app = app
@@ -57,6 +67,7 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
+        kind = (try? c.decodeIfPresent(Kind.self, forKey: .kind)) ?? .agent
         status = try c.decodeIfPresent(Status.self, forKey: .status) ?? .unknown
         reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? "An agent needs you"
         app = try c.decodeIfPresent(String.self, forKey: .app)

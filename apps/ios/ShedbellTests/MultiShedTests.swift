@@ -30,7 +30,7 @@ final class MultiShedTests: XCTestCase {
         XCTAssertTrue(inbox.hasLoaded)
         XCTAssertEqual(inbox.problems.map(\.shedID), ["book"])
         // Mac mini answered, so this iPhone's Tailscale works: the line is about the MacBook.
-        XCTAssertEqual(inbox.problems.first?.message, "Can't reach MacBook Pro. Check that the Mac is awake and Shedbell is running.")
+        XCTAssertEqual(inbox.problems.first?.message, "Can't reach MacBook Pro. Check that it's awake and Shedbell is running.")
         if case .unreachable = inbox.reachability["book"] {} else { XCTFail("book is unreachable") }
 
         // Back online: the line goes, its requests come in.
@@ -205,6 +205,40 @@ final class MultiShedTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    // MARK: - Remote sessions
+
+    func testConnectOpensARemoteSessionOnThatShed() async throws {
+        let (model, mini, book) = makeModel(mini: [], book: [])
+        model.connect(to: book)
+        XCTAssertEqual(model.connecting, "book.ts.net")
+        model.connect(to: mini)
+        try await waitUntil { model.activeSession != nil }
+        XCTAssertEqual(model.activeSession?.shed?.id, "book.ts.net")
+        XCTAssertEqual(model.activeSession?.request?.isRemote, true)
+        XCTAssertNil(model.connecting)
+        XCTAssertEqual(book.remoteStarts, 1)
+        XCTAssertEqual(mini.remoteStarts, 0, "a second tap while connecting does nothing")
+    }
+
+    func testConnectFailureShowsWhy() async throws {
+        let (model, mini, _) = makeModel(mini: [], book: [])
+        mini.fail(with: .remoteUnsupported)
+        model.connect(to: mini)
+        try await waitUntil { model.connecting == nil }
+        XCTAssertNil(model.activeSession)
+        XCTAssertEqual(model.connectError, ShedError.remoteUnsupported.localizedDescription)
+    }
+
+    func testDisconnectClosesTheRemoteRequest() async throws {
+        let (model, mini, _) = makeModel(mini: [], book: [])
+        model.connect(to: mini)
+        try await waitUntil { model.activeSession != nil }
+        let id = try XCTUnwrap(model.activeSession?.id)
+        model.endRemote(on: mini, requestID: id)
+        XCTAssertNil(model.activeSession)
+        try await waitUntil { mini.resolved == [id] }
+    }
 
     private func makeModel(mini: [HelpRequest], book: [HelpRequest]) -> (AppModel, FakeShed, FakeShed) {
         let miniShed = FakeShed("mini.ts.net", name: "Mac mini", requests: mini)

@@ -167,56 +167,48 @@ struct ManualAddressView: View {
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                Text("Enter the Tailscale address of the Mac your agents run on. You'll find it in the Tailscale menu on the Mac.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
+        Form {
+            Section {
                 TextField("100.x.y.z or shed.tailnet.ts.net", text: $address)
                     .shedAddressInput()
                     .focused($fieldFocused)
                     .onSubmit(connect)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 52)
-                    .background(Color(.secondarySystemBackground),
-                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .padding(.top, 20)
                     .onChange(of: address) { check.reset() }
                     .accessibilityLabel("Shed address")
-
+            } header: {
+                Text("Tailscale Address")
+            } footer: {
                 if let failure = check.failure {
                     Label(failure, systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote)
                         .foregroundStyle(.red)
-                        .padding(.top, 12)
                         .transition(.opacity)
+                } else {
+                    Text("The computer your agents run on. You'll find its address in Tailscale on that computer.")
                 }
             }
-            .padding(24)
-            .animation(.easeInOut(duration: 0.2), value: check.failure)
         }
+        .animation(.easeInOut(duration: 0.2), value: check.failure)
         .scrollBounceBehavior(.basedOnSize)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            Button(action: connect) {
-                ZStack {
-                    Text("Connect").fontWeight(.semibold).opacity(check.isChecking ? 0 : 1)
-                    if check.isChecking { ProgressView() }
+        .toolbar {
+            // Where iOS puts a form's confirm action (Wi-Fi's Join); the keyboard's Go does the same.
+            ToolbarItem(placement: .confirmationAction) {
+                if check.isChecking {
+                    ProgressView()
+                } else {
+                    Button("Connect", action: connect)
+                        .fontWeight(.semibold)
+                        .disabled(connectDisabled)
                 }
-                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
-            .foregroundStyle(Color(.systemBackground)) // the tint is black/white, so the label flips with it
-            .controlSize(.large)
-            .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty || check.isChecking)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 12)
-            .background(.bar)
         }
         .navigationTitle("Enter Address")
         .navigationBarTitleDisplayMode(.inline)
         .sensoryFeedback(.error, trigger: check.failure) { _, failure in failure != nil }
         .onAppear { fieldFocused = true }
+    }
+
+    private var connectDisabled: Bool {
+        address.trimmingCharacters(in: .whitespaces).isEmpty || check.isChecking
     }
 
     private func connect() {
