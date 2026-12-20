@@ -109,6 +109,8 @@ pre code { background: none; padding: 0; font-size: inherit; }
 .nav-links a { text-decoration: none; color: var(--muted); }
 .nav-links a:hover { color: var(--fg); }
 .nav-links .btn, .nav-links .btn:hover { color: var(--bg); }
+.nav-gh { display: inline-flex; align-items: center; padding: 0.25rem; }
+.nav-gh .gh { width: 20px; height: 20px; display: block; }
 @media (max-width: 760px) { .hide-sm { display: none; } }
 
 /* Buttons: shaped like the iPhone app's Done and Can't fix */
