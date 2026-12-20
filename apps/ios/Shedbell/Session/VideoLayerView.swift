@@ -51,7 +51,7 @@ final class VideoLayerView: UIView, DisplayLinkTarget {
     override init(frame: CGRect) {
         super.init(frame: frame)
         displayLayer.videoGravity = .resizeAspect
-        backgroundColor = .black
+        backgroundColor = UIColor(Theme.background)
         isUserInteractionEnabled = false
         setUpCursor()
     }

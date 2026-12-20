@@ -58,6 +58,8 @@ struct PendingFinish: Equatable {
     let requestID: String
     let reason: String
     let outcome: Outcome
+    /// The request as the session last saw it: who asked, for the Done screen.
+    var request: HelpRequest? = nil
 
     var key: RequestKey { RequestKey(shed: shed.id, request: requestID) }
 
@@ -325,11 +327,21 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Takes a held-back Done / Can't fix back and reopens its window: a mis-tap usually means
+    /// the work isn't finished.
     func undoFinish() {
         finishTask?.cancel()
         finishTask = nil
-        if let finish = pendingFinish { inbox.hidden.remove(finish.key) }
+        guard let finish = pendingFinish else { return }
+        inbox.hidden.remove(finish.key)
         pendingFinish = nil
+        open(SessionRoute(id: finish.requestID, shed: finish.shed, request: finish.request))
+    }
+
+    /// From the Done screen: send the held-back outcome now and go straight to the next request.
+    func openNext(_ item: ShedRequest) {
+        commitFinish()
+        openSession(item)
     }
 
     /// Sends a held-back Done / Can't fix right away (undo window over, or the app is leaving).

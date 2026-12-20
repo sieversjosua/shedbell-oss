@@ -20,7 +20,7 @@ final class SessionCanvasView: UIView {
 
     init() {
         super.init(frame: .zero)
-        backgroundColor = .black
+        backgroundColor = UIColor(Theme.background)
         clipsToBounds = true
         stage.clipsToBounds = true
         stage.isMultipleTouchEnabled = true

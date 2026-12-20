@@ -25,7 +25,7 @@ final class SiteFormSheet: UIViewController {
     /// The page's padding above its first field.
     private static let formInset: CGFloat = 8
     /// Solid: a sheet this small is glass otherwise, and takes on the bright page behind it.
-    private static let background = UIColor(white: 0.11, alpha: 1)
+    private static let background = UIColor.white
 
     private let form: Form
     private let address: URL
@@ -56,8 +56,8 @@ final class SiteFormSheet: UIViewController {
         let sheet = SiteFormSheet(form: .code, address: address, onFill: onFill, onCancel: onCancel)
         sheet.title = title
         let navigation = UINavigationController(rootViewController: sheet)
-        // The session is always dark; SwiftUI's setting stops at what's presented from the root.
-        navigation.overrideUserInterfaceStyle = .dark
+        // The app is always light; SwiftUI's setting stops at what's presented from the root.
+        navigation.overrideUserInterfaceStyle = .light
         navigation.view.backgroundColor = background
         navigation.sheetPresentationController?.detents = [.custom { _ in 124 }]
         navigation.sheetPresentationController?.prefersEdgeAttachedInCompactHeight = true
@@ -84,7 +84,9 @@ final class SiteFormSheet: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = form == .code ? Self.background : .black
+        // Light like the rest of the app, also inline above the keyboard (no navigation controller).
+        overrideUserInterfaceStyle = .light
+        view.backgroundColor = Self.background
         if form == .code { configureCodeButtons() }
 
         webView.isOpaque = false
@@ -137,9 +139,9 @@ final class SiteFormSheet: UIViewController {
         let configuration = UIPasteControl.Configuration()
         configuration.displayMode = .iconOnly
         configuration.cornerStyle = .capsule
-        configuration.baseForegroundColor = .black
+        configuration.baseForegroundColor = .white
         // A solid color: iOS only takes the tap from a paste control it can tell is legible.
-        configuration.baseBackgroundColor = .white
+        configuration.baseBackgroundColor = .black
         let control = UIPasteControl(configuration: configuration)
         control.target = self
         control.translatesAutoresizingMaskIntoConstraints = false
@@ -217,19 +219,18 @@ final class SiteFormSheet: UIViewController {
         <meta http-equiv="Content-Security-Policy"
           content="default-src 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
         <style>
-          :root { color-scheme: light dark; }
+          :root { color-scheme: light; }
           html, body { margin: 0; background: transparent; overflow: hidden; }
           form { display: flex; gap: 8px; padding: \(Int(formInset))px 16px; }
           input {
             box-sizing: border-box; min-width: 0; width: 100%; height: 44px; margin: 0 0 8px; padding: 0 12px;
-            font: 17px -apple-system; color: CanvasText; background: rgba(120, 120, 128, .24);
+            font: 17px -apple-system; color: #000; background: #F0F0F2;
             border: 0; border-radius: 10px; outline: 0; -webkit-appearance: none;
           }
-          button { background: white; color: black; font: 600 16px -apple-system;
+          button { background: #000; color: #fff; font: 600 16px -apple-system;
             border: 0; border-radius: 22px; height: 44px; padding: 0 14px; }
           form:invalid button { display: none; }
-          input::placeholder { color: rgba(235, 235, 245, .6); }
-          @media (prefers-color-scheme: light) { input::placeholder { color: rgba(60, 60, 67, .6); } }
+          input::placeholder { color: #6E6E73; }
         </style></head>
         <body>
         <form id="form" method="post" action="/" autocomplete="on">

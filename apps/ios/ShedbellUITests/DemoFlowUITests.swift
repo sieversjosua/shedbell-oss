@@ -1,7 +1,7 @@
 import XCTest
 
 /// Drives the demo end to end like a reviewer: Try the Demo, both requests, the trackpad, the
-/// keyboard, "Use copied text", Done and Undo. With `TEST_RUNNER_DEMO_SCREENSHOTS=<dir>` set for
+/// keyboard, the copied-code card, the finish sheet, the Done screen and Undo. With `TEST_RUNNER_DEMO_SCREENSHOTS=<dir>` set for
 /// `xcodebuild test`, it also writes the `demo-*.png` screenshots there.
 final class DemoFlowUITests: XCTestCase {
     private let app = XCUIApplication()
@@ -111,9 +111,12 @@ final class DemoFlowUITests: XCTestCase {
         pause(0.6)
         screenshot("demo-session-signed-in")
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.staticTexts["Marked as done"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 5))
+        pause(0.6)
+        screenshot("demo-done")
 
-        // Code request: allow, copy on the "Mac", zoom in, pull the copied text into the answer.
+        // Code request, straight from the Done screen's Next up: allow, copy on the "Mac", zoom
+        // in, send the copied text.
         XCTAssertTrue(code.waitForExistence(timeout: 5))
         code.tap()
         pad = try Trackpad(app: app)
@@ -140,22 +143,26 @@ final class DemoFlowUITests: XCTestCase {
         let filled = NSPredicate(format: "value == 'K7QM-4TXD'")
         expectation(for: filled, evaluatedWith: field)
         waitForExpectations(timeout: 3)
-        pause(0.4)
+        pause(0.6)
         screenshot("demo-answer")
-        app.buttons["Done"].tap()
+        app.buttons["Send and finish"].tap()
 
-        XCTAssertTrue(app.staticTexts["Marked as done"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 5))
         pause(0.5)
         screenshot("demo-done-undo")
 
-        // After the undo window both land in Recent.
+        // After the undo window the inbox is back, quiet, with both in Recent.
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: app.buttons["Undo"])
+        waitForExpectations(timeout: 10)
         XCTAssertTrue(app.staticTexts["Recent"].waitForExistence(timeout: 3))
-        pause(6)
+        pause(1)
         screenshot("demo-history")
 
         // Settings: the demo is labelled, and leaving goes back to setup.
         app.buttons["Settings"].tap()
         let leave = app.buttons["Leave Demo"]
+        // Short screens (iPhone Duo unfolded): it's further down the list.
+        if !leave.waitForExistence(timeout: 2) { app.swipeUp() }
         XCTAssertTrue(leave.waitForExistence(timeout: 3))
         pause(0.6)
         screenshot("demo-settings")
@@ -180,7 +187,8 @@ final class DemoFlowUITests: XCTestCase {
         super.tearDown()
     }
 
-    func testUndoBringsTheRequestBack() {
+    /// A mis-tapped Done: Undo goes straight back into the window, and the request stays open.
+    func testUndoReopensTheWindow() {
         openDemo()
         let signIn = row("Quarry sign-in")
         XCTAssertTrue(signIn.waitForExistence(timeout: 5))
@@ -189,7 +197,10 @@ final class DemoFlowUITests: XCTestCase {
         app.buttons["Done"].tap()
         XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 3))
         app.buttons["Undo"].tap()
-        XCTAssertTrue(signIn.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.otherElements["sessionCanvas"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
+        app.buttons["Back to inbox"].tap()
+        XCTAssertTrue(signIn.waitForExistence(timeout: 8), "the request is still open")
     }
 
     /// The keyboard slides over the bottom bar: only the video makes room for it, and all of it is
@@ -378,7 +389,7 @@ final class DemoFlowUITests: XCTestCase {
         screenshot("demo-login-filled")
 
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.staticTexts["Marked as done"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 3))
     }
 
     /// Most codes reach the phone's clipboard: from 1Password as it fills, or from a mail or message.

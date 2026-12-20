@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// A closed request in the inbox's Recent section.
+/// A closed request in the inbox's Recent card.
 struct HistoryRow: View {
     let request: HelpRequest
     /// Which shed it was on, when there are several.
@@ -17,29 +17,24 @@ struct HistoryRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(request.reason)
                         .font(.subheadline)
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(.black)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if let date = request.updatedAt ?? request.createdAt {
                         Text(date, format: .dateTime.hour().minute())
                             .font(.footnote)
                             .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.muted)
                     }
                 }
-                Text(outcome)
+                Text(detail)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Theme.muted)
                     .lineLimit(2)
-                if let source {
-                    Text(source)
-                        .font(.footnote)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
             }
         }
-        .padding(.vertical, 2)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
         .accessibilityElement(children: .combine)
     }
 
@@ -52,15 +47,10 @@ struct HistoryRow: View {
         }
     }
 
-    /// "Couldn't fix · Needs an admin password"
-    private var outcome: String {
-        [label, request.note].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    /// Who asked, and on which shed.
-    private var source: String? {
-        let parts = [request.agent, shedName].compactMap { $0 }.filter { !$0.isEmpty }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    /// "Couldn't fix · Needs an admin password · Claude Code"
+    private var detail: String {
+        [label, request.note, AgentLabel(request.agent).name, shedName]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private var symbol: String {
@@ -73,43 +63,103 @@ struct HistoryRow: View {
     }
 
     private var tint: Color {
-        switch request.status {
-        case .resolved: .green
-        case .declined: .orange
-        default: .secondary
-        }
+        request.status == .resolved ? Theme.done : Theme.muted.opacity(0.6)
     }
 }
 
-/// "Marked as done · Undo", shown while a Done / Can't fix is held back.
-struct UndoBar: View {
+/// Right after Done / Can't fix: who got what, Undo while the shed hasn't heard yet, and the next
+/// request one tap away. Goes back to the inbox when the undo window ends.
+struct DoneView: View {
     let finish: PendingFinish
+    /// The request waiting after this one.
+    let next: ShedRequest?
+    var showsShedNames = false
     let undo: () -> Void
+    let openNext: (ShedRequest) -> Void
+    let close: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: finish.isResolve ? "checkmark.circle.fill" : "xmark.circle.fill")
-                .foregroundStyle(finish.isResolve ? .green : .orange)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(finish.isResolve ? "Marked as done" : "Marked as can't fix")
-                    .font(.subheadline.weight(.semibold))
-                Text(finish.reason)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        VStack(spacing: 0) {
+            Spacer(minLength: 24)
+            VStack(spacing: 18) {
+                Image(systemName: finish.isResolve ? "checkmark" : "xmark")
+                    .font(.system(size: 34, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 84, height: 84)
+                    .background(finish.isResolve ? Theme.done : Theme.decline, in: Circle())
+                    .accessibilityHidden(true)
+                VStack(spacing: 8) {
+                    Text(title)
+                        .font(.title.weight(.bold))
+                        .foregroundStyle(.black)
+                        .multilineTextAlignment(.center)
+                    Text(finish.reason)
+                        .font(.body)
+                        .foregroundStyle(Theme.muted)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                }
+                if let answer {
+                    Text(answer)
+                        .font(.system(.title3, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .accessibilityLabel("Sent \(answer)")
+                }
+                VStack(spacing: 10) {
+                    Button(action: undo) {
+                        Label("Undo", systemImage: "arrow.uturn.backward")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 22)
+                            .frame(minHeight: 46)
+                            .background(Theme.card, in: Capsule())
+                    }
+                    .buttonStyle(PressableStyle())
+                    .accessibilityLabel("Undo")
+                    Countdown()
+                        .frame(width: 72)
+                        .accessibilityHidden(true)
+                }
+                .padding(.top, 4)
             }
-            Spacer(minLength: 8)
-            Button("Undo", action: undo)
-                .font(.subheadline.weight(.semibold))
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
+            .padding(.horizontal, 28)
+            .accessibilityElement(children: .contain)
+
+            Spacer(minLength: 24)
+
+            VStack(alignment: .leading, spacing: 10) {
+                if let next {
+                    Text("Next up")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.muted)
+                        .padding(.leading, 4)
+                    ThenRow(request: next.request, shedName: showsShedNames ? next.shedName : nil) { openNext(next) }
+                }
+                Button(next == nil ? "Back to inbox" : "Inbox", action: close)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.black)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 8)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(alignment: .bottom) { Countdown().padding(.horizontal, 18) }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.background.ignoresSafeArea())
+    }
+
+    private var agentName: String { AgentLabel(finish.request?.agent).name }
+
+    private var answer: String? {
+        if case .resolve(_, let answer?) = finish.outcome { return answer }
+        return nil
+    }
+
+    private var title: String {
+        guard finish.isResolve else { return "\(agentName) knows you couldn't fix it" }
+        return answer == nil ? "\(agentName) is back to work" : "\(agentName) has the code"
     }
 }
 
@@ -120,12 +170,17 @@ private struct Countdown: View {
     var body: some View {
         GeometryReader { geometry in
             Capsule()
-                .fill(.tint.opacity(0.6))
-                .frame(width: geometry.size.width * progress, height: 2)
+                .fill(Theme.muted)
+                .frame(width: geometry.size.width * progress, height: 3)
         }
-        .frame(height: 2)
+        .frame(height: 3)
+        .background(Theme.line, in: Capsule())
         .onAppear {
-            withAnimation(.linear(duration: 5)) { progress = 0 }
+            withAnimation(.linear(duration: AppModel.undoWindow.seconds)) { progress = 0 }
         }
     }
+}
+
+private extension Duration {
+    var seconds: Double { Double(components.seconds) + Double(components.attoseconds) / 1e18 }
 }

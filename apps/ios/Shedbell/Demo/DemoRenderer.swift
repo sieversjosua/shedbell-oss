@@ -285,8 +285,8 @@ private struct DemoPageDrawing {
         text("Expires in 10 minutes. Only enter it on a device you trust.", in: CGRect(x: x, y: 322, width: width, height: 16),
              font: .systemFont(ofSize: 11), color: Palette.tertiary, alignment: .center)
         hint(page.notice ?? (page.copied
-            ? "Copied on the Mac. Now tap \u{201C}Use copied text\u{201D} below."
-            : "Demo: tap Copy code, then \u{201C}Use copied text\u{201D} below."), y: 358)
+            ? "Copied on the Mac. Now tap \u{201C}Send it\u{201D} below."
+            : "Demo: tap Copy code, then \u{201C}Send it\u{201D} below."), y: 358)
     }
 
     private func drawCancelled() {
