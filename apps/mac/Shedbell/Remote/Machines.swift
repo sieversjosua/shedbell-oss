@@ -151,7 +151,10 @@ final class Machines: NSObject, ObservableObject {
         let keys = Set(requests.map(\.id))
         guard var announced else {
             // The first load only sets the baseline: no burst of old requests at launch.
-            if inbox.hasLoaded { self.announced = keys }
+            if inbox.hasLoaded {
+                self.announced = keys
+                clearHandled()
+            }
             return
         }
         for item in requests where !announced.contains(item.id) {
@@ -164,13 +167,27 @@ final class Machines: NSObject, ObservableObject {
             let id = "\(item.shedID)/\(item.request.id)"
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
         }
-        // Handled requests leave the notification center too.
-        let gone = announced.subtracting(keys).map { "\($0.shed)/\($0.request)" }
-        if !gone.isEmpty {
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: gone)
-        }
         announced = keys
         self.announced = announced
+        clearHandled()
+    }
+
+    /// Handled requests leave the notification center too, also those announced before this app was
+    /// restarted. A machine that hasn't answered may still be waiting: its notifications stay.
+    private func clearHandled() {
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let delivered = await center.deliveredNotifications().map { notification in
+                let info = notification.request.content.userInfo
+                return (id: notification.request.identifier, shed: info["shed"] as? String, request: info["request"] as? String)
+            }
+            let gone = delivered.filter { item in
+                guard let shed = item.shed, let request = item.request else { return false }
+                return inbox.reachability[shed] == .reachable
+                    && announced?.contains(RequestKey(shed: shed, request: request)) == false
+            }
+            if !gone.isEmpty { center.removeDeliveredNotifications(withIdentifiers: gone.map(\.id)) }
+        }
     }
 }
 

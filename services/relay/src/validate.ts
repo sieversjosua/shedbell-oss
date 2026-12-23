@@ -12,6 +12,14 @@ export interface PushInput {
   request_id: string;
 }
 
+export interface TakeBackInput {
+  push_handle: string;
+  request_ids: string[];
+}
+
+/** Most requests one take-back may name. */
+export const MAX_TAKE_BACK = 20;
+
 export type Parsed<T> = { ok: true; value: T } | { ok: false; error: string };
 
 /** Requests larger than this are rejected before parsing. */
@@ -53,6 +61,20 @@ export function parsePush(body: unknown): Parsed<PushInput> {
     return { ok: false, error: "request_id must match ^r_[0-9a-z]{1,32}$" };
   }
   return { ok: true, value: { push_handle: handle, request_id: id } };
+}
+
+/** `{push_handle, request_ids}`. */
+export function parseTakeBack(body: unknown): Parsed<TakeBackInput> {
+  if (!isRecord(body)) return { ok: false, error: "body must be a JSON object" };
+  const { push_handle: handle, request_ids: ids } = body;
+  if (typeof handle !== "string" || !HANDLE.test(handle)) {
+    return { ok: false, error: "push_handle is malformed" };
+  }
+  const isId = (id: unknown): id is string => typeof id === "string" && REQUEST_ID.test(id);
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > MAX_TAKE_BACK || !ids.every(isId)) {
+    return { ok: false, error: `request_ids must be 1 to ${MAX_TAKE_BACK} ids matching ^r_[0-9a-z]{1,32}$` };
+  }
+  return { ok: true, value: { push_handle: handle, request_ids: ids } };
 }
 
 /** Last characters of a token or handle, for logs. Never log them in full. */

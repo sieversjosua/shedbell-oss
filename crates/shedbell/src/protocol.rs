@@ -69,6 +69,9 @@ pub struct Request {
     /// Closed (`cancelled`) because its time ran out, not because the agent withdrew it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
+    /// The phones were told to take its notification away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken_back: bool,
 }
 
 /// An agent that hasn't asked for this long has moved on. Half a day: a request from the evening is

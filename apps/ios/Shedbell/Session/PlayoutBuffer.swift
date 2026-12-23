@@ -41,8 +41,13 @@ final class PlayoutBuffer: @unchecked Sendable {
     var currentDelay: Double { lock.withLock { delay } }
     private var lastUpdate = 0.0
     private var hurriedUntil = 0.0
+    private var steeredUntil = 0.0
+    private var onArrival: (@Sendable () -> Void)?
     /// How long after a click or key frames are shown at once.
     private let hurryMs = 600.0
+    /// How long after a scroll or drag step the delay stays short, and how short: one frame.
+    private let steerMs = 200.0
+    private let steeredDelay = 8.0
     private var firstFrameMs: Double?
 
     private let baseWindowMs = 10_000.0
@@ -55,7 +60,7 @@ final class PlayoutBuffer: @unchecked Sendable {
     private let smallSample = 50
 
     func push(_ frame: DecodedFrame) {
-        lock.withLock {
+        let onArrival = lock.withLock {
             let now = frame.decodedMs
             let start = firstFrameMs ?? now
             firstFrameMs = start
@@ -79,7 +84,15 @@ final class PlayoutBuffer: @unchecked Sendable {
 
             queue.append(frame)
             if queue.count > maxQueued { queue.removeFirst(queue.count - 1) }
+            return self.onArrival
         }
+        onArrival?()
+    }
+
+    /// Called on the receive thread after each new frame: one that is due already needn't wait for
+    /// the display link's next turn.
+    func onArrival(_ action: (@Sendable () -> Void)?) {
+        lock.withLock { onArrival = action }
     }
 
     /// The human clicked or typed and waits for the answer: show frames as they come for a moment.
@@ -88,10 +101,15 @@ final class PlayoutBuffer: @unchecked Sendable {
         lock.withLock { hurriedUntil = now + hurryMs }
     }
 
+    /// The picture follows the human's finger: trailing it is worse than a little unevenness.
+    func steer(at now: Double = WallClock.nowMs()) {
+        lock.withLock { steeredUntil = now + steerMs }
+    }
+
     /// The newest frame scheduled at or before `deadlineMs`; older due frames are skipped.
     func take(dueBy deadlineMs: Double) -> DecodedFrame? {
         lock.withLock {
-            let delay = deadlineMs < hurriedUntil ? 0 : delay
+            let delay = deadlineMs < hurriedUntil ? 0 : deadlineMs < steeredUntil ? min(delay, steeredDelay) : delay
             var due: DecodedFrame?
             while let first = queue.first, first.rtpMs + base + delay <= deadlineMs {
                 due = queue.removeFirst()

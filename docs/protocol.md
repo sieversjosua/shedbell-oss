@@ -47,7 +47,7 @@ equal the shed owner's. Others get 403.
 | GET | `/v1/changes?after=` | – | `{version}`: long poll for inboxes. Answers once a request was created or closed since version `after`, else after 25 s; at once without `after`. Then fetch `/v1/requests`. |
 | POST | `/v1/remote` | `{app?, title?, device?}` | `Request` of kind `remote` (see "Remote sessions") |
 | GET | `/v1/requests/{id}` | – | `Request` |
-| POST | `/v1/requests/{id}/session?w=&h=` | str0m/browser SDP offer JSON `{type:"offer", sdp}`. Optional query parameters `w` and `h` give the preferred window size in logical points. Linux shapes the window on connection. Sheds without resizing ignore them. | SDP answer JSON |
+| POST | `/v1/requests/{id}/session?w=&h=&density=` | str0m/browser SDP offer JSON `{type:"offer", sdp}`. Optional query parameters `w` and `h` give the preferred window size in logical points, and `density` the pixels of the phone's display per such point, which the video should match. Linux shapes the window on connection. Sheds without resizing ignore them. | SDP answer JSON |
 | POST | `/v1/requests/{id}/resolve` | `{note?, answer?}` | `Request` |
 | GET | `/v1/requests/{id}/windows` | – | `[{id, app, title}]` windows the session can switch to |
 | POST | `/v1/requests/{id}/target` | `{window: id}` or `{screen: true}` | 204; switches the live session, no reconnect |
@@ -101,7 +101,8 @@ The human finishes it (`resolved`, `declined`) or the agent withdraws it (`cance
 
 It then becomes `cancelled` with `expired: true` and a `note` for apps that don't know the field. This also applies
 to what ran out while the daemon was down. Remote sessions and 1Password approvals have their own, shorter ends.
-The iPhone removes the notifications of closed requests whenever it refreshes the inbox.
+However a request ends, its notification goes away on every device: the shed sends the iPhones a take-back
+(see "Push (APNs)"), and they also clean up whenever they refresh the inbox. The Mac app follows the inbox.
 
 ### Remote sessions
 
@@ -272,6 +273,17 @@ input coordinates map to the region shown.
 The payload carries no request details (they would pass through Apple). The app fetches the request over
 the tailnet after the tap. A Notification Service Extension can enrich the alert later.
 
+Once a request that rang is closed, half a second later every phone gets a **take-back**, a silent background
+push (`apns-push-type: background`, priority 5), and the app removes those notifications:
+
+```json
+{"aps": {"content-available": 1}, "closed_request_ids": ["r_8f3k2m", "r_8f3k1a"]}
+```
+
+It names all requests that rang and closed within the last 24 hours, latest first, at most 20. iOS delivers
+background pushes as it sees fit, a few an hour at worst, and never to an app the user swiped away in the app
+switcher; repeating the latest ones lets the next push make up for a lost one.
+
 ### Push relay (`https://push.shedbell.com`)
 
 Sheds must not hold the app's APNs key, so pushes go through a small stateless relay (Cloudflare Worker,
@@ -282,6 +294,7 @@ Sheds must not hold the app's APNs key, so pushes go through a small stateless r
 |---|---|---|---|
 | POST | `/v1/handles` | `{apns_token, environment}` | `{push_handle}` = base64url(AES-256-GCM(HANDLE_KEY, `{apns_token, environment}`)), random 96-bit nonce prefixed |
 | POST | `/v1/push` | `{push_handle, request_id}` | 204, or 410 when APNs says the token is gone (the shed then drops the device), 429 when rate-limited (`Retry-After`), 400 for malformed input or a handle this relay didn't issue, 502 when APNs fails otherwise |
+| POST | `/v1/take-back` | `{push_handle, request_ids}` (1 to 20) | like `/v1/push`; sends the take-back. A path of its own, because a relay without it would ring instead |
 
 - The **app** calls `/v1/handles` after registering for pushes. It registers the token and, when available,
   the handle with the shed. Relay mode sends only the handle and request ID to `/v1/push`.
@@ -289,7 +302,7 @@ Sheds must not hold the app's APNs key, so pushes go through a small stateless r
 - The relay builds the payload itself; the shed sends nothing but the handle and request id
   (`request_id` must match `^r_[0-9a-z]{1,32}$`).
 - Rate limits: 20 pushes per phone (all handles of one APNs token) per 10 minutes, 120 pushes per client
-  IP (IPv6: per /64) per 10 minutes, 60 `/v1/handles` calls per client IP per 10 minutes.
+  IP (IPv6: per /64) per 10 minutes, the same again for take-backs, 60 `/v1/handles` calls per client IP per 10 minutes.
 - "Token gone" (410) = APNs 410, or reason `BadDeviceToken`, `DeviceTokenNotForTopic`, `ExpiredToken`.
 - Shed config: `~/.shedbell/push.json` `{"relay": "https://push.shedbell.com"}` (default). A shed with
   `~/.shedbell/apns.json` keeps pushing directly (developer and self-hosting mode).

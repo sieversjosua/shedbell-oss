@@ -1,6 +1,6 @@
 /**
  * APNs delivery: ES256 provider token (WebCrypto) and one HTTP/2 request per push.
- * The payload is fixed (docs/protocol.md, "Push (APNs)"); only the request id varies.
+ * The payloads are fixed (docs/protocol.md, "Push (APNs)"); only the request ids vary.
  */
 
 import * as base64url from "./base64url";
@@ -26,16 +26,37 @@ export type Outcome =
 /** APNs reasons that mean "this token will never work again" (mapped to 410 for the shed). */
 const GONE_REASONS = new Set(["BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic", "ExpiredToken"]);
 
-export function payload(requestId: string): string {
-  return JSON.stringify({
-    aps: {
-      alert: { title: "Shedbell", body: "An agent needs you" },
-      sound: "default",
-      "interruption-level": "time-sensitive",
-      "thread-id": "shedbell",
-    },
-    request_id: requestId,
-  });
+export interface Message {
+  type: "alert" | "background";
+  /** APNs only takes background pushes at priority 5. */
+  priority: "10" | "5";
+  payload: string;
+}
+
+/** An agent needs the human. */
+export function call(requestId: string): Message {
+  return {
+    type: "alert",
+    priority: "10",
+    payload: JSON.stringify({
+      aps: {
+        alert: { title: "Shedbell", body: "An agent needs you" },
+        sound: "default",
+        "interruption-level": "time-sensitive",
+        "thread-id": "shedbell",
+      },
+      request_id: requestId,
+    }),
+  };
+}
+
+/** These requests are closed: the app removes their notifications. Shows and plays nothing. */
+export function takeBack(requestIds: string[]): Message {
+  return {
+    type: "background",
+    priority: "5",
+    payload: JSON.stringify({ aps: { "content-available": 1 }, closed_request_ids: requestIds }),
+  };
 }
 
 interface CachedToken {
@@ -106,8 +127,8 @@ async function reasonOf(response: Response): Promise<string> {
   return `HTTP ${response.status}`;
 }
 
-/** Sends the fixed alert for `requestId` to `target`. Retries once with a fresh provider token. */
-export async function send(env: Env, target: Target, requestId: string): Promise<Outcome> {
+/** Sends `message` to `target`. Retries once with a fresh provider token. */
+export async function send(env: Env, target: Target, message: Message): Promise<Outcome> {
   for (let attempt = 0; attempt < 2; attempt++) {
     let response: Response;
     try {
@@ -116,12 +137,12 @@ export async function send(env: Env, target: Target, requestId: string): Promise
         headers: {
           authorization: `bearer ${await providerToken(env)}`,
           "apns-topic": env.APNS_TOPIC || DEFAULT_TOPIC,
-          "apns-push-type": "alert",
-          "apns-priority": "10",
+          "apns-push-type": message.type,
+          "apns-priority": message.priority,
           "apns-expiration": String(Math.floor(Date.now() / 1000) + EXPIRATION_S),
           "content-type": "application/json",
         },
-        body: payload(requestId),
+        body: message.payload,
       });
     } catch (error) {
       return { kind: "failed", status: 0, reason: error instanceof Error ? error.message : String(error) };

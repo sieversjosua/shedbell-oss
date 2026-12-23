@@ -59,7 +59,8 @@ final class DemoPageTests: XCTestCase {
         XCTAssertEqual(page.step, .cancelled)
         XCTAssertNil(page.handle(.key(.reload)))
         XCTAssertEqual(page.step, .confirm)
-        XCTAssertEqual(InputEvent.key(.reload).json, #"{"t":"key","k":"r","mods":["cmd"]}"#)
+        let sent = try JSONSerialization.jsonObject(with: Data(XCTUnwrap(InputEvent.key(.reload).json).utf8))
+        XCTAssertEqual(sent as? NSDictionary, ["t": "key", "k": "r", "mods": ["cmd"]])
     }
 
     func testPasswordFieldDoesNotCopy() throws {

@@ -4,6 +4,7 @@ import SwiftUI
 struct SessionView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @StateObject private var session: SessionController
 
@@ -68,7 +69,7 @@ struct SessionView: View {
         .animation(.easeOut(duration: 0.2), value: session.isStale)
         .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
             guard size.width > 0, size.height > 0 else { return }
-            session.start(viewport: size)
+            session.start(viewport: size, displayScale: displayScale)
         }
         .overlay { statusOverlay.padding(.bottom, keyboardOverlap) }
         .overlay(alignment: .top) { passkeyBanner }

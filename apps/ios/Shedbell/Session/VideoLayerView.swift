@@ -1,14 +1,22 @@
 import AVFoundation
 import UIKit
 
-/// Shows decoded frames from a `PlayoutBuffer`, paced by a display link, through
-/// AVSampleBufferDisplayLayer with DisplayImmediately (no layer-side buffering).
+/// Shows decoded frames from a `PlayoutBuffer` through AVSampleBufferDisplayLayer with
+/// DisplayImmediately (no layer-side buffering): those due when they arrive at once, others when a
+/// display link finds them due.
 final class VideoLayerView: UIView, DisplayLinkTarget {
     override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
 
     /// Frames for the current connection. The last shown frame stays up across reconnects.
     var source: PlayoutBuffer? {
-        didSet { if source !== oldValue { hasShownFrame = false } }
+        didSet {
+            guard source !== oldValue else { return }
+            hasShownFrame = false
+            oldValue?.onArrival(nil)
+            source?.onArrival { [weak self] in
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.show(dueBy: WallClock.nowMs()) } }
+            }
+        }
     }
     var onFirstFrame: @MainActor () -> Void = {}
     /// The window on the shed changed its shape.
@@ -139,10 +147,12 @@ final class VideoLayerView: UIView, DisplayLinkTarget {
     }
 
     func displayLinkFired(_ link: CADisplayLink) {
-        guard let source else { return }
         // A frame enqueued now appears at the link's target timestamp.
-        let showMs = WallClock.nowMs() + (link.targetTimestamp - CACurrentMediaTime()) * 1000
-        guard let frame = source.take(dueBy: showMs), let sample = displaySample(frame.pixelBuffer) else { return }
+        show(dueBy: WallClock.nowMs() + (link.targetTimestamp - CACurrentMediaTime()) * 1000)
+    }
+
+    private func show(dueBy showMs: Double) {
+        guard let source, let frame = source.take(dueBy: showMs), let sample = displaySample(frame.pixelBuffer) else { return }
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.status == .failed { renderer.flush() }
         renderer.enqueue(sample)

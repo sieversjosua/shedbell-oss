@@ -26,6 +26,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         model.push.didFailToRegister(error)
     }
+
+    /// A silent push: these requests were closed, on another device or by the agent.
+    func application(
+        _ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]
+    ) async -> UIBackgroundFetchResult {
+        guard let closed = userInfo["closed_request_ids"] as? [String] else { return .noData }
+        return await AppModel.clearNotifications(ofRequests: Set(closed)) ? .newData : .noData
+    }
 }
 
 extension AppDelegate: UNUserNotificationCenterDelegate {

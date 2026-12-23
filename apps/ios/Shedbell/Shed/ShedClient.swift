@@ -101,10 +101,11 @@ struct ShedClient: Sendable {
     #endif
 
     /// Posts the SDP offer and returns the answer JSON verbatim. Starting capture can take a moment.
-    func openSession(requestID: String, offer: String, viewport: CGSize?) async throws -> String {
+    func openSession(requestID: String, offer: String, viewport: Viewport?) async throws -> String {
         var path = "/v1/requests/\(escape(requestID))/session"
-        if let area = viewport, area.width > 0, area.height > 0 {
-            path += "?w=\(Int(area.width))&h=\(Int(area.height))"
+        if let viewport {
+            path += "?w=\(Int(viewport.size.width))&h=\(Int(viewport.size.height))"
+            path += "&density=\((Double(viewport.density) * 1000).rounded() / 1000)"
         }
         let data = try await perform("POST", path, body: Data(offer.utf8), timeout: 15)
         let answer = String(decoding: data, as: UTF8.self)

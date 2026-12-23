@@ -21,6 +21,11 @@ const OPENED_GRACE_MS: u64 = 10 * 60 * 1000;
 /// polls, and every journal line stays on disk.
 const SEEN_JOURNAL_MS: u64 = 60_000;
 
+/// How far back, and how many, closed requests a take-back names. iOS drops some of these pushes, so
+/// each one repeats the latest: the next one makes up for a lost one.
+const TAKE_BACK_WITHIN_MS: u64 = 24 * 60 * 60 * 1000;
+const TAKE_BACK_AT_ONCE: usize = 20;
+
 /// What `Store::update` changed: nothing, something minor (memory only), or something to journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -166,6 +171,7 @@ impl Store {
             expires_in_s: input.expires_in_s.map(|s| s.clamp(*LIFETIME_S.start(), *LIFETIME_S.end())),
             waited_at: None,
             expired: false,
+            taken_back: false,
         };
         let (tx, _) = watch::channel(request.clone());
         self.lock().insert(request.id.clone(), tx);
@@ -271,8 +277,38 @@ impl Store {
         let current = tx.borrow().clone();
         if matches!(change, Change::Journal) {
             self.record(&current);
+            // Closed while its push was still on the way: that notification has to go as well.
+            if current.status != Status::Pending {
+                drop(requests);
+                self.revision.send_modify(|n| *n += 1);
+            }
         }
         Some(current)
+    }
+
+    /// The requests whose notifications the phones should remove, latest first: nothing unless one
+    /// closed since the last call.
+    pub fn take_back(&self, now: u64) -> Vec<String> {
+        let requests = self.lock();
+        let mut closed: Vec<_> = requests
+            .values()
+            .filter(|tx| {
+                let r = tx.borrow();
+                r.status != Status::Pending && r.pushed_at.is_some() && now.saturating_sub(r.updated_at) < TAKE_BACK_WITHIN_MS
+            })
+            .collect();
+        let mut news = false;
+        for tx in &closed {
+            if tx.send_if_modified(|r| !std::mem::replace(&mut r.taken_back, true)) {
+                news = true;
+                self.record(&tx.borrow());
+            }
+        }
+        if !news {
+            return Vec::new();
+        }
+        closed.sort_by_key(|tx| std::cmp::Reverse(tx.borrow().updated_at));
+        closed.into_iter().take(TAKE_BACK_AT_ONCE).map(|tx| tx.borrow().id.clone()).collect()
     }
 
     fn record(&self, request: &Request) {
@@ -361,6 +397,32 @@ mod tests {
         });
         let woken = tokio::time::timeout(std::time::Duration::from_secs(2), changes.wait_for(|v| *v != after)).await;
         assert!(matches!(woken, Ok(Ok(_))), "the waiter should wake when a request arrives");
+    }
+
+    #[tokio::test]
+    async fn closed_requests_take_their_notifications_back_once() {
+        let store = Store::default();
+        let pushed = |id: &str| store.update(id, |r| mark_pushed(r, &Ok(()), now_ms()));
+        let (first, second) = (store.create(input(), Kind::Agent).id, store.create(input(), Kind::Agent).id);
+        let silent = store.create(input(), Kind::Agent).id;
+        pushed(&first);
+        assert!(store.take_back(now_ms()).is_empty(), "still waiting");
+        store.close(&silent, Status::Resolved, None, None);
+        assert!(store.take_back(now_ms()).is_empty(), "never rang");
+        store.close(&first, Status::Resolved, None, None);
+        assert_eq!(store.take_back(now_ms()), [first.clone()]);
+        assert!(store.take_back(now_ms()).is_empty(), "nothing new");
+
+        // Closed before its push went out: the push wakes the watcher, and names the earlier one again.
+        store.close(&second, Status::Cancelled, None, None);
+        assert!(store.take_back(now_ms()).is_empty());
+        let mut changes = store.watch_changes();
+        pushed(&second);
+        assert!(timeout(Duration::from_secs(1), changes.changed()).await.is_ok());
+        let named = store.take_back(now_ms());
+        assert_eq!(named.len(), 2);
+        assert!(named.contains(&first) && named.contains(&second));
+        assert!(store.take_back(now_ms() + TAKE_BACK_WITHIN_MS).is_empty());
     }
 
     fn input() -> CreateRequest {

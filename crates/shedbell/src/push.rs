@@ -65,6 +65,24 @@ enum Delivery {
     Failed(String),
 }
 
+/// What a push says. Neither carries request details (see protocol.md).
+#[derive(Clone, Copy)]
+enum Message<'a> {
+    /// An agent needs the human for this request.
+    Call(&'a str),
+    /// These requests are closed: their notifications go away.
+    TakeBack(&'a [String]),
+}
+
+impl std::fmt::Display for Message<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Call(id) => write!(f, "{id}"),
+            Self::TakeBack(ids) => write!(f, "take-back of {}", ids.join(", ")),
+        }
+    }
+}
+
 impl Push {
     pub fn load() -> Self {
         Self::load_from(&config_dir())
@@ -138,6 +156,15 @@ impl Push {
     /// Alerts every registered phone. The payload carries no request details (see protocol.md).
     /// `Ok` if at least one phone's push went out, else why none did (for `Request.push_error`).
     pub async fn notify(&self, request: &Request) -> Result<(), String> {
+        self.send(Message::Call(&request.id)).await
+    }
+
+    /// Has every phone remove its notifications for these requests, without a sound.
+    pub async fn take_back(&self, requests: &[String]) -> Result<(), String> {
+        self.send(Message::TakeBack(requests)).await
+    }
+
+    async fn send(&self, message: Message<'_>) -> Result<(), String> {
         let devices = self.lock().clone();
         if matches!(self.mode, Mode::Off) {
             return Err("pushes are turned off on this machine".into());
@@ -152,14 +179,14 @@ impl Push {
             let delivery = match &self.mode {
                 Mode::Off => return Err("pushes are turned off on this machine".into()),
                 Mode::Relay { url } => match &device.push_handle {
-                    Some(handle) => self.via_relay(url, handle, request).await,
+                    Some(handle) => self.via_relay(url, handle, message).await,
                     None => {
                         println!("[push] {} has no push handle (update the app); skipped", device.name);
                         Delivery::Failed(format!("{} needs an app update to get notifications", device.name))
                     }
                 },
                 Mode::Direct { .. } => match &device.apns_token {
-                    Some(token) => self.direct(token, device.environment, request).await,
+                    Some(token) => self.direct(token, device.environment, message).await,
                     None => {
                         println!("[push] {} has no APNs token for direct mode; skipped", device.name);
                         Delivery::Failed(format!("{} has no APNs token for direct mode", device.name))
@@ -188,16 +215,20 @@ impl Push {
         if sent { Ok(()) } else { Err(failure.unwrap_or_else(|| "the push did not go out".into())) }
     }
 
-    async fn via_relay(&self, relay: &str, handle: &str, request: &Request) -> Delivery {
+    async fn via_relay(&self, relay: &str, handle: &str, message: Message<'_>) -> Delivery {
+        let (path, body) = match message {
+            Message::Call(id) => ("push", json!({"push_handle": handle, "request_id": id})),
+            Message::TakeBack(ids) => ("take-back", json!({"push_handle": handle, "request_ids": ids})),
+        };
         let sent = self
             .client
-            .post(format!("{}/v1/push", relay.trim_end_matches('/')))
-            .json(&json!({"push_handle": handle, "request_id": request.id}))
+            .post(format!("{}/v1/{path}", relay.trim_end_matches('/')))
+            .json(&body)
             .send()
             .await;
         match sent {
             Ok(r) if r.status().is_success() => {
-                println!("[push] sent {} via relay to …{}", request.id, tail(handle));
+                println!("[push] sent {message} via relay to …{}", tail(handle));
                 Delivery::Sent
             }
             Ok(r) if r.status() == StatusCode::GONE => Delivery::Gone,
@@ -219,18 +250,24 @@ impl Push {
         }
     }
 
-    async fn direct(&self, device: &str, environment: ApnsEnvironment, request: &Request) -> Delivery {
+    async fn direct(&self, device: &str, environment: ApnsEnvironment, message: Message<'_>) -> Delivery {
         let Mode::Direct { config, .. } = &self.mode else { return Delivery::Failed("not in direct mode".into()) };
         let Some(token) = self.provider_token() else { return Delivery::Failed("signing the APNs token failed".into()) };
-        let payload = json!({
-            "aps": {
-                "alert": {"title": "Shedbell", "body": "An agent needs you"},
-                "sound": "default",
-                "interruption-level": "time-sensitive",
-                "thread-id": "shedbell"
-            },
-            "request_id": request.id,
-        });
+        let (kind, priority, payload) = match message {
+            Message::Call(id) => ("alert", "10", json!({
+                "aps": {
+                    "alert": {"title": "Shedbell", "body": "An agent needs you"},
+                    "sound": "default",
+                    "interruption-level": "time-sensitive",
+                    "thread-id": "shedbell"
+                },
+                "request_id": id,
+            })),
+            Message::TakeBack(ids) => ("background", "5", json!({
+                "aps": {"content-available": 1},
+                "closed_request_ids": ids,
+            })),
+        };
         let host = match environment {
             ApnsEnvironment::Development => "api.sandbox.push.apple.com",
             ApnsEnvironment::Production => "api.push.apple.com",
@@ -240,15 +277,15 @@ impl Push {
             .post(format!("https://{host}/3/device/{device}"))
             .bearer_auth(&token)
             .header("apns-topic", &config.topic)
-            .header("apns-push-type", "alert")
-            .header("apns-priority", "10")
+            .header("apns-push-type", kind)
+            .header("apns-priority", priority)
             .header("apns-expiration", (now_ms() / 1000 + 600).to_string())
             .json(&payload)
             .send()
             .await;
         match sent {
             Ok(r) if r.status().is_success() => {
-                println!("[push] sent {} to …{}", request.id, tail(device));
+                println!("[push] sent {message} to …{}", tail(device));
                 Delivery::Sent
             }
             Ok(r) => {
@@ -403,6 +440,7 @@ mod tests {
             expires_in_s: None,
             waited_at: None,
             expired: false,
+            taken_back: false,
         }
     }
 
@@ -518,6 +556,25 @@ mod tests {
         assert!(!saved.contains("gone-handle"));
     }
 
+    #[tokio::test]
+    async fn taking_back_never_uses_the_path_that_rings() {
+        // A relay from before take-back only knows /v1/push, which always sends the alert.
+        let rang = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ring = rang.clone();
+        let app = axum::Router::new().route("/v1/push", post(move || async move {
+            ring.store(true, std::sync::atomic::Ordering::Relaxed);
+            HttpStatus::NO_CONTENT
+        }));
+        let addr = serve(app).await;
+        let dir = temp_dir("take-back");
+        std::fs::write(dir.join("push.json"), format!(r#"{{"relay": "http://{addr}"}}"#)).unwrap();
+        let push = Push::load_from(&dir);
+        push.register(device("iPhone", Some("handle"), None));
+        assert!(push.take_back(&["r_1".into()]).await.is_err());
+        assert!(!rang.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(push.mode().1, 1, "the phone stays registered");
+    }
+
     /// End to end against a running relay (`wrangler dev`) whose APNs endpoint points at a mock
     /// that this test serves. Run via `scripts/relay-e2e.sh`.
     #[tokio::test]
@@ -576,9 +633,14 @@ mod tests {
         push.register(device("Live", Some(&live), None));
         push.register(device("Dead", Some(&dead), None));
         assert_eq!(push.notify(&request("r_e2e1")).await, Ok(()), "the live phone was reached");
+        assert_eq!(push.take_back(&["r_e2e1".into(), "r_e2e0".into()]).await, Ok(()));
 
         let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
+        let (token, headers, body) = &seen[2];
+        assert_eq!(token, &live_token);
+        assert_eq!((&headers["apns-push-type"], &headers["apns-priority"]), (&"background".parse().unwrap(), &"5".parse().unwrap()));
+        assert_eq!(body, &json!({"aps": {"content-available": 1}, "closed_request_ids": ["r_e2e1", "r_e2e0"]}));
         let (token, headers, body) = &seen[0];
         assert_eq!(token, &live_token);
         assert_eq!(headers["apns-topic"], "com.shedbell.app");

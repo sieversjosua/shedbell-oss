@@ -59,7 +59,7 @@ final class SessionController: ObservableObject {
     /// When the current attempt began, for the log: how long opening takes, step by step.
     private var openedAt = ContinuousClock.now
     private var started = false
-    private var viewport: CGSize = .zero
+    private var viewport: Viewport?
     /// Drops reconnect on their own; the Reconnect card only shows once these have all failed.
     private var retries = RetryBudget()
     private var retryTask: Task<Void, Never>?
@@ -87,12 +87,14 @@ final class SessionController: ObservableObject {
 
     // MARK: - Lifecycle
 
-    func start(viewport: CGSize = .zero) {
+    func start(viewport: CGSize = .zero, displayScale: CGFloat = 3) {
         // Keep the latest canvas size for reconnects without interrupting live input. A short
         // screen needs room for browser chrome and the actions below the password field.
         if viewport.width > 0, viewport.height > 0 {
             let scale = max(1, 640 / viewport.height)
-            self.viewport = CGSize(width: (viewport.width * scale).rounded(), height: (viewport.height * scale).rounded())
+            self.viewport = Viewport(
+                size: CGSize(width: (viewport.width * scale).rounded(), height: (viewport.height * scale).rounded()),
+                density: displayScale / scale)
         }
         guard !started else { return }
         started = true
@@ -195,7 +197,7 @@ final class SessionController: ObservableObject {
 
     func send(_ event: InputEvent) {
         switch event {
-        case .pointer(.move, _, _), .scroll: break
+        case .pointer(.move, _, _), .scroll: playout?.steer()
         default: playout?.hurry()
         }
         transport?.send(event)

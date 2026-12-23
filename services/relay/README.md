@@ -7,6 +7,7 @@ holding the app's APNs key. Contract: `docs/protocol.md`, section "Push relay".
 |---|---|---|---|
 | POST | `/v1/handles` | `{apns_token, environment}` | `{push_handle}` |
 | POST | `/v1/push` | `{push_handle, request_id}` | 204 · 410 token gone · 429 rate-limited · 400 bad input · 502 APNs failed |
+| POST | `/v1/take-back` | `{push_handle, request_ids}` | as above |
 
 How it works:
 
@@ -17,6 +18,8 @@ How it works:
   alert itself ("An agent needs you" + the request id, nothing else), signs an ES256 provider token
   (WebCrypto, cached 45 min), and sends it to APNs with `apns-priority: 10`, `apns-push-type: alert`,
   a 10-minute `apns-expiration`, and topic `com.shedbell.app`.
+- `/v1/take-back` sends a silent background push (`apns-priority: 5`) naming closed requests, so the app
+  removes their notifications. It has rate limits of its own, equal to those for pushes.
 - APNs 410 / `BadDeviceToken` / `Unregistered` / `DeviceTokenNotForTopic` / `ExpiredToken` → 410, and the
   shed drops the device.
 - Nothing is stored except rate-limit counters: one Durable Object per key (a hash of the APNs token, or

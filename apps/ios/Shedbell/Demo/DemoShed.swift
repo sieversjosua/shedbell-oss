@@ -98,7 +98,7 @@ final class DemoShed: ShedService, @unchecked Sendable {
         throw Limitation(errorDescription: "Remote sessions need a real shed. Pair your Mac to connect to its screen.")
     }
 
-    @MainActor func makeTransport(requestID: String, viewport: CGSize) -> SessionTransport {
+    @MainActor func makeTransport(requestID: String, viewport: Viewport?) -> SessionTransport {
         DemoTransport(shed: self, requestID: requestID)
     }
 

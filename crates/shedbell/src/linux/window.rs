@@ -19,8 +19,25 @@ const TERMINALS: [&str; 7] = ["foot", "kitty", "alacritty", "ghostty", "wezterm"
 
 /// The window's shape during a session when the phone doesn't say: what suits both a phone and a
 /// foldable, and narrow enough for sites to use their mobile layout.
-const DEFAULT_VIEWPORT: (f64, f64) = (640.0, 860.0);
-/// Room left around a shaped window, as a share of the monitor.
+const DEFAULT_VIEWPORT: Viewport = Viewport { width: 640.0, height: 860.0, density: None };
+/// The screen Shedbell makes for a session: the shaped window alone, as sharp as the phone's display
+/// and refreshed fast, whatever monitors the shed has (or hasn't). They stay as they are.
+const STAGE: &str = "SHEDBELL";
+/// The stage's own workspace. Left to itself a new monitor shows some existing one, windows and all.
+const STAGE_WORKSPACE: &str = "shedbell";
+/// Hyprland drops its stand-in monitor (`FALLBACK`, on a shed without a display) for any other one,
+/// and would squeeze all windows onto the stage. This one takes its place meanwhile.
+const DESK: &str = "SHEDBELL-DESK";
+const FALLBACK: &str = "FALLBACK";
+/// The faster the screen, the sooner an app draws what a tap changed and the sooner it is captured.
+const STAGE_HZ: u32 = 120;
+/// Points around the window on the stage: status bars and docks appear on every monitor.
+const STAGE_MARGIN: f64 = 80.0;
+/// Pixels a second screen's worth of video may have; above it the stage is less dense.
+const STAGE_MAX_PIXELS: f64 = 4_600_000.0;
+/// Browsers get no narrower than this: a phone's shape is scaled up to it instead of squeezed.
+const BROWSER_MIN_WIDTH: f64 = 500.0;
+/// Room left around a shaped window without a stage, as a share of the monitor.
 const SHAPE_FIT: f64 = 0.94;
 /// How long a browser gets to take on the new size before capture starts.
 const SHAPE_SETTLE: Duration = Duration::from_millis(400);
@@ -80,6 +97,15 @@ struct Workspace {
     id: i64,
     #[serde(default)]
     name: String,
+    /// Only in the list of workspaces.
+    #[serde(default)]
+    monitor: String,
+}
+
+impl Workspace {
+    fn selector(&self) -> String {
+        if self.name.is_empty() { self.id.to_string() } else { self.name.clone() }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -124,6 +150,9 @@ pub enum Source {
 
 pub struct Filter {
     pub output: String,
+    /// The monitor's place in the layout and its pixels per point.
+    pub origin: (f64, f64),
+    pub scale: f64,
     pub frame: Rect,
 }
 
@@ -148,6 +177,8 @@ impl Source {
         Ok((
             Filter {
                 output: monitor.name,
+                origin: (monitor.x, monitor.y),
+                scale: monitor.scale,
                 frame,
             },
             None,
@@ -190,10 +221,10 @@ pub fn command(args: &[&str]) -> Result<String, String> {
     Ok(reply)
 }
 
-/// Turns sleeping displays back on; true if any slept. With DPMS off Hyprland renders nothing, so
-/// wf-recorder never gets a first frame and the phone waits on "Connecting".
-pub fn wake_displays() -> Result<bool, String> {
-    if monitors()?.iter().all(|m| m.dpms_status) {
+/// Turns sleeping displays back on if `output` is one; true if it was. With DPMS off Hyprland renders
+/// nothing, so capture never gets a first frame and the phone waits on "Connecting".
+pub fn wake_display(output: &str) -> Result<bool, String> {
+    if monitors()?.iter().all(|m| m.dpms_status || m.name != output) {
         return Ok(false);
     }
     command(&["dispatch", r#"hl.dsp.dpms({ action = "on" })"#])?;
@@ -263,6 +294,7 @@ pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
     if matches!(choice, Choice::Screen)
         || matches!(&choice, Choice::Hints { app: Some(app), .. } if app.eq_ignore_ascii_case(SCREEN))
     {
+        restore_shape();
         let monitors = monitors()?;
         let m = monitors
             .iter()
@@ -305,15 +337,22 @@ pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
     let monitors = monitors()?;
     let by_address = |windows: Vec<Client>| windows.into_iter().find(|c| c.address == address).ok_or("window is gone");
     let mut selected = by_address(windows)?;
-    if adopt_orphan(&selected, &monitors)? {
-        selected = by_address(clients()?)?;
-    }
-    if crate::net::flag("phone_shape", true) {
-        if let Err(e) = shape(&selected, &monitors) {
-            println!("[window] could not shape the window: {e}");
+    let shaping = crate::net::flag("phone_shape", true);
+    let staged = shaping && crate::net::flag("own_screen", true) && {
+        shape(&selected, None).inspect_err(|e| println!("[window] no screen of its own for the window: {e}")).is_ok()
+    };
+    if !staged {
+        restore_shape();
+        if adopt_orphan(&by_address(clients()?)?, &monitors)? {
+            selected = by_address(clients()?)?;
+        }
+        if shaping {
+            if let Err(e) = shape(&selected, Some(&monitors)) {
+                println!("[window] could not shape the window: {e}");
+            }
         }
     }
-    let target = target(&by_address(clients()?)?, &monitors)?;
+    let target = target(&by_address(clients()?)?, &self::monitors()?)?;
     Ok((Source::Window(target.window_id), target))
 }
 
@@ -329,7 +368,7 @@ fn adopt_orphan(c: &Client, monitors: &[Monitor]) -> Result<bool, String> {
         .find(|m| m.focused)
         .or_else(|| monitors.first())
         .ok_or("no active monitor")?;
-    let workspace = if c.workspace.name.is_empty() { c.workspace.id.to_string() } else { c.workspace.name.clone() };
+    let workspace = c.workspace.selector();
     dispatch(&format!(
         "hl.dsp.workspace.move({{workspace={},monitor={}}})",
         lua_string(&workspace),
@@ -374,21 +413,33 @@ struct Shaped {
     bars_hidden: bool,
     at: [f64; 2],
     size: [f64; 2],
+    /// The workspace it came from, if it moved to the stage.
+    home: Option<String>,
 }
 
 /// The window currently in a phone's shape, and what it looked like before.
 static SHAPED: Mutex<Option<Shaped>> = Mutex::new(None);
 /// Live sessions (and sessions starting): a window goes back when the last one ends.
 static SESSIONS: AtomicUsize = AtomicUsize::new(0);
-static VIEWPORT: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+static VIEWPORT: Mutex<Option<Viewport>> = Mutex::new(None);
+
+/// The viewer's free area for video.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Viewport {
+    width: f64,
+    height: f64,
+    /// Its display's pixels per point, if it said.
+    density: Option<f64>,
+}
 
 fn locked<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The viewer's free area for video in points (a phone's screen, a Mac's window), for the next session.
-pub fn prefer_viewport(width: f64, height: f64) {
-    *locked(&VIEWPORT) = (width >= 200.0 && height >= 200.0).then_some((width, height));
+/// The viewer's free area for video (a phone's screen, a Mac's window), for the next session.
+pub fn prefer_viewport(width: f64, height: f64, density: Option<f64>) {
+    let density = density.filter(|d| (0.5..=4.0).contains(d));
+    *locked(&VIEWPORT) = (width >= 200.0 && height >= 200.0).then_some(Viewport { width, height, density });
 }
 
 /// Held for a session's life, from before its window is chosen.
@@ -409,32 +460,185 @@ impl Drop for SessionLease {
     }
 }
 
-/// Fits the viewport's aspect into `area`, never upscaling it.
-fn phone_size(viewport: (f64, f64), area: Rect) -> (f64, f64) {
-    let fit = (area.width * SHAPE_FIT / viewport.0).min(area.height * SHAPE_FIT / viewport.1).min(1.0);
-    ((viewport.0 * fit).round(), (viewport.1 * fit).round())
+impl Viewport {
+    /// The same picture on a window of at least `min_width` points: larger, and less dense to match.
+    fn widened(self, min_width: f64) -> Self {
+        let by = (min_width / self.width).max(1.0);
+        Self { width: self.width * by, height: self.height * by, density: Some(self.density() / by) }
+    }
+
+    /// Pixels per point that make the video as sharp as the viewer's display. A viewer that doesn't
+    /// say has 3 if it is a phone, else 2.
+    fn density(self) -> f64 {
+        self.density.unwrap_or(if self.width.min(self.height) < 500.0 { 3.0 } else { 2.0 })
+    }
+
+    /// The window's size and the stage's scale: Hyprland only takes scales that divide the screen
+    /// evenly, which quarter steps do for sizes in fours. Never fewer pixels than the viewer shows,
+    /// unless that is more than the encoder manages at full speed.
+    fn on_stage(self) -> (f64, f64, f64) {
+        let fours = |points: f64| (points / 4.0).round() * 4.0;
+        let (width, height) = (fours(self.width), fours(self.height));
+        let most = (STAGE_MAX_PIXELS / (width * height)).sqrt();
+        let wanted = (self.density() * 4.0 - 0.1).ceil() / 4.0;
+        (width, height, wanted.min((most * 4.0).floor() / 4.0).clamp(1.0, 3.0))
+    }
+
+    /// Fits this aspect into `area`, never upscaling it.
+    fn within(self, area: Rect) -> (f64, f64) {
+        let fit = (area.width * SHAPE_FIT / self.width).min(area.height * SHAPE_FIT / self.height).min(1.0);
+        ((self.width * fit).round(), (self.height * fit).round())
+    }
+}
+
+/// Opens the stage for a window of this size, or changes it to fit.
+fn open_stage(width: f64, height: f64, scale: f64) -> Result<Monitor, String> {
+    let pixels = |points: f64| ((points + 2.0 * STAGE_MARGIN) * scale) as u32;
+    let mode = format!("{}x{}@{STAGE_HZ}", pixels(width), pixels(height));
+    let monitors = monitors()?;
+    let open = monitors.iter().any(|m| m.name == STAGE);
+    let before = if open { Vec::new() } else { workspaces()? };
+    if let Some(stand_in) = monitors.iter().find(|m| m.name == FALLBACK) {
+        create_output(DESK, &format!("{}x{}@60", stand_in.width, stand_in.height), "0x0", stand_in.scale)?;
+    }
+    if open {
+        describe_output(STAGE, &mode, "auto-right", scale)?;
+    } else {
+        let rule = format!("hl.workspace_rule({{workspace=\"name:{STAGE_WORKSPACE}\",monitor=\"{STAGE}\",default=true}})");
+        done(command(&["eval", &rule])?)?;
+        create_output(STAGE, &mode, "auto-right", scale)?;
+        show_pointer(&monitors, false);
+    }
+    let (width, height) = (f64::from(pixels(width)), f64::from(pixels(height)));
+    let started = Instant::now();
+    loop {
+        let stage = self::monitors()?.into_iter().find(|m| m.name == STAGE);
+        match stage {
+            Some(stage) if stage.width == width && stage.height == height && stage.scale == scale => {
+                if !open {
+                    clear_stage(|w| before.iter().find(|b| b.name == w.name).map(|b| b.monitor.clone()));
+                }
+                return Ok(stage);
+            }
+            _ if started.elapsed() >= SHAPE_SETTLE => return Err(format!("Hyprland made no {mode} screen")),
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// Hyprland draws the pointer into the picture of a monitor that is none, and the phone shows its own.
+/// It only goes away for all monitors at once, so not where someone may sit at a real one.
+fn show_pointer(monitors: &[Monitor], shown: bool) {
+    let made_up = |name: &str| name.starts_with("HEADLESS-") || [FALLBACK, STAGE, DESK].contains(&name);
+    if monitors.iter().all(|m| made_up(&m.name)) {
+        let _ = command(&["eval", &format!("hl.config({{cursor={{invisible={}}}}})", !shown)]);
+    }
+}
+
+fn workspaces() -> Result<Vec<Workspace>, String> {
+    serde_json::from_str(&command(&["-j", "workspaces"])?).map_err(|e| format!("Hyprland workspaces: {e}"))
+}
+
+/// Moves other workspaces off the stage, each to the monitor `home` names if that is still there.
+/// Hyprland puts what was last on a monitor back on it when one of that name returns.
+fn clear_stage(home: impl Fn(&Workspace) -> Option<String>) {
+    let (Ok(all), Ok(monitors)) = (workspaces(), monitors()) else { return };
+    let strangers: Vec<_> = all.iter().filter(|w| w.monitor == STAGE && w.name != STAGE_WORKSPACE).collect();
+    if strangers.is_empty() {
+        return;
+    }
+    // First out of view: a workspace moved while it shows would show on its new monitor too.
+    let own = lua_string(&workspace_selector(STAGE_WORKSPACE));
+    if let Err(e) = dispatch(&format!("hl.dsp.focus({{workspace={own}}})")) {
+        println!("[window] could not show the session's own workspace: {e}");
+    }
+    for w in strangers {
+        let others = || monitors.iter().filter(|m| m.name != STAGE);
+        let home = home(w);
+        let Some(to) = others().find(|m| Some(&m.name) == home.as_ref()).or_else(|| others().next()) else { return };
+        let workspace = lua_string(&workspace_selector(&w.selector()));
+        if let Err(e) = dispatch(&format!("hl.dsp.workspace.move({{workspace={workspace},monitor={}}})", lua_string(&to.name))) {
+            println!("[window] could not clear the session's screen: {e}");
+        }
+    }
+}
+
+fn describe_output(name: &str, mode: &str, position: &str, scale: f64) -> Result<(), String> {
+    let spec = format!("hl.monitor({{output=\"{name}\",mode=\"{mode}\",position=\"{position}\",scale={scale}}})");
+    done(command(&["eval", &spec])?)
+}
+
+fn create_output(name: &str, mode: &str, position: &str, scale: f64) -> Result<(), String> {
+    describe_output(name, mode, position, scale)?;
+    done(command(&["output", "create", "headless", name])?)
+}
+
+/// Removes the stage. Windows that opened on it during the session go to `home`.
+fn close_stage(home: Option<&str>) {
+    let Ok(monitors) = monitors() else { return };
+    if monitors.iter().any(|m| m.name == STAGE) {
+        if let Some(home) = home {
+            for c in clients().unwrap_or_default().iter().filter(|c| c.workspace.name == STAGE_WORKSPACE) {
+                let _ = send_home(&format!("window=\"address:{}\"", c.address), home);
+            }
+        }
+        show_pointer(&monitors, true);
+        clear_stage(|_| None);
+        if let Err(e) = command(&["output", "remove", STAGE]) {
+            println!("[window] could not remove the session's screen: {e}");
+        }
+    }
+    if monitors.iter().any(|m| m.name == DESK) {
+        let _ = command(&["output", "remove", DESK]);
+    }
+}
+
+/// Moves a window to the workspace named `home` without showing it.
+fn send_home(window: &str, home: &str) -> Result<(), String> {
+    dispatch(&format!("hl.dsp.window.move({{workspace={},follow=false,{window}}})", lua_string(&workspace_selector(home))))
+}
+
+fn workspace_selector(name: &str) -> String {
+    if name.parse::<i64>().is_ok() || name.starts_with("special") { name.to_string() } else { format!("name:{name}") }
 }
 
 /// Tiled windows arrive as wide strips the phone shows tiny. During a session the window floats in
 /// the viewer's shape (a phone, or a window on a Mac), so its page lays out for it and fills it: no
 /// pinch and pan. A window already shaped is only resized when the viewer's shape changed.
+/// It does so on the stage, or on its own monitor if `monitors` are given.
 ///
 /// A browser is also told it is fullscreen while Hyprland keeps it in that shape: it then hides its
 /// tabs and toolbar, which otherwise take a sixth of a phone-sized window, and the page gets that room.
-fn shape(c: &Client, monitors: &[Monitor]) -> Result<(), String> {
-    let area = monitors.iter().find(|m| m.id == c.monitor).ok_or("window has no active monitor")?.frame();
+fn shape(c: &Client, monitors: Option<&[Monitor]>) -> Result<(), String> {
     let viewport = locked(&VIEWPORT).unwrap_or(DEFAULT_VIEWPORT);
-    let (width, height) = phone_size(viewport, area);
+    let browser = is_browser(&c.class);
+    let viewport = viewport.widened(if browser { BROWSER_MIN_WIDTH } else { 0.0 });
     let window = format!("window=\"address:{}\"", c.address);
     // A window opened after the shaped one closed often gets its address.
     locked(&SHAPED).take_if(|s| s.address == c.address && s.stable_id != c.stable_id);
     let shaped = locked(&SHAPED).as_ref().is_some_and(|s| s.address == c.address);
+    if !shaped {
+        put_back();
+    }
+    let (area, width, height) = match monitors {
+        None => {
+            let (width, height, scale) = viewport.on_stage();
+            (open_stage(width, height, scale)?.frame(), width, height)
+        }
+        Some(monitors) => {
+            let area = monitors.iter().find(|m| m.id == c.monitor).ok_or("window has no active monitor")?.frame();
+            let (width, height) = viewport.within(area);
+            (area, width, height)
+        }
+    };
+    let x = (area.x + (area.width - width) / 2.0).round();
+    let y = (area.y + (area.height - height) / 2.0).round();
+    let fits = |c: &Client| (c.size[0] - width).abs() < 1.0 && (c.size[1] - height).abs() < 1.0;
     if shaped {
-        if (c.size[0] - width).abs() < 1.0 && (c.size[1] - height).abs() < 1.0 {
+        if fits(c) && (c.at[0] - x).abs() < 1.0 && (c.at[1] - y).abs() < 1.0 {
             return Ok(());
         }
     } else {
-        restore_shape();
         // Recorded before the first change, so a dispatch failing halfway still gets put back.
         *locked(&SHAPED) = Some(Shaped {
             address: c.address.clone(),
@@ -445,6 +649,7 @@ fn shape(c: &Client, monitors: &[Monitor]) -> Result<(), String> {
             bars_hidden: false,
             at: c.at,
             size: c.size,
+            home: monitors.is_none().then(|| c.workspace.selector()),
         });
         if c.fullscreen != 0 {
             dispatch(&format!("hl.dsp.window.fullscreen({{action=\"unset\",{window}}})"))?;
@@ -452,7 +657,10 @@ fn shape(c: &Client, monitors: &[Monitor]) -> Result<(), String> {
         if !c.floating {
             dispatch(&format!("hl.dsp.window.float({{action=\"enable\",{window}}})"))?;
         }
-        if is_browser(&c.class) && crate::net::flag("hide_browser_bars", true) {
+        if monitors.is_none() {
+            dispatch(&format!("hl.dsp.window.move({{monitor=\"{STAGE}\",{window}}})"))?;
+        }
+        if browser && crate::net::flag("hide_browser_bars", true) {
             match fullscreen_client(&window, FULLSCREEN) {
                 Ok(()) => {
                     if let Some(s) = locked(&SHAPED).as_mut() {
@@ -464,36 +672,53 @@ fn shape(c: &Client, monitors: &[Monitor]) -> Result<(), String> {
         }
     }
     dispatch(&format!("hl.dsp.window.resize({{x={width},y={height},{window}}})"))?;
-    let x = (area.x + (area.width - width) / 2.0).round();
-    let y = (area.y + (area.height - height) / 2.0).round();
     dispatch(&format!("hl.dsp.window.move({{x={x},y={y},{window}}})"))?;
     let started = Instant::now();
     loop {
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(10));
         let now = clients()?.into_iter().find(|n| n.address == c.address).ok_or("window is gone")?;
-        if (now.size[0] - width).abs() < 1.0 && (now.size[1] - height).abs() < 1.0 {
+        if fits(&now) {
             println!("[window] shaped to {width}x{height} for the viewer");
             return Ok(());
         }
         if started.elapsed() >= SHAPE_SETTLE {
-            println!("[window] asked for {width}x{height}, it is {}x{}", now.size[0], now.size[1]);
+            let [w, h] = now.size;
+            println!("[window] asked for {width}x{height}, it is {w}x{h}");
+            if monitors.is_none() && (w > width || h > height) {
+                // An app with a minimum size: make the stage big enough to show all of it.
+                let (stage_width, stage_height, scale) = Viewport { width: w, height: h, density: None }.on_stage();
+                let area = open_stage(stage_width, stage_height, scale)?.frame();
+                let (x, y) = ((area.x + (area.width - w) / 2.0).round(), (area.y + (area.height - h) / 2.0).round());
+                dispatch(&format!("hl.dsp.window.move({{x={x},y={y},{window}}})"))?;
+            }
             return Ok(());
         }
     }
 }
 
-/// Puts the shaped window back as it was, if one is shaped.
+/// Puts the shaped window back as it was, if one is shaped, and removes the stage.
 pub fn restore_shape() {
-    let Some(shaped) = locked(&SHAPED).take() else { return };
+    let home = put_back();
+    close_stage(home.as_deref());
+}
+
+/// Puts the shaped window back as it was and returns the workspace it came from.
+fn put_back() -> Option<String> {
+    let shaped = locked(&SHAPED).take()?;
     let same = |c: &Client| c.address == shaped.address && c.stable_id == shaped.stable_id;
     if clients().is_ok_and(|all| !all.iter().any(same)) {
-        return; // Closed since.
+        return shaped.home; // Closed since.
     }
     let window = format!("window=\"address:{}\"", shaped.address);
     // On its own: the window's shape still goes back if Hyprland refuses this.
     if shaped.bars_hidden {
         if let Err(e) = fullscreen_client(&window, shaped.fullscreen_client) {
             println!("[window] could not show the browser's bars again: {e}");
+        }
+    }
+    if let Some(home) = &shaped.home {
+        if let Err(e) = send_home(&window, home) {
+            println!("[window] could not move the window back to workspace {home}: {e}");
         }
     }
     let result = (|| {
@@ -513,6 +738,7 @@ pub fn restore_shape() {
     if let Err(e) = result {
         println!("[window] could not restore the window: {e}");
     }
+    shaped.home
 }
 
 /// Tells the app whether it is fullscreen, without changing how Hyprland shows the window.
@@ -525,7 +751,10 @@ fn is_browser(class: &str) -> bool {
 }
 
 fn dispatch(call: &str) -> Result<(), String> {
-    let reply = command(&["dispatch", call])?;
+    done(command(&["dispatch", call])?)
+}
+
+fn done(reply: String) -> Result<(), String> {
     if reply.trim() == "ok" { Ok(()) } else { Err(reply) }
 }
 
@@ -617,10 +846,11 @@ pub fn current_frame(id: u32) -> Option<Rect> {
     target(&c, &monitors().ok()?).ok().map(|t| t.frame)
 }
 
+/// Pixels per point of the monitor a session shows: the stage, or the one with focus.
 pub fn backing_scale() -> f64 {
     monitors()
         .ok()
-        .and_then(|m| m.into_iter().find(|m| m.focused))
+        .and_then(|m| m.into_iter().min_by_key(|m| (m.name != STAGE, !m.focused)))
         .map_or(1.0, |m| m.scale)
 }
 
@@ -770,12 +1000,35 @@ mod tests {
         }
     }
 
+    fn viewport(width: f64, height: f64) -> Viewport {
+        Viewport { width, height, density: None }
+    }
+
     #[test]
     fn phone_shape_fits_the_monitor_without_upscaling() {
         let wide = Rect { x: 0.0, y: 0.0, width: 2560.0, height: 1440.0 };
-        assert_eq!(phone_size((430.0, 860.0), wide), (430.0, 860.0));
+        assert_eq!(viewport(430.0, 860.0).within(wide), (430.0, 860.0));
         let small = Rect { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 };
-        assert_eq!(phone_size((430.0, 860.0), small), (338.0, 677.0));
+        assert_eq!(viewport(430.0, 860.0).within(small), (338.0, 677.0));
+    }
+
+    #[test]
+    fn the_stage_is_as_dense_as_the_phone() {
+        assert_eq!(viewport(400.0, 780.0).on_stage(), (400.0, 780.0, 3.0));
+        assert_eq!(viewport(780.0, 400.0).on_stage(), (780.0, 400.0, 3.0));
+        assert_eq!(viewport(700.0, 900.0).on_stage(), (700.0, 900.0, 2.0));
+        assert_eq!(viewport(1600.0, 1000.0).on_stage(), (1600.0, 1000.0, 1.5), "a window on a Mac");
+        let foldable = Viewport { density: Some(2.354), ..viewport(594.0, 640.0) };
+        assert_eq!(foldable.on_stage(), (596.0, 640.0, 2.5));
+    }
+
+    #[test]
+    fn a_browser_keeps_the_phones_shape_at_its_least_width() {
+        let phone = viewport(402.0, 780.0);
+        let (width, height, scale) = phone.widened(BROWSER_MIN_WIDTH).on_stage();
+        assert_eq!((width, height, scale), (500.0, 972.0, 2.5));
+        assert!(width * scale >= 402.0 * 3.0, "no fewer pixels than the phone shows");
+        assert_eq!(viewport(640.0, 860.0).widened(BROWSER_MIN_WIDTH).on_stage(), viewport(640.0, 860.0).on_stage());
     }
 
     #[test]

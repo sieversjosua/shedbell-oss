@@ -52,9 +52,11 @@ final class SessionEndTests: XCTestCase {
         session.start(viewport: CGSize(width: 466, height: 502))
         let taller = CGSize(width: 402, height: 705)
         session.start(viewport: taller)
-        XCTAssertEqual(shed.viewports, [CGSize(width: 594, height: 640)])
+        XCTAssertEqual(shed.viewports.map(\.size), [CGSize(width: 594, height: 640)])
+        // The screen's own pixels, spread over the larger window.
+        XCTAssertEqual(shed.viewports[0].density * 594, 466 * 3, accuracy: 1)
         session.connect()
-        XCTAssertEqual(shed.viewports.last, taller)
+        XCTAssertEqual(shed.viewports.last, Viewport(size: taller, density: 3))
     }
 
     func testReplacedSessionWaitsForTheHuman() async throws {

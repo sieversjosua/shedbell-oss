@@ -5,13 +5,14 @@
  *
  *   POST /v1/handles {apns_token, environment} → {push_handle}
  *   POST /v1/push    {push_handle, request_id} → 204 | 410 (token gone) | 429 (rate-limited)
+ *   POST /v1/take-back {push_handle, request_ids} → the same; removes those notifications silently
  */
 
 import * as apns from "./apns";
 import type { Env } from "./env";
 import { handleKey, open, seal } from "./handle";
 import { digest, HANDLES_PER_IP, hit, ipKey, PUSHES_PER_IP, PUSHES_PER_PHONE } from "./ratelimit";
-import { MAX_BODY_BYTES, parsePush, parseTarget, tail, type Parsed } from "./validate";
+import { MAX_BODY_BYTES, parsePush, parseTakeBack, parseTarget, tail, type Parsed } from "./validate";
 
 export { RateLimiter } from "./ratelimit";
 
@@ -65,39 +66,66 @@ async function push(request: Request, env: Env): Promise<Response> {
   const input = parsePush(body.value);
   if (!input.ok) return error(400, input.error);
 
-  const byIp = await hit(env, `push-ip:${clientIp(request)}`, PUSHES_PER_IP);
+  return deliver(request, env, "push", input.value.push_handle, apns.call(input.value.request_id), input.value.request_id);
+}
+
+async function takeBack(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (!body.ok) return error(400, body.error);
+  const input = parseTakeBack(body.value);
+  if (!input.ok) return error(400, input.error);
+  const ids = input.value.request_ids;
+  return deliver(request, env, "take-back", input.value.push_handle, apns.takeBack(ids), ids.join(","));
+}
+
+/** Each kind has its own budget, so taking notifications back never costs a call. */
+async function deliver(
+  request: Request,
+  env: Env,
+  kind: "push" | "take-back",
+  handle: string,
+  message: apns.Message,
+  what: string,
+): Promise<Response> {
+  const byIp = await hit(env, `${kind}-ip:${clientIp(request)}`, PUSHES_PER_IP);
   if (!byIp.allowed) return limited(byIp.retryAfter);
 
-  const target = await open(await handleKey(env.HANDLE_KEY), input.value.push_handle);
+  const target = await open(await handleKey(env.HANDLE_KEY), handle);
   if (!target) return error(400, "unknown push_handle");
 
   // Counted per phone (all handles for one token share the budget), which is at least as strict
   // as per handle.
-  const byPhone = await hit(env, `push-phone:${await digest(target.apns_token)}`, PUSHES_PER_PHONE);
+  const byPhone = await hit(env, `${kind}-phone:${await digest(target.apns_token)}`, PUSHES_PER_PHONE);
   if (!byPhone.allowed) return limited(byPhone.retryAfter);
 
-  const outcome = await apns.send(env, target, input.value.request_id);
-  const who = `${input.value.request_id} → ${tail(input.value.push_handle)}`;
+  const outcome = await apns.send(env, target, message);
+  const who = `${what} → ${tail(handle)}`;
   switch (outcome.kind) {
     case "sent":
-      console.log(`[push] sent ${who}`);
+      console.log(`[${kind}] sent ${who}`);
       return new Response(null, { status: 204 });
     case "gone":
-      console.log(`[push] gone (${outcome.reason}) ${who}`);
+      console.log(`[${kind}] gone (${outcome.reason}) ${who}`);
       return error(410, outcome.reason);
     case "throttled":
-      console.log(`[push] APNs throttled ${who}`);
+      console.log(`[${kind}] APNs throttled ${who}`);
       return limited(60);
     case "failed":
-      console.log(`[push] failed (${outcome.status} ${outcome.reason}) ${who}`);
+      console.log(`[${kind}] failed (${outcome.status} ${outcome.reason}) ${who}`);
       return error(502, "APNs delivery failed");
   }
 }
 
+const routes = new Map([
+  ["/v1/handles", createHandle],
+  ["/v1/push", push],
+  ["/v1/take-back", takeBack],
+]);
+
 export default {
   async fetch(request, env): Promise<Response> {
     const { pathname } = new URL(request.url);
-    const route = pathname === "/v1/handles" ? createHandle : pathname === "/v1/push" ? push : null;
+    const route = routes.get(pathname);
     if (!route) return error(404, "not found");
     if (request.method !== "POST") return error(405, "use POST", { allow: "POST" });
     try {

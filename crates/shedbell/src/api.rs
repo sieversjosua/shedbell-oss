@@ -368,6 +368,26 @@ pub async fn sweep_expired(app: Arc<App>) {
     }
 }
 
+/// Requests that close together (an agent done with several) make one push.
+const TAKE_BACK_DELAY: Duration = Duration::from_millis(500);
+
+/// Once a request is closed, by whichever device or the agent, its notification leaves every phone.
+pub async fn take_back_notifications(app: Arc<App>) {
+    let mut changes = app.store.watch_changes();
+    loop {
+        let closed = app.store.take_back(now_ms());
+        if !closed.is_empty() {
+            if let Err(e) = app.push.take_back(&closed).await {
+                println!("[push] notifications of closed requests may stay: {e}");
+            }
+        }
+        if changes.changed().await.is_err() {
+            return;
+        }
+        tokio::time::sleep(TAKE_BACK_DELAY).await;
+    }
+}
+
 #[derive(Deserialize)]
 struct ChangesQuery {
     after: Option<u64>,
@@ -412,6 +432,8 @@ async fn fetch(State(app): Shared, Path(id): Path<String>) -> ApiResult<Request>
 struct Viewport {
     w: Option<f64>,
     h: Option<f64>,
+    /// Pixels of the viewer's display per point of `w` and `h`.
+    density: Option<f64>,
 }
 
 async fn session(
@@ -427,7 +449,7 @@ async fn session(
         println!("[session] app: {}", agent.split(' ').next().unwrap_or(agent));
     }
     if let (Some(width), Some(height)) = (viewport.w, viewport.h) {
-        crate::window::prefer_viewport(width, height);
+        crate::window::prefer_viewport(width, height, viewport.density);
     }
     let request = app.store.get(&id).ok_or(not_found())?;
     if request.approval.is_some() {
@@ -607,7 +629,10 @@ async fn request_approval(
         return StatusCode::GONE.into_response();
     };
     app.awake.set(true);
-    tokio::spawn(async move { app.push.notify(&request).await });
+    tokio::spawn(async move {
+        let outcome = app.push.notify(&request).await;
+        app.store.update(&request.id, |r| store::mark_pushed(r, &outcome, now_ms()));
+    });
     let outcome = tokio::time::timeout(
         Duration::from_secs(180),
         rx.wait_for(|r| r.status != Status::Pending),

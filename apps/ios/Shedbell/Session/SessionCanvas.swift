@@ -17,6 +17,8 @@ final class SessionCanvasView: UIView {
     /// Top of the shed keyboard in window coordinates, nil while it's away.
     private var keyboardTop: CGFloat?
     private var reportedOverlap: CGFloat = 0
+    private var laidOutStage = CGSize.zero
+    private var laidOutTop: CGFloat = 0
 
     init() {
         super.init(frame: .zero)
@@ -51,18 +53,32 @@ final class SessionCanvasView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let visible = keyboardTop.map { min(max($0 - convert(CGPoint.zero, to: nil).y, 0), bounds.height) } ?? bounds.height
+        let top = convert(CGPoint.zero, to: nil).y
+        let visible = keyboardTop.map { min(max($0 - top, 0), bounds.height) } ?? bounds.height
         stage.frame = CGRect(x: 0, y: 0, width: bounds.width, height: visible)
-        // The video carries the zoom transform, so set bounds/center rather than frame.
         let size = stage.bounds.size
         // The login fields take their room from this view, the keyboard only from the stage.
         let full = CGSize(width: bounds.width, height: bounds.width == input.fullSize.width ? max(bounds.height, input.fullSize.height) : bounds.height)
-        if video.bounds.size != size || input.fullSize != full {
+        if laidOutStage != size || input.fullSize != full {
+            // SwiftUI makes room for the login fields in one step; the picture glides there.
+            let glides = UIView.inheritedAnimationDuration == 0 && laidOutStage.width == size.width && video.videoSize != .zero
+            if glides { video.center.y += laidOutTop - top }
+            laidOutStage = size
             input.fullSize = full
-            video.bounds = CGRect(origin: .zero, size: size)
-            video.center = CGPoint(x: stage.bounds.midX, y: stage.bounds.midY)
-            input.boundsDidChange()
+            // The keyboard only moves the video. Its picture doesn't follow an animated resize: it
+            // would swell and shrink against the zoom that makes up for it.
+            video.bounds = CGRect(origin: .zero, size: full)
+            let place = { [self] in
+                video.center = CGPoint(x: stage.bounds.midX, y: stage.bounds.midY)
+                input.boundsDidChange()
+            }
+            if glides {
+                UIView.animate(springDuration: 0.35, bounce: 0, options: .allowUserInteraction, animations: place)
+            } else {
+                place()
+            }
         }
+        laidOutTop = top
         let overlap = bounds.height - visible
         if overlap != reportedOverlap {
             reportedOverlap = overlap
@@ -82,7 +98,7 @@ final class SessionCanvasView: UIView {
         let curve = info[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt ?? 7
         UIView.animate(
             withDuration: duration, delay: 0,
-            options: [.beginFromCurrentState, UIView.AnimationOptions(rawValue: curve << 16)]
+            options: UIView.AnimationOptions(rawValue: curve << 16)
         ) { self.layoutIfNeeded() }
     }
 

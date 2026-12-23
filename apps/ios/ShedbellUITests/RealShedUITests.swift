@@ -451,8 +451,10 @@ final class RealShedUITests: XCTestCase {
         gestures += 4
         let back = Date()
         app.activate()
+        // An open code field covers the header, so the field counts as well.
         let live = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Live'")).firstMatch
-        let ok = live.waitForExistence(timeout: 15)
+        let code = app.webViews.textFields["Code"]
+        let ok = eventually(timeout: 15) { live.exists || code.exists }
         note("live after coming back", ok, "\(ms(back)) ms")
         shot("back")
         Thread.sleep(forTimeInterval: 0.8)

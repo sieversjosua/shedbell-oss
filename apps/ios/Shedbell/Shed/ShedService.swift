@@ -6,6 +6,14 @@ struct InboxSnapshot: Sendable {
     var revision: UInt64?
 }
 
+/// The room this iPhone has for the shed's window.
+struct Viewport: Equatable, Sendable {
+    /// In points; the window on the shed gets this size.
+    let size: CGSize
+    /// Pixels of this screen per such point: how sharp the picture can get.
+    let density: CGFloat
+}
+
 /// The shed as the app uses it: requests, a request's clipboard and windows, and live sessions.
 /// `ShedClient` talks to a real shed over the tailnet; `DemoShed` simulates one on this iPhone.
 protocol ShedService: Sendable {
@@ -29,13 +37,13 @@ protocol ShedService: Sendable {
     func startRemote(device: String) async throws -> HelpRequest
 
     /// A fresh transport for one connection attempt to the request's window.
-    @MainActor func makeTransport(requestID: String, viewport: CGSize) -> SessionTransport
+    @MainActor func makeTransport(requestID: String, viewport: Viewport?) -> SessionTransport
 }
 
 extension ShedClient: ShedService {
     var id: String { host }
 
-    @MainActor func makeTransport(requestID: String, viewport: CGSize) -> SessionTransport {
+    @MainActor func makeTransport(requestID: String, viewport: Viewport?) -> SessionTransport {
         WebRTCTransport(client: self, requestID: requestID, viewport: viewport)
     }
 }

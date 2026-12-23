@@ -1,13 +1,13 @@
 # Shedbell on Omarchy / Hyprland
 
 Linux host for the Shedbell iPhone app. It runs inside the logged-in
-Hyprland desktop as a systemd user service. It captures a desktop region through wf-recorder and
-VAAPI H.264 with GPU scaling and color conversion, and sends keyboard/pointer events through Wayland virtual input
-protocols. No root daemon.
+Hyprland desktop as a systemd user service. It captures the session's window straight from Hyprland into
+GPU memory (`ext-image-copy-capture-v1`), encodes it there as H.264 (VAAPI), and sends keyboard/pointer
+events through Wayland virtual input protocols. No root daemon.
 
 ## Install
 
-Prerequisites: Hyprland 0.56 with a Lua config, Rust stable, `wf-recorder`, FFmpeg with VAAPI and libx264, `libxkbcommon`, `wl-clipboard`, `at-spi2-core`, `hyprctl`, and an
+Prerequisites: Hyprland 0.56 with a Lua config, Rust stable, a C compiler, `libva` with its headers and a VAAPI driver, `wf-recorder` and FFmpeg with libx264 (the fallback), `libxkbcommon`, `wl-clipboard`, `at-spi2-core`, `hyprctl`, and an
 authenticated Tailscale node (`qrencode` for a pairing QR code). The installer lists what's missing. The desktop must already be running, with `WAYLAND_DISPLAY`,
 `HYPRLAND_INSTANCE_SIGNATURE` and `XDG_RUNTIME_DIR` in `systemctl --user show-environment`.
 Omarchy normally imports these at login. If installing from a terminal in the desktop session,
@@ -56,22 +56,30 @@ errors are in `~/.shedbell/capture.log`.
 
 During a session the window floats in the phone's shape, so its page lays out for a phone and fills
 the screen; it goes back when the session ends (`phone_shape=0` in `~/.shedbell/flags` turns this off).
+It does so on a virtual screen of its own, `SHEDBELL`, with the phone's pixel density at 120 Hz: the picture is
+as sharp as the phone's display, and other windows and monitors stay as they are. On a shed without a display
+`SHEDBELL-DESK` stands in for Hyprland's `FALLBACK` screen meanwhile. `own_screen=0` keeps the window on its monitor.
+Chrome is never narrower than 500 points, so it gets the phone's shape at that width.
 A browser is also told it is fullscreen, so it hides its tabs and toolbar and the page gets that room
 (`hide_browser_bars=0` turns this off).
 If nothing has focus, a login page's first field gets it, so the phone offers the saved login at once.
 
-Streams run at 60 fps, up to 1920 pixels on the longest side. Keyframes come every 2 s, at 3 Mbps on average and 4.5 Mbps at most. The host first tries the compositor's
-VAAPI render device. If hardware startup fails or recording stops producing frames for three
+Streams run at up to 120 fps and 2880 pixels on the longest side. Only changes are encoded. The first picture of a
+change is as sharp as the connection's estimate carries in about 20 ms; while the page stands still, further frames
+bring it to near lossless within a fraction of a second. Keyframes come only when a viewer needs one.
+
+If that capture can't start or fails, wf-recorder takes over (`own_capture=0` starts with it): 60 fps at a fixed
+bitrate, first with VAAPI. If hardware startup fails or recording stops producing frames for three
 seconds, it falls back to software H.264 for the rest of that session. A new session tries hardware
-again. Both encoders emit an IDR with parameter sets at least every 2 s and use no B frames.
+again.
 The journal's `[encode]` lines identify the active encoder. Hardware startup errors are preserved
 in `~/.shedbell/capture-vaapi-failure.log` when software takes over.
 
 ## Limitations
 
-- Live bitrate adjustments are not implemented: wf-recorder takes fixed settings, so the stream holds
-  a cap of 4.5 Mbps whatever the connection estimate says. It can't make a keyframe on demand either; a viewer
-  that needs one gets the frames since the last keyframe replayed instead.
+- With wf-recorder the stream holds a cap of 4.5 Mbps whatever the connection estimate says. It can't make a
+  keyframe on demand either; a viewer that needs one gets the frames since the last keyframe replayed instead.
+- If the service is killed in a session, the window stays floating in the phone's shape: tile it by hand.
 - Saved-login filling works in apps on the accessibility bus: browsers with the flag above and native
   GTK/Qt fields. Electron apps (T3 Code's built-in browser) and terminals don't report their fields,
   so the phone asks to tap the field and nothing is typed. Ordinary typing works everywhere.

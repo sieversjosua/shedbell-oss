@@ -31,14 +31,26 @@ mod lan;
 mod mcp;
 mod net;
 mod pastes;
+#[cfg(target_os = "linux")]
+#[path = "linux/pointer.rs"]
+mod pointer;
 mod power;
 mod protocol;
 mod push;
+#[cfg(target_os = "linux")]
+#[path = "linux/screencopy.rs"]
+mod screencopy;
 mod session;
+#[cfg(target_os = "linux")]
+#[path = "linux/sharpness.rs"]
+mod sharpness;
 mod stats;
 mod status;
 mod store;
 mod tailscale;
+#[cfg(target_os = "linux")]
+#[path = "linux/vaapi.rs"]
+mod vaapi;
 #[cfg_attr(target_os = "linux", path = "linux/window.rs")]
 mod window;
 
@@ -70,9 +82,10 @@ SHEDBELL_TAILNET_PORT (8640), SHEDBELL_LAN_PORT (8642; session UDP uses the next
 run a second daemon beside the installed one.";
 
 /// A stop mid-session (systemd, a deploy) would leave the window in the phone's shape and a browser
-/// without its bars: put it back first.
+/// without its bars: put it back first. A crash leaves the session's screen behind: removed on start.
 #[cfg(target_os = "linux")]
 async fn restore_on_stop() {
+    let _ = tokio::task::spawn_blocking(window::restore_shape).await;
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
         return;
@@ -171,6 +184,7 @@ async fn daemon() {
     tokio::spawn(serve_lan(app.clone()));
     tokio::spawn(api::sweep_remote(app.clone()));
     tokio::spawn(api::sweep_expired(app.clone()));
+    tokio::spawn(api::take_back_notifications(app.clone()));
     #[cfg(target_os = "linux")]
     tokio::spawn(restore_on_stop());
 

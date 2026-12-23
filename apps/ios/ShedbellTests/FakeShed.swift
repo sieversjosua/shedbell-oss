@@ -119,10 +119,10 @@ final class FakeShed: ShedService, @unchecked Sendable {
         }
     }
 
-    @MainActor private(set) var viewports: [CGSize] = []
+    @MainActor private(set) var viewports: [Viewport] = []
 
-    @MainActor func makeTransport(requestID: String, viewport: CGSize) -> SessionTransport {
-        viewports.append(viewport)
+    @MainActor func makeTransport(requestID: String, viewport: Viewport?) -> SessionTransport {
+        if let viewport { viewports.append(viewport) }
         return FakeTransport(shed: self)
     }
 }
