@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn sb_va_open(node: *const c_char) -> *mut Raw;
     fn sb_va_close(e: *mut Raw);
     fn sb_va_error(e: *mut Raw) -> *const c_char;
+    fn sb_va_vendor(e: *mut Raw) -> *const c_char;
     fn sb_va_surface(e: *mut Raw, w: c_int, h: c_int, mods: *const u64, n: u32, id: *mut u32, out: *mut RawBuffer) -> c_int;
     fn sb_va_free_surface(e: *mut Raw, id: u32);
     fn sb_va_configure(e: *mut Raw, w: c_int, h: c_int, fps: c_int) -> c_int;
@@ -73,6 +74,12 @@ impl Encoder {
     fn error(&self) -> String {
         // SAFETY: a NUL-terminated buffer owned by the encoder.
         unsafe { CStr::from_ptr(sb_va_error(self.0)) }.to_string_lossy().into_owned()
+    }
+
+    /// Whether the GPU is one of AMD's.
+    pub fn is_amd(&self) -> bool {
+        // SAFETY: a NUL-terminated string that lives as long as the encoder.
+        unsafe { CStr::from_ptr(sb_va_vendor(self.0)) }.to_string_lossy().contains("AMD")
     }
 
     fn check(&self, result: c_int) -> Result<(), String> {

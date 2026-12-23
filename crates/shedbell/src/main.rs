@@ -10,6 +10,9 @@ mod approval;
 #[cfg(target_os = "linux")]
 #[path = "linux/atspi.rs"]
 mod atspi;
+#[cfg(target_os = "linux")]
+#[path = "linux/awake.rs"]
+mod awake;
 mod bonjour;
 #[cfg_attr(target_os = "linux", path = "linux/capture.rs")]
 mod capture;
@@ -21,6 +24,8 @@ mod focus;
 #[cfg(target_os = "linux")]
 #[path = "linux/doctor.rs"]
 mod doctor;
+#[path = "../../shedbell-rx/src/echo.rs"]
+mod echo;
 mod hook;
 #[cfg_attr(target_os = "linux", path = "linux/input.rs")]
 mod input;

@@ -173,7 +173,7 @@ fn start_own(
     };
     let (width, height) = video_size(&mut crop, config.width.max(config.height));
     let job = Job { output: filter.output.clone(), crop, width, height, fps: config.fps };
-    let shared = Arc::new(Shared { stop: false.into(), alive_ms: 0.into(), epoch: Instant::now() });
+    let shared = Arc::new(Shared { stop: false.into(), alive_ms: 0.into(), changes: 0.into(), epoch: Instant::now() });
     let capture = Capture::Own(shared.clone());
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || crate::screencopy::run(&job, &stats, &frames, &shared, ready_tx));

@@ -39,7 +39,7 @@ const BUFFERS: usize = 2;
 /// How often the thread looks for a keyframe request or the end of the session while nothing changes.
 const LOOK: Duration = Duration::from_millis(8);
 /// A picture that didn't change for this long gets sharpened, a step per interval.
-const STILL: Duration = Duration::from_millis(14);
+const STILL: Duration = Duration::from_millis(9);
 /// A still picture is sent again this often (a few dozen bytes): a frame lost at the end of a change
 /// shows only when another one follows.
 const HEARTBEAT: Duration = Duration::from_millis(100);
@@ -241,11 +241,13 @@ impl Dispatch<wl_registry::WlRegistry, wayland_client::globals::GlobalListConten
 pub struct Shared {
     pub stop: AtomicBool,
     pub alive_ms: AtomicU64,
+    /// How often the picture changed so far.
+    pub changes: AtomicU64,
     pub epoch: Instant,
 }
 
 /// Captures until told to stop. `ready` hears about the first frame, or why there is none.
-pub fn run(job: &Job, stats: &Stats, frames: &UnboundedSender<Frame>, shared: &Arc<Shared>, ready: SyncSender<Result<(), String>>) {
+pub fn run(job: &Job, stats: &Arc<Stats>, frames: &UnboundedSender<Frame>, shared: &Arc<Shared>, ready: SyncSender<Result<(), String>>) {
     let mut ready = Some(ready);
     let result = capture(job, stats, frames, shared, &mut ready);
     if let Err(e) = result {
@@ -280,16 +282,20 @@ fn touches(damage: &[[i32; 4]], crop: Crop) -> bool {
 
 fn capture(
     job: &Job,
-    stats: &Stats,
+    stats: &Arc<Stats>,
     frames: &UnboundedSender<Frame>,
     shared: &Arc<Shared>,
     ready: &mut Option<SyncSender<Result<(), String>>>,
 ) -> Result<(), String> {
     let mut screen = Screen::open(&job.output)?;
-    let mut encoder = Encoder::open(&render_node(screen.state.device)?)?;
+    let node = render_node(screen.state.device)?;
+    let mut encoder = Encoder::open(&node)?;
     encoder.configure(job.width, job.height, job.fps)?;
     screen.make_buffers(&mut encoder)?;
     screen.ask(None);
+    if encoder.is_amd() {
+        crate::awake::keep(&node, stats, shared);
+    }
     let mut sharpness = Sharpness::default();
     let mut started = false;
     // The newest picture not encoded yet: its buffer and when it was drawn.
@@ -321,6 +327,7 @@ fn capture(
             if !started || touches(&damage, job.crop) {
                 waiting = Some((index, now));
                 last_change = now;
+                shared.changes.fetch_add(1, Relaxed);
             }
             screen.ask(waiting.map(|(held, _)| held));
         }

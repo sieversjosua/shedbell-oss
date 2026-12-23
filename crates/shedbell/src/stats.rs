@@ -19,6 +19,8 @@ pub struct Stats {
     pub capture_gaps: AtomicU64,
     /// Encoder target from the congestion controller (bps); 0 until the first estimate.
     pub target_bitrate: AtomicU64,
+    /// Messages of input from the phone so far, never reset.
+    pub inputs: AtomicU64,
     /// Latest values from str0m's egress stats.
     pub nacks: AtomicU64,
     pub plis: AtomicU64,

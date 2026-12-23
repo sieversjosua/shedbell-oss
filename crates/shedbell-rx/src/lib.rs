@@ -4,6 +4,8 @@
 //! complete Annex B access units and sends input as JSON. See `include/shedbell_rx.h` and
 //! `docs/protocol.md`.
 
+mod echo;
+
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::ErrorKind;
@@ -19,6 +21,8 @@ use str0m::format::CodecExtra;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
+
+use echo::Echo;
 
 const PLI_INTERVAL: Duration = Duration::from_millis(500);
 /// Uplink keep-alive on the `tick` channel; the shed sends its own every 30 ms when no video flows.
@@ -37,6 +41,8 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
 /// `SO_NET_SERVICE_TYPE` = interactive video (<sys/socket.h>), the BSD form of `.interactiveVideo`.
 const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
 const NET_SERVICE_TYPE_VI: libc::c_int = 3;
+/// Clicks and letters are sent again this long after the first time (see echo.rs).
+const INPUT_AGAIN: &[Duration] = &[Duration::from_millis(6), Duration::from_millis(30)];
 const MAX_WAIT: Duration = Duration::from_millis(100);
 /// Messages from the shed on `input` longer than this are dropped (they are tiny JSON notes).
 const MAX_MESSAGE: usize = 4096;
@@ -271,6 +277,9 @@ fn run(
     let mut connected = false;
     let mut last_heard = Instant::now();
     let mut quiet = false;
+    let mut echo = Echo::new(INPUT_AGAIN);
+    // The packets on their way out carry input.
+    let mut input_leaving = false;
 
     while !shared.stop.load(Ordering::Relaxed) {
         if !connected && started.elapsed() > CONNECT_DEADLINE {
@@ -279,8 +288,11 @@ fn run(
         if disconnected_at.is_some_and(|t| t.elapsed() > ICE_GRACE) {
             return Err("disconnected".into());
         }
-        if channel_open {
-            flush_outbox(&mut rtc, channel, shared);
+        while let Some((to, packet)) = echo.take(Instant::now()) {
+            let _ = socket.send_to(&packet, to);
+        }
+        if channel_open && flush_outbox(&mut rtc, channel, shared) {
+            input_leaving = true;
         }
         if let Some(id) = tick_channel.filter(|_| last_ping.elapsed() >= PING_INTERVAL) {
             if let Some(mut ch) = rtc.channel(id) {
@@ -292,6 +304,9 @@ fn run(
             Output::Timeout(t) => t,
             Output::Transmit(t) => {
                 let _ = socket.send_to(&t.contents, t.destination);
+                if input_leaving {
+                    echo.add(Instant::now(), t.destination, &t.contents);
+                }
                 continue;
             }
             Output::Event(event) => {
@@ -355,11 +370,15 @@ fn run(
             }
         };
 
-        let wait = timeout.saturating_duration_since(Instant::now()).min(MAX_WAIT);
+        let now = Instant::now();
+        let wait = timeout.saturating_duration_since(now).min(MAX_WAIT);
         if wait.is_zero() {
             rtc.handle_input(Input::Timeout(Instant::now())).map_err(|e| e.to_string())?;
             continue;
         }
+        input_leaving = false;
+        // Not zero, which would mean forever.
+        let wait = echo.next().map_or(wait, |at| at.saturating_duration_since(now).max(Duration::from_micros(100)).min(wait));
         socket.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
         let input = match socket.recv_from(&mut buf) {
             Ok((_, source)) if source == waker_addr => continue,
@@ -397,7 +416,7 @@ fn run(
     }
     // The app's last words, such as `bye`: nobody is left to send them again if they get lost.
     if channel_open {
-        flush_outbox(&mut rtc, channel, shared);
+        let _ = flush_outbox(&mut rtc, channel, shared);
         loop {
             match rtc.poll_output() {
                 Ok(Output::Transmit(t)) => {
@@ -426,17 +445,21 @@ fn mark_interactive_video(socket: &UdpSocket) {
     }
 }
 
-fn flush_outbox(rtc: &mut Rtc, channel: ChannelId, shared: &Shared) {
-    let Ok(mut outbox) = shared.outbox.lock() else { return };
+/// Hands the waiting input over. Returns whether there was any.
+fn flush_outbox(rtc: &mut Rtc, channel: ChannelId, shared: &Shared) -> bool {
+    let Ok(mut outbox) = shared.outbox.lock() else { return false };
+    let mut any = false;
     while let Some(message) = outbox.pop_front() {
         let Some(mut ch) = rtc.channel(channel) else {
             outbox.push_front(message);
-            return;
+            break;
         };
         if ch.write(false, message.as_bytes()).is_err() {
-            return;
+            break;
         }
+        any = true;
     }
+    any
 }
 
 /// Sends what is still queued, stops the receive thread and frees the client. Must not be called from inside a callback.
