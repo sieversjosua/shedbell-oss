@@ -252,7 +252,10 @@ struct SessionView: View {
                 if isDemo, session.phase == .live {
                     DemoPill(style: .onDark)
                 } else {
-                    ConnectionBadge(phase: session.phase, isStale: session.isStale)
+                    // Connected but without a picture isn't live to the human yet.
+                    ConnectionBadge(
+                        phase: session.phase == .live && !session.hasVideo ? .connecting : session.phase,
+                        isStale: session.isStale)
                 }
             }
             .modifier(TitlePill())

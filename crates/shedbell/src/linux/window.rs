@@ -52,6 +52,9 @@ pub struct Target {
 #[derive(Clone, Deserialize)]
 struct Client {
     address: String,
+    /// Never given to a second window, unlike the address.
+    #[serde(rename = "stableId", default)]
+    stable_id: String,
     pid: i32,
     class: String,
     title: String,
@@ -363,6 +366,7 @@ fn lua_string(text: &str) -> String {
 
 struct Shaped {
     address: String,
+    stable_id: String,
     floating: bool,
     fullscreen: u8,
     fullscreen_client: u8,
@@ -422,6 +426,8 @@ fn shape(c: &Client, monitors: &[Monitor]) -> Result<(), String> {
     let viewport = locked(&VIEWPORT).unwrap_or(DEFAULT_VIEWPORT);
     let (width, height) = phone_size(viewport, area);
     let window = format!("window=\"address:{}\"", c.address);
+    // A window opened after the shaped one closed often gets its address.
+    locked(&SHAPED).take_if(|s| s.address == c.address && s.stable_id != c.stable_id);
     let shaped = locked(&SHAPED).as_ref().is_some_and(|s| s.address == c.address);
     if shaped {
         if (c.size[0] - width).abs() < 1.0 && (c.size[1] - height).abs() < 1.0 {
@@ -432,6 +438,7 @@ fn shape(c: &Client, monitors: &[Monitor]) -> Result<(), String> {
         // Recorded before the first change, so a dispatch failing halfway still gets put back.
         *locked(&SHAPED) = Some(Shaped {
             address: c.address.clone(),
+            stable_id: c.stable_id.clone(),
             floating: c.floating,
             fullscreen: c.fullscreen,
             fullscreen_client: c.fullscreen_client,
@@ -461,20 +468,27 @@ fn shape(c: &Client, monitors: &[Monitor]) -> Result<(), String> {
     let y = (area.y + (area.height - height) / 2.0).round();
     dispatch(&format!("hl.dsp.window.move({{x={x},y={y},{window}}})"))?;
     let started = Instant::now();
-    while started.elapsed() < SHAPE_SETTLE {
+    loop {
         std::thread::sleep(Duration::from_millis(25));
         let now = clients()?.into_iter().find(|n| n.address == c.address).ok_or("window is gone")?;
         if (now.size[0] - width).abs() < 1.0 && (now.size[1] - height).abs() < 1.0 {
-            break;
+            println!("[window] shaped to {width}x{height} for the viewer");
+            return Ok(());
+        }
+        if started.elapsed() >= SHAPE_SETTLE {
+            println!("[window] asked for {width}x{height}, it is {}x{}", now.size[0], now.size[1]);
+            return Ok(());
         }
     }
-    println!("[window] shaped to {width}x{height} for the viewer");
-    Ok(())
 }
 
 /// Puts the shaped window back as it was, if one is shaped.
 pub fn restore_shape() {
     let Some(shaped) = locked(&SHAPED).take() else { return };
+    let same = |c: &Client| c.address == shaped.address && c.stable_id == shaped.stable_id;
+    if clients().is_ok_and(|all| !all.iter().any(same)) {
+        return; // Closed since.
+    }
     let window = format!("window=\"address:{}\"", shaped.address);
     // On its own: the window's shape still goes back if Hyprland refuses this.
     if shaped.bars_hidden {
@@ -740,6 +754,7 @@ mod tests {
     fn client(address: &str, class: &str, title: &str) -> Client {
         Client {
             address: address.into(),
+            stable_id: String::new(),
             pid: 42,
             class: class.into(),
             title: title.into(),
@@ -837,6 +852,7 @@ mod tests {
         assert_eq!(monitor.frame().width, 2560.0);
         let client = Client {
             address: "0x55c2e4a224c0".into(),
+            stable_id: String::new(),
             pid: 42,
             class: "test".into(),
             title: "test".into(),
