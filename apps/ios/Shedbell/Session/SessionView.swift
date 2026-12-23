@@ -432,7 +432,8 @@ struct SessionView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Text(picker.code
                         ? "Codes from Messages and Mail show up above the keyboard."
-                        : "Choose a saved login above the keyboard to fill on \(session.shed.displayName).")
+                        // iOS can't tell a third-party app's sites apart: what it suggests by name may belong to another.
+                        : "Tap the key on the keyboard. A login suggested next to it may be for another site.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

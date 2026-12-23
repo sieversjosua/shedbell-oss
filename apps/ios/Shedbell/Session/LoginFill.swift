@@ -28,6 +28,16 @@ final class LoginFill {
         let field: ShedFocus.Field
         /// A one-time code rather than a login.
         var code = false
+        var target: AutofillTarget?
+
+        /// The shed now shows another field. None at all is no reason to give up: it can fail to read
+        /// a page for a moment, while the human is busy choosing.
+        func isStale(_ focus: ShedFocus) -> Bool {
+            if let other = focus.site, other != site { return true }
+            // Split code fields move focus from box to box, and pages redraw them.
+            if code { return focus.field == .password }
+            return focus.field != nil && (focus.field != field || focus.site != site || focus.loginTarget != target)
+        }
     }
 
     private(set) var picker: Picker?
@@ -53,6 +63,9 @@ final class LoginFill {
     /// goes straight to the code field.
     private var fetchingCode: Date?
     private static let fetchFor: TimeInterval = 300
+    /// A login chosen while the shed reported no field: goes in once the same field is back.
+    private var waiting: (picker: Picker, username: String, password: String)?
+    private static let waitFor: Duration = .seconds(3)
     /// AutoFill fills the whole password at once; typing by hand adds a character at a time.
     private static let autofillMinimumLength = 4
 
@@ -68,13 +81,7 @@ final class LoginFill {
 
     func shedFocusChanged(_ focus: ShedFocus) {
         if focus.onePassword != self.focus?.onePassword { cancelAuthorization() }
-        if picker?.code == true {
-            // Split code fields move focus from box to box, and pages redraw them.
-            if focus.field == .password || focus.site.map({ $0 != picker?.site }) == true { cancelPicker() }
-        } else if focus.field != self.focus?.field || focus.site != self.focus?.site
-            || focus.loginTarget != self.focus?.loginTarget {
-            cancelPicker()
-        }
+        if picker?.isStale(focus) == true { cancelPicker() }
         self.focus = focus
         // A two-step login briefly loses both the field and the site during navigation.
         // A real field without a matching host must never get the previous site's password.
@@ -86,6 +93,12 @@ final class LoginFill {
             self.codeExpected = nil
         }
         updateOffer()
+        if let waiting, focus.field != nil || waiting.picker.isStale(focus) {
+            self.waiting = nil
+            if !waiting.picker.isStale(focus) {
+                fill(username: waiting.username, password: waiting.password, into: waiting.picker.field, site: waiting.picker.site)
+            }
+        }
         if case .enterCode = offer, let left = fetchingCode {
             fetchingCode = nil
             if Date().timeIntervalSince(left) < Self.fetchFor { start() }
@@ -112,6 +125,7 @@ final class LoginFill {
         stopWatchingAutofill()
         focus = nil
         held = nil
+        waiting = nil
         codeExpected = nil
         offer = nil
     }
@@ -164,7 +178,7 @@ final class LoginFill {
                 return presentAlertPicker(site: site, field: field)
             }
             if let target = focus?.loginTarget, target.site != site { return }
-            picker = Picker(address: address, site: site, field: field)
+            picker = Picker(address: address, site: site, field: field, target: focus?.loginTarget)
         case .enterCode(let site):
             let site = site ?? ""
             guard let address = SiteFormSheet.address(forSite: site.isEmpty ? "localhost" : site) else { return }
@@ -217,7 +231,18 @@ final class LoginFill {
     func picked(_ selection: Picker, username: String, password: String) {
         guard picker?.id == selection.id else { return }
         cancelPicker()
-        fill(username: username, password: password, into: selection.field, site: selection.site)
+        guard focus?.field == nil else {
+            return fill(username: username, password: password, into: selection.field, site: selection.site)
+        }
+        waiting = (selection, username, password)
+        Task {
+            try? await Task.sleep(for: Self.waitFor)
+            guard waiting?.picker.id == selection.id else { return }
+            waiting = nil
+            present(alert(
+                title: "Tap the field first",
+                message: "The login wasn't filled: no field has focus on \(shedName). Tap the username or password field, then fill it again."))
+        }
     }
 
     /// A code from AutoFill, the clipboard or the keyboard. Pasted: split code fields take a paste.
