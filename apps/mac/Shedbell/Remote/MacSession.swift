@@ -111,6 +111,7 @@ final class MacSession: ObservableObject {
     /// The window closed. A remote session ends with it; an agent's request stays pending.
     func windowClosed() {
         generation += 1
+        transport?.send(.bye)
         teardown()
         if isRemote, !finished, phase != .closed, !isEnded {
             let shed = shed, id = request.id
@@ -251,7 +252,7 @@ final class MacSession: ObservableObject {
             reshapeIfNeeded()
         case .quiet(let quiet):
             isQuiet = quiet
-        case .inputReady, .focus, .filled:
+        case .inputReady, .focus, .filled, .clipboardTooLong:
             break
         case .clipboard:
             Task { await takeCopiedText() }

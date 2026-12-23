@@ -129,6 +129,7 @@ final class DemoFlowUITests: XCTestCase {
         pad.click()
         let chip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Use text copied'")).firstMatch
         XCTAssertTrue(chip.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Copied to this iPhone"].waitForExistence(timeout: 2))
         pause(0.6)
         screenshot("demo-chip")
 
@@ -251,6 +252,9 @@ final class DemoFlowUITests: XCTestCase {
         XCTAssertTrue(copy.waitForExistence(timeout: 3))
         XCTAssertFalse(left.exists)
         pause(1)
+        pad.keyboardKey("Copy on shed")
+        XCTAssertTrue(app.staticTexts["Nothing copied. Select text first."].waitForExistence(timeout: 4))
+        screenshot("demo-nothing-copied")
         pad.keyboardKey("Arrow keys")
         XCTAssertTrue(left.waitForExistence(timeout: 2))
         XCTAssertFalse(copy.exists)

@@ -1,6 +1,6 @@
 //! Drives the receive core from a Mac, like the iOS app does, to test sessions and input end to end.
 //! Usage: cargo run -p shedbell-rx --example probe -- <shed-host> <request-id>
-//! Env: PROBE_DELAY_MS (wait before input), PROBE_INPUT=0 (send no input, e.g. against your own
+//! Env: PROBE_PORT (default 8640), PROBE_DELAY_MS (wait before input), PROBE_INPUT=0 (send no input, e.g. against your own
 //! Mac), PROBE_HOLD_MS (keep the session open, e.g. to watch for `clipboard` messages),
 //! PROBE_MESSAGES (input to send instead of the default, one JSON message per line),
 //! PROBE_GAP_MS (pause after each message, default 200),
@@ -91,7 +91,7 @@ extern "C" fn on_state(_: *mut c_void, state: i32, detail: *const c_char) {
 }
 
 fn post(host: &str, path: &str, body: &str) -> String {
-    let mut s = TcpStream::connect((host, 8640)).expect("connect");
+    let mut s = TcpStream::connect((host, std::env::var("PROBE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8640))).expect("connect");
     write!(s, "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();

@@ -31,6 +31,13 @@ const MIN_BITRATE: u64 = 500_000;
 /// static page: at 1.5 Mbps a 16 KB repaint took 100 ms to leave. Overuse still lowers it within
 /// moments. Only for Linux so far; the Mac encoder follows the estimate and needs its own tuning.
 const INITIAL_ESTIMATE: u64 = if cfg!(target_os = "linux") { MAX_BITRATE } else { INITIAL_BITRATE };
+/// The estimate also sinks by itself: on a still page a little Wi-Fi jitter reads as congestion, and
+/// with next to nothing sent it hardly recovers. Real sessions spent a fifth of their time below
+/// 1 Mbps without losing a packet. Even at 1.2 Mbps a click takes 83 ms to show instead of 60, and
+/// every fifth one 143 instead of 90. Below this without loss, it starts over (Linux only, as above).
+const ESTIMATE_FLOOR: u64 = if cfg!(target_os = "linux") { 4_000_000 } else { 0 };
+/// Loss that makes a low estimate believable.
+const REAL_LOSS_PERMILLE: u64 = 20;
 /// Longest side of the encoded video. Phones are ~2600 px tall; more only costs bandwidth.
 const MAX_DIMENSION: f64 = 1920.0;
 /// Windows that appeared or changed this long before a request count as "the agent just opened it".
@@ -84,8 +91,8 @@ impl EndReason {
 
 enum Control {
     Switch(TargetChoice, oneshot::Sender<Result<(), String>>),
-    /// The shed's clipboard changed to text of this many characters.
-    Clipboard(usize),
+    /// The shed's clipboard changed to text of this many characters (`None`: too long to offer).
+    Clipboard(Option<usize>),
     /// Something the human should know about their input (a refused fill), shown on the phone.
     Notice(String),
     /// A login was typed; whether its password went in too (else the phone keeps it ready).
@@ -820,10 +827,15 @@ impl Peer {
     }
 
     /// Tells the phone that text was copied on the shed: `{"t":"clipboard","len":N}` on `input`.
-    /// Only the length: the app fetches the text from `/clipboard` when the human taps.
-    fn announce_clipboard(&mut self, len: usize) {
-        if self.send_input(&format!(r#"{{"t":"clipboard","len":{len}}}"#)) {
-            println!("[clipboard] copied text on the shed ({len} chars), told the phone");
+    /// Only the length: the app fetches the text from `/clipboard`.
+    fn announce_clipboard(&mut self, len: Option<usize>) {
+        let message = match len {
+            Some(len) => serde_json::json!({ "t": "clipboard", "len": len }),
+            None => serde_json::json!({ "t": "clipboard", "len": 0, "tooLong": true }),
+        };
+        if self.send_input(&message.to_string()) {
+            println!("[clipboard] text copied on the shed ({}), told the phone",
+                len.map_or("too long to send".into(), |len| format!("{len} chars")));
         }
     }
 
@@ -961,6 +973,7 @@ impl Peer {
             Event::ChannelData(data) if Some(data.id) == self.tick => {}
             Event::ChannelData(data) if Some(data.id) == self.input => {
                 match serde_json::from_slice::<InputMessage>(&data.data) {
+                    Ok(InputMessage::Bye) => return Err("the phone left".into()),
                     Ok(message) => {
                         // Never log typed or pasted content: it is often a password or code.
                         match &message {
@@ -974,6 +987,7 @@ impl Peer {
                             #[cfg(target_os = "macos")]
                             InputMessage::OnePassword { .. } => println!("[input] Universal Autofill requested"),
                             InputMessage::Key { k, .. } => println!("[input] key {k:?}"),
+                            InputMessage::Bye => {}
                         }
                         // Coordinates are fractions of what the phone sees: a widened region or the window.
                         let mut target = self.target.clone();
@@ -991,6 +1005,9 @@ impl Peer {
                 // Leave headroom for RTX and RTCP; the floor keeps text readable.
                 let target = (estimate.as_u64() as f64 * 0.85) as u64;
                 stats.target_bitrate.store(target.clamp(MIN_BITRATE, MAX_BITRATE), Relaxed);
+                if estimate.as_u64() < ESTIMATE_FLOOR && stats.loss_permille.load(Relaxed) < REAL_LOSS_PERMILLE {
+                    self.rtc.bwe().reset(Bitrate::bps(INITIAL_ESTIMATE));
+                }
             }
             Event::MediaEgressStats(s) => {
                 stats.nacks.store(s.nacks, Relaxed);

@@ -15,6 +15,9 @@ final class FakeShed: ShedService, @unchecked Sendable {
     private var _lookups = 0
     private var _stream: [StreamEvent]?
     private var _opens = 0
+    private var _copied: String?
+    private var _sent: [String] = []
+    private var _emit: (@Sendable (StreamEvent) -> Void)?
     private let onInbox: (@Sendable (UInt64?) async throws -> InboxSnapshot)?
 
     init(
@@ -45,8 +48,27 @@ final class FakeShed: ShedService, @unchecked Sendable {
     /// Session connections opened so far.
     var opens: Int { lock.withLock { _opens } }
 
-    fileprivate func opened() -> [StreamEvent]? {
+    /// Someone copied `text` on the shed.
+    func copy(_ text: String) {
+        lock.withLock { _copied = text }
+        emit(.clipboard(length: text.count))
+    }
+
+    /// The open session delivers another event.
+    func emit(_ event: StreamEvent) {
+        lock.withLock { _emit }?(event)
+    }
+
+    /// Input messages the session sent, as JSON.
+    var sent: [String] { lock.withLock { _sent } }
+
+    fileprivate func received(_ event: InputEvent) {
+        lock.withLock { _sent.append(event.json ?? "") }
+    }
+
+    fileprivate func opened(_ emit: @escaping @Sendable (StreamEvent) -> Void) -> [StreamEvent]? {
         lock.withLock {
+            _emit = emit
             _opens += 1
             return _stream
         }
@@ -76,7 +98,11 @@ final class FakeShed: ShedService, @unchecked Sendable {
     }
 
     func decline(requestID: String, note: String?) async throws {}
-    func clipboard(requestID: String) async throws -> String? { nil }
+    func clipboard(requestID: String) async throws -> String? {
+        let (copied, failure) = lock.withLock { (_copied, self.failure) }
+        if let failure { throw failure }
+        return copied
+    }
     func windows(requestID: String) async throws -> [ShedWindow] { [] }
     func setTarget(requestID: String, windowID: UInt32?) async throws {}
 
@@ -110,11 +136,11 @@ private final class FakeTransport: SessionTransport {
     }
 
     func open(playout: PlayoutBuffer, onEvent: @escaping @Sendable (StreamEvent) -> Void) async throws {
-        guard let events = shed.opened() else { throw ShedError.unreachable }
+        guard let events = shed.opened(onEvent) else { throw ShedError.unreachable }
         events.forEach(onEvent)
     }
 
-    func send(_ event: InputEvent) {}
+    func send(_ event: InputEvent) { shed.received(event) }
     func close() {}
 }
 

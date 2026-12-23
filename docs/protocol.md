@@ -52,7 +52,7 @@ equal the shed owner's. Others get 403.
 | POST | `/v1/requests/{id}/decline` | `{note?}` | `Request` |
 | POST | `/v1/devices` | `{push_handle?, apns_token?, environment: "development"\|"production", name}` | 204. The app sends both; the shed uses the handle via the relay, or the raw token in direct mode. |
 | GET | `/v1/time` | – | epoch ms as text (clock offset estimation) |
-| GET | `/v1/requests/{id}/clipboard` | – | `{text}`: the shed's clipboard as plain text (≤ 4 KB, trimmed); 404 if empty, not text, or marked private (`org.nspasteboard.ConcealedType`/`TransientType`, on Linux `x-kde-passwordManagerHint`, i.e. password managers), or the request is unknown or not pending; 413 if longer than 4 KB. Never logged. |
+| GET | `/v1/requests/{id}/clipboard` | – | `{text}`: the shed's clipboard as plain text (≤ 256 KB, trimmed); 404 if empty, not text, or marked private (`org.nspasteboard.ConcealedType`/`TransientType`, on Linux `x-kde-passwordManagerHint`, i.e. password managers), or the request is unknown or not pending; 413 if longer than 256 KB. Never logged. |
 
 ### Foreground inbox
 
@@ -133,8 +133,12 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
 {"t": "login", "user": "me@example.com", "s": "<saved password>", "target": {"site": "accounts.example.com", "window": 42}}
 {"t": "onepassword", "target": {"site": "accounts.example.com", "window": 42}}
 {"t": "key", "k": "enter" | "backspace" | "tab" | "escape" | "left" | "right" | "up" | "down" | "space" | "delete" | "home" | "end" | "pageup" | "pagedown" | "f1" … "f12" | "<char>", "mods": ["cmd", "shift", "alt", "ctrl"]}
+{"t": "bye"}
 ```
 
+- `bye`: the person left the session. The shed ends it at once instead of waiting for the connection to
+  time out, so the window goes back to its place. Apps don't send it when they only go to the background.
+  Older sheds ignore it.
 - `key`: `<char>` is one character: a letter (either case; `"Z"` = `"z"`), a digit, or one of
   `` ` - = [ ] \ ; ' , . / ``. Unknown keys are rejected. On macOS a character key presses the key
   that types it on the shed's keyboard layout (⌘Z stays ⌘Z on German QWERTZ), read when the daemon
@@ -145,6 +149,7 @@ Shed → phone (data channel `input`, JSON text):
 
 ```json
 {"t": "clipboard", "len": 46}
+{"t": "clipboard", "len": 0, "tooLong": true}
 {"t": "focus", "field": "password" | "text" | null, "site": "account.mirakl.net" | null, "code": true | false, "at": [500, 320] | null, "unreadable": true | false}
 {"t": "notice", "text": "Not typed: the field with focus on your Mac isn't a password field. …"}
 {"t": "filled", "password": true | false}
@@ -208,10 +213,12 @@ encoder, a keyframe or raising any window, since a raise would close the popup. 
 the window, the video grows to include it (a new capture; the phone follows from the next keyframe) and
 input coordinates map to the region shown.
 
-- Sent when the shed's clipboard changes to text during a session (polled every 300 ms on its own thread,
-  off the media loop). Carries only the length (characters), never the content; the app shows "Use copied
-  text" and fetches `/clipboard` on tap. Not sent for Shedbell's own writes (`paste` and its restore), for
-  private entries, or for text over 4 KB.
+- `clipboard` is sent when the shed's clipboard changes to text during a session (polled every 300 ms on its
+  own thread, off the media loop). It carries only the length (characters), never the content. If the change
+  follows the person's own copy, click or tap within 2.5 s, the app fetches `/clipboard` at once, puts the
+  text on the phone's clipboard and says so. An agent's copy at any other time only offers "Use copied text".
+  Text over 256 KB comes as `"tooLong": true` with `len` 0 and is not offered. Not sent for Shedbell's own
+  writes (`paste` and its restore) or for private entries.
 - In the receive core (`shedbell_rx.h`) such messages arrive as state `SB_STATE_MESSAGE` with the JSON as `detail`.
 
 - `x`, `y` ∈ [0, 1], origin top-left of the video frame.

@@ -1,6 +1,13 @@
 import OSLog
 import SwiftUI
 
+/// What became of a copy on the shed. Never the text: it may be a password.
+struct CopyNotice: Equatable, Identifiable {
+    let id = UUID()
+    let text: String
+    let succeeded: Bool
+}
+
 /// One help session: connects a transport to the shed's window, tracks connection state, sends
 /// input, and resolves or declines the request.
 @MainActor
@@ -34,6 +41,8 @@ final class SessionController: ObservableObject {
     @Published var actionError: String?
     /// Length of text the human just copied on the shed, until it's used. Never the text itself.
     @Published private(set) var copiedTextLength: Int?
+    /// Briefly shown after the human copied on the shed: the text is on this iPhone now, or why not.
+    @Published private(set) var copyNotice: CopyNotice?
     /// What the login button offers (a login field has focus on the shed), if anything.
     var loginOffer: LoginFill.Offer? { loginFill.offer }
     private(set) lazy var loginFill = LoginFill(shedName: shed.displayName) { [weak self] in self?.send($0) }
@@ -47,6 +56,8 @@ final class SessionController: ObservableObject {
     private var connectTask: Task<Void, Never>?
     /// Bumped per connection attempt; events from older attempts are ignored.
     private var generation = 0
+    /// When the current attempt began, for the log: how long opening takes, step by step.
+    private var openedAt = ContinuousClock.now
     private var started = false
     private var viewport: CGSize = .zero
     /// Drops reconnect on their own; the Reconnect card only shows once these have all failed.
@@ -55,6 +66,12 @@ final class SessionController: ObservableObject {
     /// Another device opened a session on this shed: only the human reconnects, not a return to
     /// the foreground, or the two devices take the stream from each other.
     private var takenOver = false
+    /// When the human last did something that may copy on the shed. Only then does its clipboard come
+    /// here: an agent copying something must not replace what this iPhone has on its own.
+    private var copyIntent: ContinuousClock.Instant?
+    /// After the copy key: says so if nothing got copied.
+    private var copyCheck: Task<Void, Never>?
+    private var copyNoticeTask: Task<Void, Never>?
     private let log = Logger(subsystem: "com.shedbell.app", category: "session")
 
     init(route: SessionRoute, shed: any ShedService) {
@@ -104,6 +121,7 @@ final class SessionController: ObservableObject {
         teardown()
         generation += 1
         let attempt = generation
+        openedAt = .now
         phase = .connecting
         if !keepingVideo { hasVideo = false }
         let playout = PlayoutBuffer()
@@ -119,6 +137,7 @@ final class SessionController: ObservableObject {
     func stop() {
         diagnostics?.stop()
         generation += 1
+        transport?.send(.bye)
         teardown()
         if case .ended = phase { return }
         phase = .closed
@@ -144,9 +163,14 @@ final class SessionController: ObservableObject {
     }
 
     func didShowFirstFrame() {
+        logOpening("picture")
         hasVideo = true
         retries.streamUp()
         if phase == .connecting { phase = .live }
+    }
+
+    private func logOpening(_ step: String) {
+        log.info("\(step, privacy: .public) after \((ContinuousClock.now - self.openedAt).milliseconds) ms")
     }
 
     /// The connection dropped or couldn't be set up: try again quietly, a few times, before
@@ -175,6 +199,7 @@ final class SessionController: ObservableObject {
         default: playout?.hurry()
         }
         transport?.send(event)
+        if event.mayCopy { expectCopy(certain: event.isCopyKey) }
     }
 
     // MARK: - Resolve / decline
@@ -211,6 +236,56 @@ final class SessionController: ObservableObject {
         let text = try await shed.clipboard(requestID: requestID)
         copiedTextLength = nil
         return text
+    }
+
+    /// A page's Copy button may do some work before it copies.
+    private static let copyWindow: Duration = .milliseconds(2500)
+    /// The shed reports a copy within about half a second.
+    private static let copyCheckAfter: Duration = .milliseconds(1800)
+
+    private func expectCopy(certain: Bool) {
+        guard phase == .live else { return }
+        copyIntent = .now
+        copyCheck?.cancel()
+        copyCheck = nil
+        guard certain else { return }
+        copyCheck = Task { [weak self] in
+            try? await Task.sleep(for: Self.copyCheckAfter)
+            guard !Task.isCancelled else { return }
+            self?.show(CopyNotice(text: "Nothing copied. Select text first.", succeeded: false))
+        }
+    }
+
+    /// Copying on the shed copies here too, if the human did it.
+    private func shedCopied(tooLong: Bool) {
+        guard let intent = copyIntent, .now - intent < Self.copyWindow else { return }
+        copyCheck?.cancel()
+        copyCheck = nil
+        guard !tooLong else {
+            return show(CopyNotice(text: "Too long to copy to this iPhone.", succeeded: false))
+        }
+        Task {
+            do {
+                // Gone again or marked private meanwhile: nothing to say.
+                guard let text = try await shed.clipboard(requestID: requestID), !text.isEmpty else { return }
+                UIPasteboard.general.string = text
+                show(CopyNotice(text: "Copied to this iPhone", succeeded: true))
+            } catch {
+                log.error("couldn't fetch the copied text: \(error.localizedDescription, privacy: .public)")
+                show(CopyNotice(text: "Copied on \(shed.displayName), but not to this iPhone.", succeeded: false))
+            }
+        }
+    }
+
+    private func show(_ notice: CopyNotice) {
+        copyNotice = notice
+        UIAccessibility.post(notification: .announcement, argument: notice.text)
+        copyNoticeTask?.cancel()
+        copyNoticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            self?.copyNotice = nil
+        }
     }
 
     // MARK: - Window switching
@@ -280,6 +355,7 @@ final class SessionController: ObservableObject {
         guard attempt == generation else { return }
         switch event {
         case .connected:
+            logOpening("connected")
             retries.streamUp()
             phase = .live
         case .quiet(let quiet):
@@ -288,6 +364,9 @@ final class SessionController: ObservableObject {
             break
         case .clipboard(let length):
             copiedTextLength = length
+            shedCopied(tooLong: false)
+        case .clipboardTooLong:
+            shedCopied(tooLong: true)
         case .focus(let focus):
             loginFill.shedFocusChanged(focus)
         case .filled(let password):
@@ -319,6 +398,9 @@ final class SessionController: ObservableObject {
 
     private func teardown() {
         isQuiet = false
+        copyIntent = nil
+        copyCheck?.cancel()
+        copyCheck = nil
         loginFill.reset()
         retryTask?.cancel()
         retryTask = nil

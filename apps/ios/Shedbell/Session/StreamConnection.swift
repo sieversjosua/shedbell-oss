@@ -11,6 +11,8 @@ enum StreamEvent: Sendable {
     case disconnected(String)
     /// Text was copied on the shed (`{"t":"clipboard","len":N}`); only its length, never the text.
     case clipboard(length: Int)
+    /// Text was copied on the shed, but it's too long to fetch.
+    case clipboardTooLong
     /// Which field has focus on the shed, and on which site (`{"t":"focus",...}`).
     case focus(ShedFocus)
     /// Something about the human's input the shed wants them to know (a refused fill).
@@ -52,6 +54,7 @@ struct ShedFocus: Equatable, Sendable {
 private struct ShedMessage: Decodable {
     let t: String
     let len: Int?
+    let tooLong: Bool?
     let field: String?
     let site: String?
     let code: Bool?
@@ -186,7 +189,11 @@ private final class StreamSink {
             guard let message = try? JSONDecoder().decode(ShedMessage.self, from: Data(detail.utf8)) else { return }
             switch message.t {
             case "clipboard":
-                if let length = message.len, length > 0 { onEvent(.clipboard(length: length)) }
+                if message.tooLong == true {
+                    onEvent(.clipboardTooLong)
+                } else if let length = message.len, length > 0 {
+                    onEvent(.clipboard(length: length))
+                }
             case "focus":
                 onEvent(.focus(ShedFocus(
                     field: message.field.flatMap(ShedFocus.Field.init), site: message.site,

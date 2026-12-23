@@ -65,6 +65,24 @@ enum InputEvent {
     /// Any key the shed knows by name (`"z"`, `"f5"`, `"enter"`) with modifiers (`"cmd"`, `"shift"`,
     /// `"alt"`, `"ctrl"`): a real keyboard's shortcuts, sent as they are pressed.
     case keyCombo(String, mods: [String])
+    /// The human left the session: the shed ends it now instead of waiting for them to come back.
+    case bye
+
+    /// Pressed to copy on the shed: something should land on its clipboard.
+    var isCopyKey: Bool {
+        switch self {
+        case .key(.copy): true
+        case .keyCombo(let key, let mods):
+            ["c", "x"].contains(key.lowercased()) && !Set(mods).isDisjoint(with: ["cmd", "ctrl"])
+        default: false
+        }
+    }
+
+    /// May copy on the shed: a copy key, or the click on a page's Copy button or a menu's Copy.
+    var mayCopy: Bool {
+        if case .pointer(.up, _, _) = self { return true }
+        return isCopyKey
+    }
 
     var json: String? {
         let data: Data?
@@ -90,6 +108,8 @@ enum InputEvent {
             data = try? Self.encoder.encode(KeyPress(k: key.wire.k, mods: key.wire.mods))
         case .keyCombo(let key, let mods):
             data = try? Self.encoder.encode(KeyPress(k: key, mods: mods))
+        case .bye:
+            data = try? Self.encoder.encode(Bye())
         }
         return data.map { String(decoding: $0, as: UTF8.self) }
     }
@@ -148,6 +168,10 @@ enum InputEvent {
     private struct OnePassword: Encodable {
         let t = "onepassword"
         let target: AutofillTarget
+    }
+
+    private struct Bye: Encodable {
+        let t = "bye"
     }
 
     private struct KeyPress: Encodable {

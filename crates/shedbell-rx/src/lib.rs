@@ -395,6 +395,19 @@ fn run(
         // One malformed or unexpected packet must not end the session.
         let _ = rtc.handle_input(input);
     }
+    // The app's last words, such as `bye`: nobody is left to send them again if they get lost.
+    if channel_open {
+        flush_outbox(&mut rtc, channel, shared);
+        loop {
+            match rtc.poll_output() {
+                Ok(Output::Transmit(t)) => {
+                    let _ = socket.send_to(&t.contents, t.destination);
+                }
+                Ok(Output::Event(_)) => {}
+                Ok(Output::Timeout(_)) | Err(_) => break,
+            }
+        }
+    }
     Ok(())
 }
 
@@ -426,7 +439,7 @@ fn flush_outbox(rtc: &mut Rtc, channel: ChannelId, shared: &Shared) {
     }
 }
 
-/// Stops the receive thread and frees the client. Must not be called from inside a callback.
+/// Sends what is still queued, stops the receive thread and frees the client. Must not be called from inside a callback.
 ///
 /// # Safety
 /// `client` must come from `sb_client_new` and must not be used afterwards.

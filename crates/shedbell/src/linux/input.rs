@@ -77,7 +77,7 @@ impl Injector {
             // The session checked the focused field before handing a fill over.
             InputMessage::Text { s } | InputMessage::Fill { s, .. } => self.keyboard()?.type_text(&s)?,
             // The session types logins field by field (it checks each field first).
-            InputMessage::Login { .. } => return Err("login goes through the session".into()),
+            InputMessage::Login { .. } | InputMessage::Bye => return Err("goes through the session".into()),
             InputMessage::Paste { s } => {
                 crate::clipboard::paste(&s, CLIPBOARD_RESTORE_AFTER, || {
                     let mods = chord(Key::Char('v'), &[Modifier::Cmd]);

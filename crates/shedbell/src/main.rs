@@ -30,6 +30,7 @@ mod keyboard;
 mod lan;
 mod mcp;
 mod net;
+mod pastes;
 mod power;
 mod protocol;
 mod push;

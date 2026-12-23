@@ -71,8 +71,9 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
 
         // A saved login from this iPhone (Passwords, 1Password…), typed into the shed's field.
         loginKey = symbolKey("key", label: "Fill a saved login") { $0.onLogin() }
-        // ⌘C on the shed; the shed's clipboard watcher then offers the text as an answer.
-        let copy = symbolKey("doc.on.doc", label: "Copy on shed") { $0.onKey(.copy) }
+        // ⌘C on the shed; what it copies comes to this iPhone. In words: its symbol looks like the
+        // paste control's, which iOS draws.
+        let copy = textKey("Copy", label: "Copy on shed", width: 44) { $0.onKey(.copy) }
         add([loginKey, copy], to: tools)
         let paste = makePasteControl(target: keyInput)
         loginDivider = tools.stack.arrangedSubviews[1]
@@ -256,11 +257,13 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         return configuration
     }
 
-    private func textKey(_ title: String, label: String, action: @escaping @MainActor (KeyInputView) -> Void) -> UIButton {
+    private func textKey(
+        _ title: String, label: String, width: CGFloat = 37, action: @escaping @MainActor (KeyInputView) -> Void
+    ) -> UIButton {
         var configuration = keyConfiguration()
         configuration.attributedTitle = AttributedString(
             title, attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 14, weight: .medium)]))
-        let button = key(configuration, label: label, width: 37)
+        let button = key(configuration, label: label, width: width)
         button.addAction(primaryAction(action), for: .primaryActionTriggered)
         return button
     }

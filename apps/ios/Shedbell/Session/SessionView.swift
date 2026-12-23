@@ -72,6 +72,7 @@ struct SessionView: View {
         }
         .overlay { statusOverlay.padding(.bottom, keyboardOverlap) }
         .overlay(alignment: .top) { passkeyBanner }
+        .overlay(alignment: .top) { copyNotice }
         .overlay(alignment: .bottom) { gestureHint.padding(.bottom, keyboardOverlap) }
         .overlay(alignment: .bottom) { fitButton.padding(.bottom, keyboardOverlap) }
         .ignoresSafeArea(.container, edges: bleedEdges)
@@ -106,6 +107,10 @@ struct SessionView: View {
         .animation(.easeInOut(duration: 0.2), value: session.phase)
         .animation(.easeInOut(duration: 0.2), value: isZoomed)
         .animation(.spring(duration: 0.3), value: passkeyLink)
+        .animation(.spring(duration: 0.3), value: session.copyNotice)
+        .sensoryFeedback(trigger: session.copyNotice) { _, notice in
+            notice.map { $0.succeeded ? .success : .warning }
+        }
         .animation(.easeInOut(duration: 0.25), value: showGestureHint)
         .alert("Couldn't hand the passkey to iOS", isPresented: $passkeyHandoffFailed) {
             Button("OK", role: .cancel) {}
@@ -309,7 +314,6 @@ struct SessionView: View {
                 .alignmentGuide(.top) { $0[.bottom] }
         }
         .animation(.spring(duration: 0.3), value: session.copiedTextLength)
-        .sensoryFeedback(.impact(weight: .light), trigger: session.copiedTextLength) { _, length in length != nil }
         .background { barBackground(edge: .bottom) }
         // The keyboard and the sheets are glass too: the black button would show through as a smear.
         // With a hardware keyboard only the key bar comes up, right over this one.
@@ -643,6 +647,28 @@ struct SessionView: View {
             GestureHint()
                 .padding(.bottom, 14)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
+    }
+
+    /// Over the window rather than in a bar: the keyboard hides the bottom one.
+    @ViewBuilder private var copyNotice: some View {
+        if let notice = session.copyNotice {
+            Label {
+                Text(notice.text)
+            } icon: {
+                Image(systemName: notice.succeeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .foregroundStyle(notice.succeeded ? Theme.done : Theme.waiting)
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.black)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .glass(in: Capsule(), raised: true)
+            .padding(.horizontal, 16)
+            .padding(.top, barsFloat ? 72 : 10)
+            .allowsHitTesting(false)
+            .id(notice.id)
+            .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
 

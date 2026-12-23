@@ -2,27 +2,30 @@
 //!
 //! Content is never logged. Entries a password manager marks as secret are never offered.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::pastes::Pastes;
 use crate::protocol::now_ms;
 
-pub const MAX_BYTES: usize = 4096;
+/// Longest text the phone may fetch, in UTF-8 bytes after trimming.
+pub const MAX_BYTES: usize = 256 * 1024;
 /// More than this isn't read out of the clipboard at all.
 const MAX_RAW_BYTES: u64 = 4 * MAX_BYTES as u64;
 /// Whether a session is still alive is checked this often.
 const POLL: Duration = Duration::from_millis(300);
-/// Changes this soon after one of our writes, or after the watcher started, are not the human's.
+/// Our own write, and the selection the watcher finds when it starts, are announced this soon.
 const QUIET_MS: u64 = 600;
 /// Selection types that mean "don't show or store this" (KDE's hint, used by KeePassXC and others,
 /// and the nspasteboard.org convention on Wayland).
 const PRIVATE_TYPES: [&str; 2] = ["x-kde-passwordManagerHint", "x-nspasteboard-concealed-type"];
 const TEXT_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub enum Copied {
     Text(String),
     Nothing,
@@ -85,14 +88,29 @@ pub fn read() -> Copied {
     clean(&String::from_utf8_lossy(&bytes))
 }
 
-/// Until when clipboard changes are Shedbell's own (epoch ms).
+/// Until when a change to `OWN` is Shedbell's own (epoch ms).
 static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Fingerprint of what Shedbell last wrote, or what was there before the watcher started. Anything
+/// else is the human's, however soon it comes.
+static OWN: AtomicU64 = AtomicU64::new(0);
+
+fn fingerprint(copied: &Copied) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    copied.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn expect_own(content: &Copied) {
+    OWN.store(fingerprint(content), Ordering::SeqCst);
+    QUIET_UNTIL.store(now_ms() + QUIET_MS, Ordering::SeqCst);
+}
 
 /// Brackets a clipboard write by Shedbell, so watchers don't announce it. The selection event
 /// arrives after the write returns, hence a little time rather than a count.
-fn own_write<T>(f: impl FnOnce() -> T) -> T {
+fn own_write<T>(content: &Copied, f: impl FnOnce() -> T) -> T {
+    expect_own(content);
     let result = f();
-    QUIET_UNTIL.store(now_ms() + QUIET_MS, Ordering::SeqCst);
+    expect_own(content);
     result
 }
 
@@ -126,53 +144,47 @@ fn copy(mime: &str, bytes: &[u8], private: bool) -> Result<(), String> {
 }
 
 fn restore(saved: Option<Saved>) {
-    let _ = own_write(|| match saved {
+    let content = match &saved {
+        Some(saved) if !saved.private && TEXT_TYPES.contains(&saved.mime.as_str()) => {
+            clean(&String::from_utf8_lossy(&saved.bytes))
+        }
+        _ => Copied::Nothing,
+    };
+    let _ = own_write(&content, || match saved {
         Some(saved) => copy(&saved.mime, &saved.bytes, saved.private),
         None => Command::new("wl-copy").arg("--clear").status().map(|_| ()).map_err(|e| e.to_string()),
     });
 }
 
-/// The human's clipboard across a run of pastes. A paste soon after another would otherwise save
-/// the first one's text as "the human's" and leave it (often a code or password) on the clipboard.
-struct Pastes<T> {
-    /// Saved by the first paste of a run; put back after the last.
-    saved: Option<T>,
-    latest: u64,
+/// Whether the clipboard still holds what a paste put there. False once the human copied something
+/// else, which must then stay.
+fn still_holds(text: &str) -> bool {
+    let types = types();
+    if types.is_empty() {
+        return true;
+    }
+    text_type(&types).is_some_and(|mime| contents(mime, Some(text.len() as u64)).is_none_or(|bytes| bytes == text.as_bytes()))
 }
 
-impl<T> Pastes<T> {
-    /// A paste begins: saves with `save` unless an earlier paste's restore is still due. Returns
-    /// the paste's ticket.
-    fn begin(&mut self, save: impl FnOnce() -> T) -> u64 {
-        if self.saved.is_none() {
-            self.saved = Some(save());
-        }
-        self.latest += 1;
-        self.latest
-    }
-
-    /// What to put back once `ticket`'s delay is over: nothing while a later paste is pending.
-    fn finish(&mut self, ticket: u64) -> Option<T> {
-        if ticket == self.latest { self.saved.take() } else { None }
-    }
-}
-
-static PASTES: Mutex<Pastes<Option<Saved>>> = Mutex::new(Pastes { saved: None, latest: 0 });
+static PASTES: Mutex<Pastes<Option<Saved>>> = Mutex::new(Pastes::new());
 
 fn pastes() -> MutexGuard<'static, Pastes<Option<Saved>>> {
     PASTES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Pastes like a person would: puts `text` on the clipboard, hidden from clipboard managers, lets
-/// `press` send the shortcut, and brings the previous content back shortly after the last paste.
+/// `press` send the shortcut, and brings the previous content back shortly after the last paste,
+/// unless the human copied something meanwhile.
 pub fn paste(text: &str, restore_after: Duration, press: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let ticket = pastes().begin(save);
-    let pressed = own_write(|| copy("text/plain;charset=utf-8", text.as_bytes(), true)).and_then(|()| press());
+    let pressed = own_write(&clean(text), || copy("text/plain;charset=utf-8", text.as_bytes(), true))
+        .and_then(|()| press());
+    let text = text.to_string();
     std::thread::spawn(move || {
         std::thread::sleep(restore_after);
         // Held while restoring, so a paste starting now saves the human's content, not ours.
         let mut pastes = pastes();
-        if let Some(saved) = pastes.finish(ticket) {
+        if let Some(saved) = pastes.finish(ticket).filter(|_| still_holds(&text)) {
             restore(saved);
         }
     });
@@ -180,10 +192,12 @@ pub fn paste(text: &str, restore_after: Duration, press: impl FnOnce() -> Result
 }
 
 /// Watches the clipboard while `alive` says so, and calls `changed` with the character count when
-/// it changes to offerable text. `wl-paste --watch` waits on the compositor, so nothing polls the
+/// it changes to offerable text (`None`: too long to offer). `wl-paste --watch` waits on the compositor, so nothing polls the
 /// selection. Its command only drains the selection: the text never reaches this process here.
-pub fn watch(alive: impl Fn() -> bool + Send + 'static, changed: impl Fn(usize) + Send + 'static) {
+pub fn watch(alive: impl Fn() -> bool + Send + 'static, changed: impl Fn(Option<usize>) + Send + 'static) {
     let spawned = std::thread::Builder::new().name("clipboard-watch".into()).spawn(move || {
+        // It reports the current selection first.
+        expect_own(&read());
         let child = Command::new("wl-paste")
             .args(["--watch", "sh", "-c", "cat >/dev/null; echo"])
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
@@ -192,18 +206,20 @@ pub fn watch(alive: impl Fn() -> bool + Send + 'static, changed: impl Fn(usize) 
             Err(e) => return println!("[clipboard] could not start watcher: {e}"),
         };
         let Some(stdout) = child.stdout.take() else { return };
-        // It reports the current selection first.
-        QUIET_UNTIL.fetch_max(now_ms() + QUIET_MS, Ordering::SeqCst);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 if line.is_err() {
                     break;
                 }
-                if now_ms() < QUIET_UNTIL.load(Ordering::SeqCst) {
+                let quiet = now_ms() < QUIET_UNTIL.load(Ordering::SeqCst);
+                let copied = read();
+                if quiet && fingerprint(&copied) == OWN.load(Ordering::SeqCst) {
                     continue;
                 }
-                if let Copied::Text(text) = read() {
-                    changed(text.chars().count());
+                match copied {
+                    Copied::Text(text) => changed(Some(text.chars().count())),
+                    Copied::TooLong => changed(None),
+                    Copied::Nothing => {}
                 }
             }
         });
@@ -231,17 +247,6 @@ mod tests {
         assert_eq!(clean("  3DBC-83A8\n"), Copied::Text("3DBC-83A8".into()));
         assert_eq!(clean(" \n"), Copied::Nothing);
         assert_eq!(clean(&"x".repeat(MAX_BYTES + 1)), Copied::TooLong);
-    }
-
-    #[test]
-    fn quick_pastes_put_back_what_was_there_before_the_first() {
-        let mut pastes = Pastes { saved: None, latest: 0 };
-        let a = pastes.begin(|| "human's");
-        let b = pastes.begin(|| "paste A");
-        assert_eq!(pastes.finish(a), None, "paste B is still pending");
-        assert_eq!(pastes.finish(b), Some("human's"));
-        let c = pastes.begin(|| "human's again");
-        assert_eq!(pastes.finish(c), Some("human's again"));
     }
 
     #[test]

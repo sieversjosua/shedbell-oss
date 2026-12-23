@@ -294,13 +294,31 @@ final class RealShedUITests: XCTestCase {
 
     /// Copy on the shed, then see it on the phone.
     func test6CopyFromShed() throws {
+        UIPasteboard.general.string = "old text from the phone"
         try open(page: "Test Copy Source")
         try click("key")
         showKeyboard()
         key("Copy on shed")
-        note("page saw the copy", arrived("copy"))
+        let pressed = Date()
+        let copied = app.staticTexts["Copied to this iPhone"]
+        note("says it's on the phone", copied.waitForExistence(timeout: 3), "\(ms(pressed)) ms")
         shot("6-copied")
+        // Back into another field: what gets pasted is what was copied over there.
+        try click("note")
+        if !app.buttons["Hide keyboard"].exists { showKeyboard() }
+        pasteKey()
+        note("pasted what was copied", eventually { self.last("input", id: "note")?.hasSuffix("sk-test-4711-ABCDEF") == true }, last("input", id: "note"))
+        shot("6-pasted")
         report("copy")
+    }
+
+    /// Opening the same window again and again, for the app's own times in its log.
+    func test8OpenTimes() throws {
+        for _ in 0..<4 {
+            try open(page: "Test Copy Source")
+            app.buttons["Back to inbox"].tap()
+            Thread.sleep(forTimeInterval: 1.5)
+        }
     }
 
     /// Long and awkward text, typed fast.

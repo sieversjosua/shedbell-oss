@@ -158,6 +158,8 @@ pub enum InputMessage {
     #[cfg(target_os = "macos")]
     OnePassword { target: crate::focus::AutofillTarget },
     Key { k: Key, #[serde(default)] mods: Vec<Modifier> },
+    /// The human left: end the session now rather than wait for the phone to come back.
+    Bye,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
