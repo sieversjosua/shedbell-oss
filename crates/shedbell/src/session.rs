@@ -236,7 +236,7 @@ impl Sessions {
 
     /// Whether a phone is streaming right now (for `/v1/status`).
     pub fn is_active(&self) -> bool {
-        self.lock().is_some()
+        self.active_request().is_some()
     }
 
     /// The request a session is streaming right now, if any. A session that ended on its own (the
@@ -518,6 +518,10 @@ impl FocusGuard {
     const CHECK_EVERY: Duration = Duration::from_millis(500);
     const RAISE_EVERY: Duration = Duration::from_secs(2);
     const HOLD_AT_MOST: Duration = Duration::from_millis(600);
+    /// A key sent some 10 ms after a window got its focus back can lose its release on Linux, and
+    /// the app then repeats it until the next one. Most likely the input method (fcitx) takes over
+    /// the keyboard in that moment. Rare, so give it time to settle.
+    const SETTLE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 100 } else { 0 });
 
     fn ensure_front(&mut self, target: &Target) {
         if target.window_id == 0 || self.last_check.is_some_and(|t| t.elapsed() < Self::CHECK_EVERY) {
@@ -536,6 +540,7 @@ impl FocusGuard {
         while !window::is_front(target.window_id) && started.elapsed() < Self::HOLD_AT_MOST {
             std::thread::sleep(Duration::from_millis(40));
         }
+        std::thread::sleep(Self::SETTLE);
     }
 }
 

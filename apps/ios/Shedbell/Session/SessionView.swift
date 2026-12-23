@@ -309,8 +309,9 @@ struct SessionView: View {
         .sensoryFeedback(.impact(weight: .light), trigger: session.copiedTextLength) { _, length in length != nil }
         .background { barBackground(edge: .bottom) }
         // The keyboard and the sheets are glass too: the black button would show through as a smear.
-        .opacity(keyboardOverlap > 0 || finish != nil || showWindows ? 0 : 1)
-        .animation(.easeInOut(duration: 0.2), value: finish != nil || showWindows)
+        // With a hardware keyboard only the key bar comes up, right over this one.
+        .opacity(keyboardOverlap > 0 || keyboardActive || finish != nil || showWindows ? 0 : 1)
+        .animation(.easeInOut(duration: 0.2), value: keyboardActive || finish != nil || showWindows)
         .accessibilityHidden(keyboardActive)
     }
 

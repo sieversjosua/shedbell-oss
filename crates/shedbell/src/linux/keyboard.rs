@@ -318,6 +318,28 @@ mod tests {
         std::thread::sleep(Duration::from_millis(600));
     }
 
+    /// One Tab in the same moment the window gets its focus back, as after another agent's
+    /// window took it: the page must report exactly one per round. `AWAY` and `BACK` are the
+    /// windows' addresses, `FROM` the ms to wait before the key, 0.05 more each round.
+    #[test]
+    #[ignore = "types into the focused window"]
+    fn live_key_after_refocus() {
+        let focus = |name: &str| {
+            let window = format!("hl.dsp.focus({{window=\"address:{}\"}})", std::env::var(name).unwrap());
+            crate::window::command(&["dispatch", &window]).unwrap();
+        };
+        let from: u64 = std::env::var("FROM").unwrap().parse().unwrap();
+        let mut keyboard = Keyboard::connect().unwrap();
+        for round in 0..100 {
+            focus("AWAY");
+            std::thread::sleep(Duration::from_millis(150));
+            focus("BACK");
+            std::thread::sleep(Duration::from_micros(from * 1000 + round * 50));
+            keyboard.press(Key::Tab, &[]).unwrap();
+            std::thread::sleep(Duration::from_millis(330));
+        }
+    }
+
     #[test]
     fn named_keys_have_their_evdev_codes() {
         assert_eq!(code_of(Key::F(1)), Some((59, false)));
