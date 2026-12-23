@@ -16,7 +16,8 @@ change it first, then the code.
 
 | method | path | body / query | response |
 |---|---|---|---|
-| POST | `/v1/requests` | `{reason, app?, title?, agent?, ask?, login?, silent?}` | `Request` |
+| POST | `/v1/requests` | `{reason, app?, title?, agent?, ask?, login?, expires_in_s?, silent?}` | `Request` |
+| GET | `/v1/requests` | – | `[Request]`, pending agent requests, newest first (`shedbell list`) |
 | GET | `/v1/requests/{id}/wait` | `?timeout_s=N` (≤ 600) | `Request` (returns early when status ≠ `pending`) |
 | POST | `/v1/requests/{id}/cancel` | – | `Request` |
 | POST | `/v1/lan/reset` | – | `{sid}`: `shedbell lan reset` (see Local network API) |
@@ -30,6 +31,7 @@ change it first, then the code.
 - `login` is an optional boolean hint from MCP `request_human` or the CLI flag `--login`.
   It lets the phone show login guidance and an optional Mac shortcut before field selection. It grants no permission
   and supplies no URL. Only the Mac reads the active page.
+- `expires_in_s`: see "How requests end" below.
 - `silent`: no push (scripted checks). Window choice: app + title match, else a window that appeared or
   changed title from 90 s before the request on (agents often guess the wrong browser), else the app's
   frontmost window, else the frontmost window. Only windows ≥ 400 × 300 pt count.
@@ -83,6 +85,23 @@ An older shed omits the header, so the iPhone falls back to polling every three 
 ```
 
 `kind` is `agent` when absent (journals and sheds from before remote sessions).
+
+Optional fields, left out when unset: `expires_in_s` and `waited_at` (ms, when an agent last started waiting) and
+`expired` (see below).
+
+### How requests end
+
+The human finishes it (`resolved`, `declined`) or the agent withdraws it (`cancelled`: `cancel_human_request`,
+`shedbell cancel`). Agents also crash, finish or find another way without withdrawing, so a request ends by itself:
+
+- 12 hours after an agent last called `/wait` (or after it was created). Every wait renews this.
+- With `expires_in_s` (60 to 259200) that long after it was created, whether or not anyone waits: a code that is
+  valid for 15 minutes doesn't live longer because an agent waits for it.
+- Never while a phone has a session on it, nor within 10 minutes after one was opened.
+
+It then becomes `cancelled` with `expired: true` and a `note` for apps that don't know the field. This also applies
+to what ran out while the daemon was down. Remote sessions and 1Password approvals have their own, shorter ends.
+The iPhone removes the notifications of closed requests whenever it refreshes the inbox.
 
 ### Remote sessions
 
@@ -417,7 +436,7 @@ verifies the matching grant with 1Password before attempting a fill.
 
 ## MCP tools
 
-- `request_human({reason, app?, title?, ask?, login?, wait_seconds?})` → creates a request, waits up to `wait_seconds`
+- `request_human({reason, app?, title?, ask?, login?, expires_minutes?, wait_seconds?})` → creates a request, waits up to `wait_seconds`
   (default 300, max 600), returns `{id, status, note, answer}`. While still `pending`, the text tells the agent to
   call `wait_for_human`.
 - Guidance in the tool descriptions and results (lessons from the 2026-10-15 Claude Code test):
@@ -429,7 +448,9 @@ verifies the matching grant with 1Password before attempting a fill.
     itself (e.g. the CLI's auth status). Resolved without an answer to an `ask` → "probably finished without a code".
   - CLIs that store credentials in the macOS keychain must run in the GUI session, not over SSH.
 - `wait_for_human({id, wait_seconds?})` → waits again, same result shape.
-- `cancel_human_request({id})`.
+- `cancel_human_request({id})` → withdraws it, or says that the human was faster.
+- `list_human_requests({})` → what is still open on this machine, also from earlier sessions. `request_human` lists
+  this session's older open requests in its result, so the agent cleans up after itself.
 
 ## Agent hooks (Claude Code)
 

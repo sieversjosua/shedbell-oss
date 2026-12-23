@@ -311,6 +311,7 @@ final class MacSession: ObservableObject {
         case _ where latest.isRemote: takenOver ? "Opened on another device." : "This remote session has ended."
         case .resolved: "This request was marked as done."
         case .declined: "This request was declined."
+        case .cancelled where latest.expired: "This request has expired. The agent asks again if it still needs you."
         case .cancelled: "The agent no longer needs help with this."
         }
         guard let message, !finished else { return }

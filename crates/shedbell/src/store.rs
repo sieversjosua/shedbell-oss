@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::watch;
 
-use crate::protocol::{CreateRequest, Kind, Request, Status, now_ms};
+use crate::protocol::{CreateRequest, Kind, LIFETIME_S, Request, Status, now_ms};
 
 /// Closed requests reloaded at startup.
 const HISTORY_LOAD: usize = 50;
-/// Pending requests older than this are not resurrected after a restart. Three days: a request that
-/// waited over a weekend is still open to the human, and an update must not drop it.
-const PENDING_MAX_AGE_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+/// A request doesn't run out this soon after a phone opened it: the human may be fetching a code
+/// from another app.
+const OPENED_GRACE_MS: u64 = 10 * 60 * 1000;
 
 /// A phone fetching a request is journaled the first time, then at most this often: the app
 /// polls, and every journal line stays on disk.
@@ -58,6 +58,32 @@ pub fn mark_session(request: &mut Request, now: u64) -> Change {
     Change::Journal
 }
 
+/// An agent started waiting for the outcome.
+pub fn mark_waited(request: &mut Request, now: u64) -> Change {
+    if request.status != Status::Pending {
+        return Change::None;
+    }
+    let journal = request.waited_at.is_none_or(|t| now.saturating_sub(t) >= SEEN_JOURNAL_MS);
+    request.waited_at = Some(now);
+    if journal { Change::Journal } else { Change::Quiet }
+}
+
+/// Its time ran out and nobody is on it.
+fn overdue(request: &Request, now: u64) -> bool {
+    request.status == Status::Pending
+        && now >= request.expires_at()
+        && request.session_at.is_none_or(|t| now.saturating_sub(t) >= OPENED_GRACE_MS)
+}
+
+fn expire(request: &mut Request, at: u64) {
+    request.approval = None;
+    request.status = Status::Cancelled;
+    request.expired = true;
+    // Apps that don't know `expired` show this.
+    request.note = Some("Expired: nobody got to it in time".into());
+    request.updated_at = at;
+}
+
 #[derive(Default)]
 pub struct Store {
     requests: Mutex<HashMap<String, watch::Sender<Request>>>,
@@ -78,15 +104,17 @@ impl Store {
             }
         }
         let now = now_ms();
+        // What ran out while the daemon was down closes as of then, so Recent keeps its order.
+        for request in latest.values_mut().filter(|r| overdue(r, now)) {
+            let at = request.expires_at();
+            expire(request, at);
+            store.record(request);
+        }
         let (pending, mut closed): (Vec<Request>, Vec<Request>) =
             latest.into_values().partition(|r| r.status == Status::Pending);
         closed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         let mut requests = store.lock();
-        let keep = pending
-            .into_iter()
-            .filter(|r| now.saturating_sub(r.created_at) < PENDING_MAX_AGE_MS)
-            .chain(closed.into_iter().take(HISTORY_LOAD));
-        for request in keep {
+        for request in pending.into_iter().chain(closed.into_iter().take(HISTORY_LOAD)) {
             requests.insert(request.id.clone(), watch::channel(request).0);
         }
         drop(requests);
@@ -106,6 +134,7 @@ impl Store {
             agent: None,
             title: None,
             ask: None,
+            expires_in_s: None,
             silent: false,
         };
         self.insert(input, Kind::Agent, Some(std::sync::Arc::new(approval)))
@@ -134,6 +163,9 @@ impl Store {
             push_error: None,
             seen_at: None,
             session_at: None,
+            expires_in_s: input.expires_in_s.map(|s| s.clamp(*LIFETIME_S.start(), *LIFETIME_S.end())),
+            waited_at: None,
+            expired: false,
         };
         let (tx, _) = watch::channel(request.clone());
         self.lock().insert(request.id.clone(), tx);
@@ -207,6 +239,24 @@ impl Store {
             self.record(&current);
         }
         Some(current)
+    }
+
+    /// Closes every agent request whose time ran out, except those `live` says a phone is on.
+    pub fn expire_overdue(&self, now: u64, live: impl Fn(&str) -> bool) -> Vec<Request> {
+        let mut expired = Vec::new();
+        for tx in self.lock().values() {
+            let due = |r: &Request| r.kind == Kind::Agent && overdue(r, now) && !live(&r.id);
+            if tx.send_if_modified(|r| due(r).then(|| expire(r, now)).is_some()) {
+                expired.push(tx.borrow().clone());
+            }
+        }
+        for request in &expired {
+            self.record(request);
+        }
+        if !expired.is_empty() {
+            self.revision.send_modify(|n| *n += 1);
+        }
+        expired
     }
 
     /// Changes a request in place (delivery fields); `f` says whether that's worth a journal line.
@@ -314,7 +364,7 @@ mod tests {
     }
 
     fn input() -> CreateRequest {
-        CreateRequest { login: false, reason: "GitHub sign-in".into(), app: None, title: None, agent: None, ask: None, silent: false }
+        CreateRequest { login: false, reason: "GitHub sign-in".into(), app: None, title: None, agent: None, ask: None, expires_in_s: None, silent: false }
     }
 
     #[test]
@@ -360,7 +410,7 @@ mod tests {
     }
 
     fn input_with(reason: &str) -> CreateRequest {
-        CreateRequest { login: false, reason: reason.into(), app: None, title: None, agent: None, ask: None, silent: true }
+        CreateRequest { login: false, reason: reason.into(), app: None, title: None, agent: None, ask: None, expires_in_s: None, silent: true }
     }
 
     #[test]
@@ -376,17 +426,65 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    const HOUR: u64 = 60 * 60 * 1000;
+
     #[test]
-    fn a_restart_keeps_pending_requests_for_three_days() {
+    fn a_request_runs_out_half_a_day_after_the_agent_last_waited() {
+        let store = Store::default();
+        let request = store.create(input(), Kind::Agent);
+        let asked = request.created_at;
+        assert!(store.expire_overdue(asked + 12 * HOUR - 1, |_| false).is_empty());
+        store.update(&request.id, |r| mark_waited(r, asked + 5 * HOUR));
+        assert!(store.expire_overdue(asked + 16 * HOUR, |_| false).is_empty(), "the wait renewed it");
+
+        let changes = *store.watch_changes().borrow();
+        let expired = store.expire_overdue(asked + 17 * HOUR, |_| false);
+        assert_eq!(expired.len(), 1);
+        assert_eq!((expired[0].status, expired[0].expired), (Status::Cancelled, true));
+        assert_eq!(*store.watch_changes().borrow(), changes + 1, "phones hear about it");
+        assert!(store.list(false).is_empty());
+        assert!(store.expire_overdue(asked + 18 * HOUR, |_| false).is_empty(), "only once");
+    }
+
+    #[test]
+    fn a_time_the_agent_chose_is_not_renewed_by_waiting() {
+        let store = Store::default();
+        let request = store.create(CreateRequest { expires_in_s: Some(900), ..input() }, Kind::Agent);
+        let asked = request.created_at;
+        store.update(&request.id, |r| mark_waited(r, asked + 800_000));
+        assert!(store.expire_overdue(asked + 899_999, |_| false).is_empty());
+        assert_eq!(store.expire_overdue(asked + 900_000, |_| false).len(), 1);
+        let long = store.create(CreateRequest { expires_in_s: Some(u64::MAX), ..input() }, Kind::Agent);
+        assert_eq!(long.expires_at(), long.created_at + 72 * HOUR, "at most three days");
+    }
+
+    #[test]
+    fn a_request_the_human_is_on_does_not_run_out() {
+        let store = Store::default();
+        let request = store.create(input(), Kind::Agent);
+        let due = request.expires_at();
+        assert!(store.expire_overdue(due, |id| id == request.id).is_empty(), "live on a phone");
+        store.update(&request.id, |r| mark_session(r, due - 60_000));
+        assert!(store.expire_overdue(due, |_| false).is_empty(), "opened a minute ago, maybe fetching a code");
+        assert_eq!(store.expire_overdue(due + 10 * 60_000, |_| false).len(), 1);
+        store.create(input(), Kind::Remote);
+        assert!(store.expire_overdue(due + 100 * HOUR, |_| false).is_empty(), "remote sessions have their own end");
+    }
+
+    #[test]
+    fn a_restart_keeps_open_requests_and_closes_the_ones_that_ran_out() {
         let path = std::env::temp_dir().join(format!("shedbell-store-age-{}.jsonl", now_ms()));
         let line = |id: &str, hours: u64| {
-            let created = now_ms() - hours * 60 * 60 * 1000;
+            let created = now_ms() - hours * HOUR;
             format!(r#"{{"id":"{id}","status":"pending","reason":"Sign in","app":null,"title":null,"agent":null,"created_at":{created},"updated_at":{created},"note":null}}"#)
         };
-        std::fs::write(&path, format!("{}\n{}\n", line("r_weekend", 71), line("r_stale", 73))).unwrap();
+        std::fs::write(&path, format!("{}\n{}\n", line("r_evening", 11), line("r_stale", 73))).unwrap();
         let store = Store::with_history(path.clone());
-        assert!(store.get("r_weekend").is_some());
-        assert!(store.get("r_stale").is_none());
+        assert_eq!(store.get("r_evening").map(|r| r.status), Some(Status::Pending));
+        let stale = store.get("r_stale").unwrap();
+        assert_eq!((stale.status, stale.expired), (Status::Cancelled, true));
+        assert_eq!(stale.updated_at, stale.created_at + 12 * HOUR, "closed when it ran out, not now");
+        assert!(Store::with_history(path.clone()).get("r_stale").unwrap().expired, "and journaled as closed");
         let _ = std::fs::remove_file(path);
     }
 

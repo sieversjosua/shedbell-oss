@@ -420,6 +420,7 @@ final class SessionController: ObservableObject {
         case _ where latest.isRemote: takenOver ? "Opened on another device." : "This remote session has ended."
         case .resolved: "This request was already marked as done."
         case .declined: "This request was already declined."
+        case .cancelled where latest.expired: "This request has expired. The agent asks again if it still needs you."
         case .cancelled: "The agent no longer needs help with this."
         }
         guard let message, !isFinished else { return }

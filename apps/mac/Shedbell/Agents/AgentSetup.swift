@@ -16,6 +16,7 @@ enum AgentRule {
     - No MCP tool in this session? Use the CLI: `/Applications/Shedbell.app/Contents/Helpers/shedbell request "<reason>" --app "Google Chrome" --title "<part of the window title>" --wait 600`. It prints the result as JSON.
     - Set `ask` only when the flow will visibly show a code that must come back to you. An answer can also be a note from the human, not a code.
     - When it returns `resolved`, check that the step really finished before continuing. `declined` means stop that path and report. Never put secrets into the reason.
+    - Withdraw a request you no longer need (solved another way, the login timed out, your task is over) with `cancel_human_request`, or `/Applications/Shedbell.app/Contents/Helpers/shedbell cancel <id>`; otherwise it stays on the human's phone. For a code that is only valid for a while, set `expires_minutes` (`--expires`).
     - Run sign-in CLIs in the GUI session (Terminal), not over SSH: over SSH the login keychain is locked and tokens don't persist.
     """
 

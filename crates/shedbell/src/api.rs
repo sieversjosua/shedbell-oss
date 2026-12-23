@@ -27,6 +27,7 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 /// A remote session with no phone connected for this long is cancelled.
 const REMOTE_IDLE_MS: u64 = 2 * 60 * 1000;
 const REMOTE_SWEEP: Duration = Duration::from_secs(15);
+const EXPIRY_SWEEP: Duration = Duration::from_secs(20);
 
 pub struct App {
     pub store: Store,
@@ -260,6 +261,7 @@ struct WaitQuery {
 
 async fn wait(State(app): Shared, Path(id): Path<String>, Query(q): Query<WaitQuery>) -> ApiResult<Request> {
     let mut rx = app.store.subscribe(&id).ok_or(not_found())?;
+    app.store.update(&id, |r| store::mark_waited(r, now_ms()));
     let timeout = Duration::from_secs(q.timeout_s.unwrap_or(300)).min(MAX_WAIT);
     let _ = tokio::time::timeout(timeout, rx.wait_for(|r| r.status != Status::Pending)).await;
     let current = rx.borrow().clone();
@@ -316,6 +318,7 @@ async fn remote(State(app): Shared, body: Option<Json<RemoteStart>>) -> Json<Req
         title: start.title,
         agent: start.device,
         ask: None,
+        expires_in_s: None,
         silent: true,
     };
     let request = app.store.create(input, Kind::Remote);
@@ -345,6 +348,22 @@ pub async fn sweep_remote(app: Arc<App>) {
                 let note = Some("No phone connected for 2 minutes".to_string());
                 let _ = close(&app, &request.id, Status::Cancelled, Finish { note, answer: None });
             }
+        }
+    }
+}
+
+/// Agents finish, crash or solve it another way without withdrawing their request. Left alone those
+/// pile up on the phone and keep the display awake, so each ends by itself (`Request::expires_at`).
+pub async fn sweep_expired(app: Arc<App>) {
+    let mut tick = tokio::time::interval(EXPIRY_SWEEP);
+    loop {
+        tick.tick().await;
+        let expired = app.store.expire_overdue(now_ms(), |id| app.sessions.is_live_for(id));
+        for request in &expired {
+            println!("[api] {} expired", request.id);
+        }
+        if !expired.is_empty() {
+            app.awake.set(!app.store.list(false).is_empty());
         }
     }
 }

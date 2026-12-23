@@ -119,6 +119,15 @@ final class InboxModel: ObservableObject {
         sources.first { $0.requests.contains { $0.id == requestID } }?.shed.id
     }
 
+    /// Whether the shed presses any key. Shedbell for Mac 0.2.0 only knows a few (no ⌘R, no ⌘Space)
+    /// and drops the rest silently; it also answers the inbox without a revision.
+    func takesAnyKey(shedID: String) -> Bool {
+        guard let source = sources.first(where: { $0.shed.id == shedID }), source.loaded, source.failure == nil else {
+            return true
+        }
+        return source.revision != nil
+    }
+
     // MARK: - Refreshing
 
     private func refresh(_ source: Source, after revision: UInt64? = nil) async {

@@ -237,6 +237,8 @@ struct DemoPage: Equatable, Sendable {
             scroll(by: key == .up ? -40 : 40)
         case .escape:
             focus = nil
+        case .reload:
+            return activate(.startOver)
         case .selectAll:
             if focusedField != nil {
                 fieldSelected = true

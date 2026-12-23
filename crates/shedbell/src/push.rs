@@ -400,6 +400,9 @@ mod tests {
             push_error: None,
             seen_at: None,
             session_at: None,
+            expires_in_s: None,
+            waited_at: None,
+            expired: false,
         }
     }
 

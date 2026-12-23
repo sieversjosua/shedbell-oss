@@ -53,6 +53,15 @@ final class DemoPageTests: XCTestCase {
         XCTAssertEqual(page.email, "x", "typing replaces a selection")
     }
 
+    func testReloadStartsThePageOver() throws {
+        var page = DemoPage(scenario: .deviceCode(code: "K7QM-4TXD"))
+        try click(.deny, on: &page)
+        XCTAssertEqual(page.step, .cancelled)
+        XCTAssertNil(page.handle(.key(.reload)))
+        XCTAssertEqual(page.step, .confirm)
+        XCTAssertEqual(InputEvent.key(.reload).json, #"{"t":"key","k":"r","mods":["cmd"]}"#)
+    }
+
     func testPasswordFieldDoesNotCopy() throws {
         var page = DemoPage(scenario: .signIn)
         try click(.passwordField, on: &page)

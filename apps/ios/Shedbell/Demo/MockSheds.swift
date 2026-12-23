@@ -58,6 +58,11 @@ enum MockSheds {
                     app: "Xcode", agent: "Codex \u{00B7} ios-app",
                     createdAt: now.addingTimeInterval(-9_000), updatedAt: now.addingTimeInterval(-8_700),
                     note: "Needs an admin password"),
+                HelpRequest(
+                    id: "r_mbp_expired", status: .cancelled, reason: "Confirm the Nimbus CLI login",
+                    app: "Safari", agent: "Codex \u{00B7} infra",
+                    createdAt: now.addingTimeInterval(-10_800), updatedAt: now.addingTimeInterval(-9_900),
+                    note: "Expired: nobody got to it in time", expired: true),
             ]
         default:
             return nil

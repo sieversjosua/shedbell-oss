@@ -38,7 +38,10 @@ Select an iPhone simulator, run the Shedbell scheme and tap **Try the Demo**.
 Open Safari before running the example. Choose Done or Can't Fix on the phone and check the
 JSON result in the terminal. To connect an agent, use the Mac setup window or configure a
 stdio MCP server with the same helper and the single argument `mcp`. The available tools are
-`request_human`, `wait_for_human` and `cancel_human_request`.
+`request_human`, `wait_for_human`, `cancel_human_request` and `list_human_requests`.
+
+A request stays on the iPhone until you answer it or the agent withdraws it (`shedbell cancel ID`, see
+`shedbell list`). It ends by itself 12 hours after the agent last waited for it, or after `--expires MINUTES`.
 
 ## Approve a browser login with 1Password
 

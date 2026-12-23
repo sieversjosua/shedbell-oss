@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
-use crate::protocol::{Request, Status, now_ms};
+use crate::protocol::{LIFETIME_S, Request, Status, now_ms};
 
 const DEFAULT_WAIT: u64 = 300;
 const MAX_WAIT: u64 = 600;
@@ -23,12 +23,21 @@ and `title` so they land on it. Waits until they are done, decline, or the wait 
 Most sign-ins finish on their own (browser redirect, localhost callback): don't set `ask` for those. \
 When this returns, check the result yourself (e.g. the CLI's auth status) and whether the process you were \
 unblocking is still running and waiting: login commands often time out or exit while the human works. \
-Run CLIs that save credentials to the macOS keychain in the GUI session, not over SSH.";
+Run CLIs that save credentials to the macOS keychain in the GUI session, not over SSH. \
+A request stays on their phone until they answer, even after this returns: once you no longer need it (solved \
+another way, the process gave up, your task is over), withdraw it with cancel_human_request.";
 
 const ASK_HELP: &str = "Only set this when the flow will visibly show a code or value on screen that you must type \
 back into your process, e.g. \"Paste the code shown after you approve (leave empty if no code appears)\". \
 Say what the human should do if nothing is shown. The human gets a text field (and can pull in text they copied \
 on this machine); the answer is free text from a person, so it may be a note rather than a code.";
+
+/// Requests this server's agent made, so it can be reminded of the ones it left open.
+static MINE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn mine() -> Vec<String> {
+    MINE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
 
 pub async fn serve() {
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
@@ -70,7 +79,8 @@ async fn handle(client: &reqwest::Client, method: &str, params: Value) -> Result
             let outcome = match name {
                 "request_human" => request_human(client, args).await,
                 "wait_for_human" => wait_for_human(client, args).await,
-                "cancel_human_request" => cancel(client, args).await,
+                "cancel_human_request" => cancel(client, args["id"].as_str().ok_or("id is required")?).await,
+                "list_human_requests" => open_requests(client).await.map(|open| list_text(&open, &mine(), now_ms())),
                 other => Err(format!("unknown tool {other}")),
             };
             Ok(match outcome {
@@ -101,6 +111,8 @@ fn tools() -> Value {
                     "app": {"type": "string", "description": app_help},
                     "title": {"type": "string", "description": "Part of the window title, e.g. \"Sign in to GitHub\"."},
                     "ask": {"type": "string", "description": ASK_HELP},
+                    "expires_minutes": {"type": "integer", "minimum": LIFETIME_S.start() / 60, "maximum": LIFETIME_S.end() / 60,
+                        "description": "Withdraw it by itself after this many minutes. Set it when the step stops being useful, e.g. 15 for a device code that is valid for 15 minutes. By default it ends 12 hours after you last waited for it."},
                     "login": {"type": "boolean", "description": "Set for a browser sign-in. Lets the human choose Mac autofill before selecting a field. Never include credentials."},
                     "wait_seconds": wait,
                 },
@@ -118,8 +130,13 @@ fn tools() -> Value {
         },
         {
             "name": "cancel_human_request",
-            "description": "Withdraw a pending request, e.g. because the blocker went away.",
+            "description": "Withdraw a pending request: the blocker went away, you solved it another way, or your task is over. It leaves the human's phone, so they don't work on something nobody needs.",
             "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+        },
+        {
+            "name": "list_human_requests",
+            "description": "Requests still open on this machine, with ids and age, including ones from earlier sessions. Use it to find your own that are no longer needed and withdraw them. Leave other agents' requests alone.",
+            "inputSchema": {"type": "object", "properties": {}},
         },
     ])
 }
@@ -131,6 +148,7 @@ async fn request_human(client: &reqwest::Client, args: &Value) -> Result<String,
         "title": args["title"],
         "ask": args["ask"],
         "login": args["login"].as_bool().unwrap_or(false),
+        "expires_in_s": args["expires_minutes"].as_u64().map(|m| m.saturating_mul(60)),
         "agent": std::env::var("SHEDBELL_AGENT").ok(),
     });
     let created: Request = client
@@ -142,7 +160,59 @@ async fn request_human(client: &reqwest::Client, args: &Value) -> Result<String,
         .json()
         .await
         .map_err(|e| e.to_string())?;
-    wait(client, &created.id, args).await
+    let earlier = mine();
+    MINE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(created.id.clone());
+    let mut text = wait(client, &created.id, args).await?;
+    if !earlier.is_empty()
+        && let Ok(open) = open_requests(client).await
+        && let Some(reminder) = reminder(&open, &earlier, now_ms())
+    {
+        text.push_str(&reminder);
+    }
+    Ok(text)
+}
+
+/// Pending agent requests on this machine, newest first.
+pub async fn open_requests(client: &reqwest::Client) -> Result<Vec<Request>, String> {
+    let response = client.get(format!("{}/v1/requests", daemon())).send().await.map_err(daemon_down)?;
+    response.json().await.map_err(|e| e.to_string())
+}
+
+/// "r_1 · asked 3 h ago · GitHub sign-in"
+pub fn request_line(request: &Request, now: u64) -> String {
+    let minutes = now.saturating_sub(request.created_at) / 60_000;
+    let age = match minutes {
+        0 => "just now".to_string(),
+        1..60 => format!("{minutes} min ago"),
+        60..2880 => format!("{} h ago", minutes / 60),
+        _ => format!("{} days ago", minutes / 1440),
+    };
+    let agent = request.agent.as_deref().map(|a| format!(" · {a}")).unwrap_or_default();
+    format!("{} · asked {age}{agent} · {}", request.id, request.reason)
+}
+
+fn list_text(open: &[Request], mine: &[String], now: u64) -> String {
+    if open.is_empty() {
+        return "No open requests on this machine.".into();
+    }
+    let lines: Vec<String> = open
+        .iter()
+        .map(|r| format!("- {}{}", request_line(r, now), if mine.contains(&r.id) { " (from this session)" } else { "" }))
+        .collect();
+    format!("Open requests on this machine:\n{}\nWithdraw yours that are no longer needed with cancel_human_request.", lines.join("\n"))
+}
+
+/// What the agent left open before this request, so it cleans up instead of the human.
+fn reminder(open: &[Request], earlier: &[String], now: u64) -> Option<String> {
+    let left: Vec<String> =
+        open.iter().filter(|r| earlier.contains(&r.id)).map(|r| format!("- {}", request_line(r, now))).collect();
+    (!left.is_empty()).then(|| {
+        format!(
+            "\nYou also have earlier requests open on the human's phone. Withdraw each one you no longer need with \
+             cancel_human_request:\n{}",
+            left.join("\n")
+        )
+    })
 }
 
 async fn wait_for_human(client: &reqwest::Client, args: &Value) -> Result<String, String> {
@@ -311,6 +381,9 @@ async fn wait(client: &reqwest::Client, id: &str, args: &Value) -> Result<String
     Ok(match request.status {
         Status::Resolved => format!("The human handled it (request {id}). Continue.{note}"),
         Status::Declined => format!("The human could not or would not do it (request {id}).{note}"),
+        Status::Cancelled if request.expired => format!(
+            "Request {id} expired: the human didn't get to it in time. Ask again only if you still need it."
+        ),
         Status::Cancelled => format!("Request {id} was cancelled."),
         Status::Pending => {
             let status = fetch_status(client).await;
@@ -352,14 +425,20 @@ async fn wait_until(
     }
 }
 
-async fn cancel(client: &reqwest::Client, args: &Value) -> Result<String, String> {
-    let id = args["id"].as_str().ok_or("id is required")?;
-    client
-        .post(format!("{}/v1/requests/{id}/cancel", daemon()))
-        .send()
-        .await
-        .map_err(daemon_down)?;
-    Ok(format!("Request {id} cancelled."))
+/// Withdraws a request and says what became of it: the human may have been faster.
+pub async fn cancel(client: &reqwest::Client, id: &str) -> Result<String, String> {
+    let response =
+        client.post(format!("{}/v1/requests/{id}/cancel", daemon())).send().await.map_err(daemon_down)?;
+    if !response.status().is_success() {
+        return Err(format!("Request {id}: {}", response.text().await.unwrap_or_default()));
+    }
+    let request: Request = response.json().await.map_err(|e| e.to_string())?;
+    Ok(match request.status {
+        Status::Resolved => format!("Request {id} was not withdrawn: the human had already handled it."),
+        Status::Declined => format!("Request {id} was not withdrawn: the human had already declined it."),
+        _ if request.expired => format!("Request {id} had already expired."),
+        _ => format!("Request {id} withdrawn."),
+    })
 }
 
 fn daemon_down(e: reqwest::Error) -> String {
@@ -423,6 +502,23 @@ mod tests {
         assert!(matches!(warning_from(&status(false, lan(false, Some(now - MIN))), now), Some(Warning::Unreachable(_))), "lan=0");
         let broken = json!({"enabled": true, "last_contact_at": now - MIN, "error": "cannot listen on port 8642"});
         assert!(matches!(warning_from(&status(false, broken), now), Some(Warning::Unreachable(_))));
+    }
+
+    #[test]
+    fn agents_are_reminded_of_their_own_open_requests_only() {
+        let (mut first, other) = (pending(), pending());
+        first.id = "r_first".into();
+        first.agent = Some("Claude Code".into());
+        let now = first.created_at + 3 * 60 * MIN;
+        let open = [other, first];
+        let earlier = ["r_first".to_string(), "r_handled".to_string()];
+        let text = reminder(&open, &earlier, now).unwrap();
+        assert!(text.ends_with(":\n- r_first · asked 3 h ago · Claude Code · GitHub sign-in"), "{text}");
+        assert_eq!(reminder(&open, &["r_handled".into()], now), None);
+
+        let list = list_text(&open, &earlier, now);
+        assert_eq!(list.matches("(from this session)").count(), 1, "{list}");
+        assert_eq!(list_text(&[], &earlier, now), "No open requests on this machine.");
     }
 
     #[test]

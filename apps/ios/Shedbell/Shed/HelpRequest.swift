@@ -30,6 +30,8 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
     /// The agent wants a short answer, e.g. "the code shown after signing in".
     let ask: String?
     let answer: String?
+    /// Cancelled because its time ran out, not because the agent withdrew it.
+    let expired: Bool
 
     var isRemote: Bool { kind == .remote }
 
@@ -40,7 +42,7 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, status, reason, app, title, agent, note, ask, answer
+        case id, kind, status, reason, app, title, agent, note, ask, answer, expired
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
@@ -48,7 +50,7 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
     init(
         id: String, kind: Kind = .agent, status: Status, reason: String, app: String? = nil, title: String? = nil,
         agent: String? = nil, createdAt: Date? = nil, updatedAt: Date? = nil, note: String? = nil,
-        ask: String? = nil, answer: String? = nil
+        ask: String? = nil, answer: String? = nil, expired: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -62,6 +64,7 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
         self.note = note
         self.ask = ask
         self.answer = answer
+        self.expired = expired
     }
 
     init(from decoder: Decoder) throws {
@@ -76,6 +79,7 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
         note = try c.decodeIfPresent(String.self, forKey: .note)
         ask = try c.decodeIfPresent(String.self, forKey: .ask)
         answer = try c.decodeIfPresent(String.self, forKey: .answer)
+        expired = (try? c.decodeIfPresent(Bool.self, forKey: .expired)) ?? false
         createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt)
             .map { Date(timeIntervalSince1970: $0 / 1000) }
         updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
