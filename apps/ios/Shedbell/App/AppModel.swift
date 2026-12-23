@@ -90,7 +90,14 @@ enum IncomingPairing: Identifiable, Equatable {
 /// App-wide state: the paired sheds, the open session, push registration, the inbox, and demo mode.
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var activeSession: SessionRoute?
+    @Published var activeSession: SessionRoute? {
+        didSet { if let opening, activeSession?.id != opening.requestID { dropOpening() } }
+    }
+    /// The human tapped a notification, not something in the inbox: the session is just there,
+    /// without sliding in over a list they didn't ask for.
+    private(set) var opensDirectly = false
+    /// Already connecting while its screen is still on the way; `SessionView` takes it over.
+    private var opening: SessionController?
     /// Set while the demo runs; it then replaces the paired sheds everywhere.
     @Published private(set) var demo: DemoShed?
     @Published var incomingPairing: IncomingPairing?
@@ -221,6 +228,7 @@ final class AppModel: ObservableObject {
     func openSession(requestID: String) {
         guard activeSession?.id != requestID else { return }
         let sheds = self.sheds
+        opensDirectly = true
         if let shedID = inbox.shedID(for: requestID), let shed = sheds.first(where: { $0.id == shedID }) {
             open(SessionRoute(id: requestID, shed: shed))
         } else if sheds.count == 1, let shed = sheds.first {
@@ -228,6 +236,11 @@ final class AppModel: ObservableObject {
             open(SessionRoute(id: requestID, shed: shed))
         } else if !sheds.isEmpty {
             locate(requestID, on: sheds)
+        }
+        // Long enough for the app to come up from a cold start.
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            opensDirectly = false
         }
     }
 
@@ -267,7 +280,31 @@ final class AppModel: ObservableObject {
     private func open(_ route: SessionRoute) {
         locating?.cancel()
         locating = nil
+        // Not over another session: the shed would end that one while it is still on screen.
+        if activeSession == nil { connectEarly(route) }
         activeSession = route
+    }
+
+    private func connectEarly(_ route: SessionRoute) {
+        guard let shed = route.shed, !ApprovalView.shows(route.id) else { return }
+        dropOpening()
+        let session = SessionController(route: route, shed: shed)
+        session.startEarly()
+        opening = session
+    }
+
+    private func dropOpening() {
+        opening?.stop()
+        opening = nil
+    }
+
+    /// The session for a screen that appears: the one already connecting, or a new one.
+    func session(for route: SessionRoute, shed: any ShedService) -> SessionController {
+        guard let opening, opening.key == RequestKey(shed: shed.id, request: route.id) else {
+            return SessionController(route: route, shed: shed)
+        }
+        self.opening = nil
+        return opening
     }
 
     private func locate(_ requestID: String, on sheds: [any ShedService]) {
@@ -279,7 +316,9 @@ final class AppModel: ObservableObject {
             self.locating = nil
             switch outcome {
             case .found(let shed, let request):
-                self.activeSession = SessionRoute(id: requestID, shed: shed, request: request)
+                let route = SessionRoute(id: requestID, shed: shed, request: request)
+                self.connectEarly(route)
+                self.activeSession = route
             case .missing(let unanswered, let errors):
                 let (title, message) = await Self.describeMissing(asked: sheds, unanswered: unanswered, errors: errors)
                 guard !Task.isCancelled, self.activeSession?.id == requestID else { return }

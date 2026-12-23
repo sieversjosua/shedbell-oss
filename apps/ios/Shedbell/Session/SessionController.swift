@@ -52,6 +52,7 @@ final class SessionController: ObservableObject {
     let shed: any ShedService
     /// Set when launched with `-diagnostics YES` (benchmarks).
     private(set) var diagnostics: Diagnostics?
+    private var journal: SessionJournal?
     private var transport: SessionTransport?
     private var connectTask: Task<Void, Never>?
     /// Bumped per connection attempt; events from older attempts are ignored.
@@ -60,6 +61,8 @@ final class SessionController: ObservableObject {
     private var openedAt = ContinuousClock.now
     private var started = false
     private var viewport: Viewport?
+    /// Connecting with the last session's canvas; this one's isn't laid out yet.
+    private var viewportIsGuess = false
     /// Drops reconnect on their own; the Reconnect card only shows once these have all failed.
     private var retries = RetryBudget()
     private var retryTask: Task<Void, Never>?
@@ -87,7 +90,17 @@ final class SessionController: ObservableObject {
 
     // MARK: - Lifecycle
 
+    /// Connects before the session's screen is there, if this display has shown one before: its
+    /// canvas is then the same size. `start` follows once the canvas is laid out.
+    func startEarly() {
+        guard !started, let viewport = CanvasMemory.viewport else { return }
+        self.viewport = viewport
+        viewportIsGuess = true
+        begin()
+    }
+
     func start(viewport: CGSize = .zero, displayScale: CGFloat = 3) {
+        let guess = self.viewport
         // Keep the latest canvas size for reconnects without interrupting live input. A short
         // screen needs room for browser chrome and the actions below the password field.
         if viewport.width > 0, viewport.height > 0 {
@@ -95,8 +108,19 @@ final class SessionController: ObservableObject {
             self.viewport = Viewport(
                 size: CGSize(width: (viewport.width * scale).rounded(), height: (viewport.height * scale).rounded()),
                 density: displayScale / scale)
+            CanvasMemory.viewport = self.viewport
         }
-        guard !started else { return }
+        let wrongGuess = viewportIsGuess && self.viewport != guess
+        viewportIsGuess = false
+        guard !started else {
+            // The shed shaped its window to another canvas: again, while nobody uses it yet.
+            if wrongGuess { connect() }
+            return
+        }
+        begin()
+    }
+
+    private func begin() {
         started = true
         #if DEBUG
         if startMock() { return }
@@ -123,15 +147,24 @@ final class SessionController: ObservableObject {
         teardown()
         generation += 1
         let attempt = generation
+        if journal == nil { journal = SessionJournal(shed: shed, requestID: requestID) }
         openedAt = .now
+        log.info("opening \(ProcessInfo.processInfo.sinceLaunch.milliseconds) ms after the app started")
         phase = .connecting
         if !keepingVideo { hasVideo = false }
         let playout = PlayoutBuffer()
         self.playout = playout
         let transport = shed.makeTransport(requestID: requestID, viewport: viewport)
         self.transport = transport
+        let onEvent: @Sendable (StreamEvent) -> Void = { [weak self] event in
+            // Called on the receive thread: hop to main, in order.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.handle(event, attempt: attempt) }
+            }
+        }
+        transport.prepare(playout: playout, onEvent: onEvent)
         connectTask = Task { [weak self] in
-            await self?.runConnect(attempt: attempt, transport: transport, playout: playout)
+            await self?.runConnect(attempt: attempt) { try await transport.open(playout: playout, onEvent: onEvent) }
         }
     }
 
@@ -141,6 +174,7 @@ final class SessionController: ObservableObject {
         generation += 1
         transport?.send(.bye)
         teardown()
+        finishJournal()
         if case .ended = phase { return }
         phase = .closed
     }
@@ -153,6 +187,7 @@ final class SessionController: ObservableObject {
             loginFill.leave()
             generation += 1
             teardown()
+            finishJournal()
             phase = .disconnected("Paused while Shedbell was in the background.")
         case .active:
             guard case .disconnected = phase, !takenOver else { return }
@@ -171,13 +206,47 @@ final class SessionController: ObservableObject {
         if phase == .connecting { phase = .live }
     }
 
+    /// The canvas of the last session on this display (an iPhone Duo has two, and either can be
+    /// sideways), to connect before the next one is laid out.
+    private enum CanvasMemory {
+        private static var key: String {
+            let screen = UIScreen.main.bounds.size
+            return "canvas-\(Int(screen.width))x\(Int(screen.height))"
+        }
+
+        static func forget() { UserDefaults.standard.removeObject(forKey: key) }
+
+        static var viewport: Viewport? {
+            get {
+                guard let saved = UserDefaults.standard.array(forKey: key) as? [Double], saved.count == 3 else { return nil }
+                return Viewport(size: CGSize(width: saved[0], height: saved[1]), density: saved[2])
+            }
+            set {
+                guard let newValue, newValue != viewport else { return }
+                UserDefaults.standard.set([newValue.size.width, newValue.size.height, newValue.density].map(Double.init), forKey: key)
+            }
+        }
+    }
+
+    #if DEBUG
+    static func forgetCanvas() { CanvasMemory.forget() }
+    #endif
+
     private func logOpening(_ step: String) {
-        log.info("\(step, privacy: .public) after \((ContinuousClock.now - self.openedAt).milliseconds) ms")
+        let ms = (ContinuousClock.now - openedAt).milliseconds
+        log.info("\(step, privacy: .public) after \(ms) ms")
+        journal?.step(step, after: ms)
+    }
+
+    private func finishJournal() {
+        journal?.finish()
+        journal = nil
     }
 
     /// The connection dropped or couldn't be set up: try again quietly, a few times, before
     /// asking the human.
     private func connectionLost(_ message: String) {
+        journal?.lost(message)
         teardown()
         if case .ended = phase { return }
         guard let delay = retries.nextDelay() else {
@@ -319,15 +388,9 @@ final class SessionController: ObservableObject {
 
     // MARK: - Connection
 
-    private func runConnect(attempt: Int, transport: SessionTransport, playout: PlayoutBuffer) async {
-        let onEvent: @Sendable (StreamEvent) -> Void = { [weak self] event in
-            // Called on the receive thread: hop to main, in order.
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.handle(event, attempt: attempt) }
-            }
-        }
+    private func runConnect(attempt: Int, open: @MainActor () async throws -> Void) async {
         do {
-            try await transport.open(playout: playout, onEvent: onEvent)
+            try await open()
         } catch is CancellationError {
         } catch ShedError.notFound {
             guard attempt == generation else { return }
@@ -362,6 +425,7 @@ final class SessionController: ObservableObject {
             phase = .live
         case .quiet(let quiet):
             isQuiet = quiet
+            journal?.quiet(quiet)
         case .inputReady:
             break
         case .clipboard(let length):
@@ -400,6 +464,7 @@ final class SessionController: ObservableObject {
 
     private func teardown() {
         isQuiet = false
+        if let playout { journal?.answered(playout.takeAnswers()) }
         copyIntent = nil
         copyCheck?.cancel()
         copyCheck = nil

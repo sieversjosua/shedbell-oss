@@ -11,6 +11,8 @@ struct DecodedFrame {
     var keyframe = false
     /// Local wall clock (ms) when decoding finished.
     let decodedMs: Double
+    /// Its size on the way here: a picture that only got sharper, or none at all, is a small one.
+    var bytes = 0
 }
 
 enum WallClock {
@@ -49,6 +51,12 @@ final class PlayoutBuffer: @unchecked Sendable {
     private let steerMs = 200.0
     private let steeredDelay = 8.0
     private var firstFrameMs: Double?
+    /// The click or key whose answer isn't on screen yet.
+    private var askedMs: Double?
+    private var answers: [Double] = []
+    /// Smaller frames aren't answers but keep-alives, a blinking caret, or finer detail.
+    private let answerBytes = 600
+    private let answerWithinMs = 3_000.0
 
     private let baseWindowMs = 10_000.0
     private let jitterWindowMs = 2_000.0
@@ -98,7 +106,18 @@ final class PlayoutBuffer: @unchecked Sendable {
     /// The human clicked or typed and waits for the answer: show frames as they come for a moment.
     /// Smoothing is for motion, and it would add its whole delay to every click and letter.
     func hurry(at now: Double = WallClock.nowMs()) {
-        lock.withLock { hurriedUntil = now + hurryMs }
+        lock.withLock {
+            hurriedUntil = now + hurryMs
+            if askedMs.map({ now - $0 > answerWithinMs }) ?? true { askedMs = now }
+        }
+    }
+
+    /// How long the answers since the last call took (ms), from the click or key to the picture.
+    func takeAnswers() -> [Double] {
+        lock.withLock {
+            defer { answers = [] }
+            return answers
+        }
     }
 
     /// The picture follows the human's finger: trailing it is worse than a little unevenness.
@@ -113,6 +132,10 @@ final class PlayoutBuffer: @unchecked Sendable {
             var due: DecodedFrame?
             while let first = queue.first, first.rtpMs + base + delay <= deadlineMs {
                 due = queue.removeFirst()
+                if let asked = askedMs, first.bytes >= answerBytes, first.receivedMs > asked {
+                    if deadlineMs - asked <= answerWithinMs { answers.append(deadlineMs - asked) }
+                    askedMs = nil
+                }
             }
             return due
         }

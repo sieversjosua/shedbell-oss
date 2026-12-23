@@ -2,6 +2,8 @@ import SwiftUI
 
 /// A broker request never opens a video session, keyboard, clipboard or delayed Done action.
 struct ApprovalView: View {
+    static func shows(_ requestID: String) -> Bool { requestID.hasPrefix("r_op") }
+
     let requestID: String
     let shed: any ShedService
     @EnvironmentObject private var model: AppModel

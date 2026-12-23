@@ -373,6 +373,12 @@ silence:
   "tailnet": "working"|"slow"|"stuck"|"off"}` from the app when it reached the shed only after retrying or
   over the LAN. Logged (`[reach] …`) and kept as `phone.last_trouble` (`{request_id, at, waited_ms, via,
   tailnet}`, unknown values `null`) in `/v1/status` for the Mac app.
+- After each session the app reports how it ran, in the same way: `{"t": "session", "request", "at" (ms),
+  "seconds", "app" (build), "networks": ["wifi"|"cellular"|"other", …], "opening": {"connected", "picture"} (ms),
+  "answers", "answerMedian", "answerP95", "answerMax" (ms from a click or key to the first changed picture),
+  "quiet", "quietMs", "quietLongestMs" (spells without anything from the shed), "lost": [reason, …]}`. Times
+  and counts only, never what was shown or typed. Logged as `[view] <id> …`; a report that doesn't get
+  through is sent after the next session (the 20 newest are kept).
 
 The MCP `wait` result for a still-pending request explains the delivery state in one sentence, the first
 that applies (what the phone did beats what the push did): session active on this request → "the human is

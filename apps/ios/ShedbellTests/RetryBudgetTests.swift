@@ -59,6 +59,33 @@ final class SessionEndTests: XCTestCase {
         XCTAssertEqual(shed.viewports.last, Viewport(size: taller, density: 3))
     }
 
+    /// Connecting before the screen is laid out uses the last canvas; a different one starts over.
+    func testConnectsEarlyWithTheLastCanvas() {
+        let shed = FakeShed("a", requests: [pending("r_1", at: 1)])
+        let route = SessionRoute(id: "r_1", shed: shed)
+        let canvas = CGSize(width: 402, height: 705)
+        SessionController.forgetCanvas()
+        let first = SessionController(route: route, shed: shed)
+        first.startEarly()
+        XCTAssertEqual(shed.viewports, [], "no canvas seen yet")
+        first.start(viewport: canvas)
+        first.stop()
+
+        let second = SessionController(route: route, shed: shed)
+        second.startEarly()
+        second.start(viewport: canvas)
+        XCTAssertEqual(shed.viewports.map(\.size), [canvas, canvas], "once per session")
+        second.stop()
+
+        let third = SessionController(route: route, shed: shed)
+        third.startEarly()
+        let taller = CGSize(width: 402, height: 760)
+        third.start(viewport: taller)
+        third.start(viewport: canvas) // laid out again later: no reconnect
+        XCTAssertEqual(shed.viewports.map(\.size), [canvas, canvas, canvas, taller])
+        third.stop()
+    }
+
     func testReplacedSessionWaitsForTheHuman() async throws {
         let shed = FakeShed("a", requests: [pending("r_1", at: 1)])
         shed.stream([.connected, .ended(reason: "replaced")])

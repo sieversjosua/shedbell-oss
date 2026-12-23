@@ -57,11 +57,11 @@ struct InboxView: View {
         .fullScreenCover(item: $model.activeSession) { route in
             Group {
                 if let shed = route.shed {
-                    if route.id.hasPrefix("r_op") {
+                    if ApprovalView.shows(route.id) {
                         ApprovalView(requestID: route.id, shed: shed)
                             .id(RequestKey(shed: shed.id, request: route.id))
                     } else {
-                        SessionView(route: route, shed: shed)
+                        SessionView(session: model.session(for: route, shed: shed))
                     }
                 } else {
                     SessionLocatorView(route: route)
@@ -72,6 +72,7 @@ struct InboxView: View {
             .environmentObject(model)
             .environmentObject(inbox)
         }
+        .transaction { if model.opensDirectly { $0.disablesAnimations = true } }
         // iOS may suspend us before the undo window ends; don't leave the agent waiting.
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { model.commitFinish() }

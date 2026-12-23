@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-/// How long a browser takes to put a newly selected tab's title on its window.
+/// How long a browser may take to put a newly selected tab's title on its window.
 const TAB_SETTLE: Duration = Duration::from_millis(300);
 /// Window classes that are terminals (`org.omarchy.*` are terminal apps on Omarchy).
 const TERMINALS: [&str; 7] = ["foot", "kitty", "alacritty", "ghostty", "wezterm", "terminal", "org.omarchy."];
@@ -322,8 +322,15 @@ pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
         Choice::Hints { app, title, recent } => {
             if let Some(title) = title {
                 if select_matching_tab(&windows, app, title) {
-                    std::thread::sleep(TAB_SETTLE);
-                    windows = clients()?;
+                    let started = Instant::now();
+                    loop {
+                        std::thread::sleep(Duration::from_millis(10));
+                        windows = clients()?;
+                        let shown = windows.iter().any(|c| app_matches(c, app) && title_matches(c, Some(title)));
+                        if shown || started.elapsed() >= TAB_SETTLE {
+                            break;
+                        }
+                    }
                 }
             }
             let active = active_client();
@@ -403,6 +410,7 @@ fn lua_string(text: &str) -> String {
     quoted
 }
 
+#[derive(serde::Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Shaped {
     address: String,
     stable_id: String,
@@ -419,6 +427,8 @@ struct Shaped {
 
 /// The window currently in a phone's shape, and what it looked like before.
 static SHAPED: Mutex<Option<Shaped>> = Mutex::new(None);
+/// The same on disk, for a daemon that starts after one that crashed.
+const SHAPED_FILE: &str = "shaped-window.json";
 /// Live sessions (and sessions starting): a window goes back when the last one ends.
 static SESSIONS: AtomicUsize = AtomicUsize::new(0);
 static VIEWPORT: Mutex<Option<Viewport>> = Mutex::new(None);
@@ -434,6 +444,41 @@ struct Viewport {
 
 fn locked<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Changes which window is shaped, on disk too, and returns the one before.
+fn set_shaped(shaped: Option<Shaped>) -> Option<Shaped> {
+    let mut current = locked(&SHAPED);
+    let file = crate::push::config_dir().join(SHAPED_FILE);
+    let saved = match &shaped {
+        Some(shaped) => serde_json::to_vec(&(desktop(), shaped)).map_err(Into::into).and_then(|json| std::fs::write(&file, json)),
+        None if current.is_some() => std::fs::remove_file(&file),
+        None => Ok(()),
+    };
+    if let Err(e) = saved {
+        println!("[window] could not note the shaped window: {e}");
+    }
+    std::mem::replace(&mut *current, shaped)
+}
+
+/// Which run of Hyprland this is: another one gives the same addresses to other windows.
+fn desktop() -> String {
+    std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default()
+}
+
+/// At start: puts back what a daemon that crashed during a session left in a phone's shape.
+pub fn restore_after_crash() {
+    let left = std::fs::read(crate::push::config_dir().join(SHAPED_FILE)).ok()
+        .and_then(|json| left_over(&json, &desktop()));
+    if let Some(left) = left {
+        println!("[window] putting back a window the last run left shaped");
+        set_shaped(Some(left));
+    }
+    restore_shape();
+}
+
+fn left_over(json: &[u8], desktop: &str) -> Option<Shaped> {
+    serde_json::from_slice::<(String, Shaped)>(json).ok().filter(|(on, _)| on == desktop).map(|(_, shaped)| shaped)
 }
 
 /// The viewer's free area for video (a phone's screen, a Mac's window), for the next session.
@@ -615,7 +660,9 @@ fn shape(c: &Client, monitors: Option<&[Monitor]>) -> Result<(), String> {
     let viewport = viewport.widened(if browser { BROWSER_MIN_WIDTH } else { 0.0 });
     let window = format!("window=\"address:{}\"", c.address);
     // A window opened after the shaped one closed often gets its address.
-    locked(&SHAPED).take_if(|s| s.address == c.address && s.stable_id != c.stable_id);
+    if locked(&SHAPED).as_ref().is_some_and(|s| s.address == c.address && s.stable_id != c.stable_id) {
+        set_shaped(None);
+    }
     let shaped = locked(&SHAPED).as_ref().is_some_and(|s| s.address == c.address);
     if !shaped {
         put_back();
@@ -640,7 +687,7 @@ fn shape(c: &Client, monitors: Option<&[Monitor]>) -> Result<(), String> {
         }
     } else {
         // Recorded before the first change, so a dispatch failing halfway still gets put back.
-        *locked(&SHAPED) = Some(Shaped {
+        set_shaped(Some(Shaped {
             address: c.address.clone(),
             stable_id: c.stable_id.clone(),
             floating: c.floating,
@@ -650,7 +697,7 @@ fn shape(c: &Client, monitors: Option<&[Monitor]>) -> Result<(), String> {
             at: c.at,
             size: c.size,
             home: monitors.is_none().then(|| c.workspace.selector()),
-        });
+        }));
         if c.fullscreen != 0 {
             dispatch(&format!("hl.dsp.window.fullscreen({{action=\"unset\",{window}}})"))?;
         }
@@ -663,9 +710,8 @@ fn shape(c: &Client, monitors: Option<&[Monitor]>) -> Result<(), String> {
         if browser && crate::net::flag("hide_browser_bars", true) {
             match fullscreen_client(&window, FULLSCREEN) {
                 Ok(()) => {
-                    if let Some(s) = locked(&SHAPED).as_mut() {
-                        s.bars_hidden = true;
-                    }
+                    let shaped = locked(&SHAPED).clone();
+                    set_shaped(shaped.map(|s| Shaped { bars_hidden: true, ..s }));
                 }
                 Err(e) => println!("[window] could not hide the browser's bars: {e}"),
             }
@@ -704,7 +750,7 @@ pub fn restore_shape() {
 
 /// Puts the shaped window back as it was and returns the workspace it came from.
 fn put_back() -> Option<String> {
-    let shaped = locked(&SHAPED).take()?;
+    let shaped = set_shaped(None)?;
     let same = |c: &Client| c.address == shaped.address && c.stable_id == shaped.stable_id;
     if clients().is_ok_and(|all| !all.iter().any(same)) {
         return shaped.home; // Closed since.
@@ -998,6 +1044,18 @@ mod tests {
             fullscreen_client: 0,
             workspace: Workspace::default(),
         }
+    }
+
+    #[test]
+    fn a_window_left_shaped_is_only_known_again_on_the_same_desktop() {
+        let shaped = Shaped {
+            address: "0x1".into(), stable_id: "7".into(), floating: false, fullscreen: 0, fullscreen_client: 0,
+            bars_hidden: true, at: [0.0, 26.0], size: [933.0, 1038.0], home: Some("2".into()),
+        };
+        let json = serde_json::to_vec(&("run-1", &shaped)).unwrap();
+        assert_eq!(left_over(&json, "run-1"), Some(shaped));
+        assert_eq!(left_over(&json, "run-2"), None);
+        assert_eq!(left_over(b"{", "run-1"), None);
     }
 
     fn viewport(width: f64, height: f64) -> Viewport {

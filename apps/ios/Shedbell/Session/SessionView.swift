@@ -30,8 +30,9 @@ struct SessionView: View {
     /// Demo only: how the trackpad works, until the first click.
     @State private var showGestureHint = true
 
-    init(route: SessionRoute, shed: any ShedService) {
-        _session = StateObject(wrappedValue: SessionController(route: route, shed: shed))
+    /// `session` is asked for once, when the screen appears.
+    init(session: @autoclosure @escaping () -> SessionController) {
+        _session = StateObject(wrappedValue: session())
     }
 
     private var isDemo: Bool { model.demo != nil }
@@ -126,8 +127,8 @@ struct SessionView: View {
             session.stop()
         }
         .onChange(of: session.loginFill.picker?.id) { _, id in
-            // Its fields take the keyboard, also when it opens by itself.
-            if id != nil { keyboardActive = false }
+            // Also when it opens by itself.
+            if id != nil { handOverKeyboard() }
         }
         .onChange(of: scenePhase) { _, phase in session.scenePhaseChanged(phase) }
         .onChange(of: session.isFinished) { _, finished in
@@ -405,8 +406,20 @@ struct SessionView: View {
     }
 
     private func startLogin() {
-        keyboardActive = false
         session.loginFill.start()
+        if session.loginFill.picker == nil { keyboardActive = false }
+    }
+
+    /// The login fields take the keyboard over from the shed's while it stays up: gone and back
+    /// again, it would throw the picture down and up.
+    private func handOverKeyboard() {
+        guard keyboardActive else { return }
+        let picker = session.loginFill.picker?.id
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            // They never took it (then this has long been false): it mustn't type on the shed now.
+            if session.loginFill.picker?.id == picker { keyboardActive = false }
+        }
     }
 
     private func inlineLogin(_ picker: LoginFill.Picker) -> some View {

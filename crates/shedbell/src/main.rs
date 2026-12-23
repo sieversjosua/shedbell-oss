@@ -87,10 +87,10 @@ SHEDBELL_TAILNET_PORT (8640), SHEDBELL_LAN_PORT (8642; session UDP uses the next
 run a second daemon beside the installed one.";
 
 /// A stop mid-session (systemd, a deploy) would leave the window in the phone's shape and a browser
-/// without its bars: put it back first. A crash leaves the session's screen behind: removed on start.
+/// without its bars: put it back first. What a crash leaves behind is put back on start.
 #[cfg(target_os = "linux")]
 async fn restore_on_stop() {
-    let _ = tokio::task::spawn_blocking(window::restore_shape).await;
+    let _ = tokio::task::spawn_blocking(window::restore_after_crash).await;
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
         return;

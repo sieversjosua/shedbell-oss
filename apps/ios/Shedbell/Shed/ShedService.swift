@@ -35,9 +35,16 @@ protocol ShedService: Sendable {
     /// Starts a remote session on the whole screen (`POST /v1/remote`): a request the human opened
     /// themselves, which the app opens like any other and resolves when they leave.
     func startRemote(device: String) async throws -> HelpRequest
+    /// How a session ran, for the shed's log (`POST /v1/requests/{id}/report`).
+    func report(requestID: String, json: Data) async throws
 
     /// A fresh transport for one connection attempt to the request's window.
     @MainActor func makeTransport(requestID: String, viewport: Viewport?) -> SessionTransport
+}
+
+extension ShedService {
+    /// Only a real shed keeps a log.
+    func report(requestID: String, json: Data) async throws {}
 }
 
 extension ShedClient: ShedService {
