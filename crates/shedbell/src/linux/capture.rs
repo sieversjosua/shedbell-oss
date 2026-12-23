@@ -30,9 +30,9 @@ const REPLAY_MAX_BYTES: usize = 400 * 1024;
 /// more than a second of static page, and viewers needing one get a replay.
 const KEYFRAME_SECONDS: u32 = 2;
 /// Bitrate that static pages never reach and scrolling makes good use of, as multiples of the
-/// session's initial rate: `average`, `peak`.
-const BITRATE_AVERAGE: i32 = 2;
-const BITRATE_PEAK: i32 = 3;
+/// session's initial rate: `average`, `peak`. For wf-recorder, which can't adapt to the link.
+const BITRATE_AVERAGE: f64 = 0.1;
+const BITRATE_PEAK: f64 = 0.15;
 /// A frame reaches the pipe in one go: this long without more means it is complete.
 const FRAME_QUIET_MS: i32 = 1;
 /// ffmpeg writes long frames in pieces of this many bytes or multiples: an exact multiple isn't an end.
@@ -240,7 +240,7 @@ fn start_encoder(
     let width = config.width.max(2);
     let height = config.height.max(2);
     let keyint = fps * KEYFRAME_SECONDS;
-    let (average, peak) = (config.initial_bitrate * BITRATE_AVERAGE, config.initial_bitrate * BITRATE_PEAK);
+    let [average, peak] = [BITRATE_AVERAGE, BITRATE_PEAK].map(|share| (f64::from(config.initial_bitrate) * share) as i32);
     if software {
         let params = format!(
             "aud=1:repeat-headers=1:keyint={}:min-keyint={}:scenecut=0:bframes=0:vbv-maxrate={}:vbv-bufsize={}",

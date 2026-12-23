@@ -17,6 +17,7 @@ final class FakeShed: ShedService, @unchecked Sendable {
     private var _opens = 0
     private var _copied: String?
     private var _sent: [String] = []
+    private var _reports: [Data] = []
     private var _emit: (@Sendable (StreamEvent) -> Void)?
     private let onInbox: (@Sendable (UInt64?) async throws -> InboxSnapshot)?
 
@@ -47,6 +48,11 @@ final class FakeShed: ShedService, @unchecked Sendable {
 
     /// Session connections opened so far.
     var opens: Int { lock.withLock { _opens } }
+
+    /// How sessions ran, as sent.
+    var reports: [SessionJournal.Report] {
+        lock.withLock { _reports }.compactMap { try? JSONDecoder().decode(SessionJournal.Report.self, from: $0) }
+    }
 
     /// Someone copied `text` on the shed.
     func copy(_ text: String) {
@@ -105,6 +111,13 @@ final class FakeShed: ShedService, @unchecked Sendable {
     }
     func windows(requestID: String) async throws -> [ShedWindow] { [] }
     func setTarget(requestID: String, windowID: UInt32?) async throws {}
+
+    func report(requestID: String, json: Data) async throws {
+        try lock.withLock {
+            if let failure { throw failure }
+            _reports.append(json)
+        }
+    }
 
     /// A remote request (`r_remote_<n>`), which `request(id:)` then knows.
     func startRemote(device: String) async throws -> HelpRequest {

@@ -172,7 +172,7 @@ private final class StreamSink {
         guard let pixelBuffer = decoder.decode(data) else { return }
         playout.push(DecodedFrame(
             pixelBuffer: pixelBuffer, rtpMs: rtpMs, receivedMs: receivedMs, keyframe: keyframe,
-            decodedMs: WallClock.nowMs()))
+            decodedMs: WallClock.nowMs(), bytes: data.count))
     }
 
     func receiveState(_ state: Int32, detail: String) {

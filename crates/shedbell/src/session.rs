@@ -24,21 +24,20 @@ use crate::protocol::{InputMessage, Request, TargetChoice};
 use crate::stats::Stats;
 use crate::window::{self, Choice, Rect, Source, Target, WindowWatcher};
 
-/// Linux captures only what changes, at the rate of the session's own screen.
-const FPS: u32 = if LINUX { 120 } else { 60 };
-const LINUX: bool = cfg!(target_os = "linux");
-const INITIAL_BITRATE: u64 = 1_500_000;
-const MAX_BITRATE: u64 = if LINUX { 60_000_000 } else { 12_000_000 };
+/// At most: only what changes is captured, and a slower display sets its own pace.
+const FPS: u32 = 120;
+const MAX_BITRATE: u64 = 60_000_000;
 /// The IP header's mark for interactive video (DSCP AF41).
 const INTERACTIVE_VIDEO: u32 = 34 << 2;
 const MIN_BITRATE: u64 = 500_000;
 /// Where the bandwidth estimate starts. It also sets the pacer's speed, and it can't rise on a mostly
-/// static page: at 1.5 Mbps a 16 KB repaint took 100 ms to leave. Only for Linux so far; the Mac
-/// encoder follows the estimate and needs its own tuning.
-const INITIAL_ESTIMATE: u64 = if LINUX { 30_000_000 } else { INITIAL_BITRATE };
+/// static page: at 1.5 Mbps a 16 KB repaint took 100 ms to leave, and the Mac's encoder dropped most
+/// small changes and left pages blurry. What isn't there is found out within moments (see `Trust`).
+const INITIAL_ESTIMATE: u64 = 30_000_000;
 
-/// Longest side of the encoded video. Phones are up to 2868 px tall; more only costs bandwidth.
-const MAX_DIMENSION: f64 = if LINUX { 2880.0 } else { 1920.0 };
+/// Longest side of the encoded video. Phones are up to 2868 px tall; more only costs bandwidth. The
+/// Mac's encoder takes 12 ms for such a frame, too long for 120 a second, and 7 ms for this one.
+const MAX_DIMENSION: f64 = if cfg!(target_os = "linux") { 2880.0 } else { 1920.0 };
 /// Windows that appeared or changed this long before a request count as "the agent just opened it".
 const RECENT_BEFORE_REQUEST_MS: u64 = 90_000;
 /// Keep the phone's Wi-Fi radio awake: without downlink traffic it dozes and the next packet waits
@@ -323,7 +322,7 @@ async fn open_capture(
     let (width, height) = (((shown.width * scale) as u32) & !1, ((shown.height * scale) as u32) & !1);
     tokio::task::spawn_blocking(move || {
         let (filter, crop) = source.filter(region)?;
-        let config = CaptureConfig { width, height, fps: FPS, initial_bitrate: INITIAL_BITRATE as i32, crop };
+        let config = CaptureConfig { width, height, fps: FPS, initial_bitrate: INITIAL_ESTIMATE as i32, crop };
         capture::start(&filter, &config, stats, frames).map_err(|e| e.to_string())
     })
     .await
@@ -571,9 +570,8 @@ impl FocusGuard {
     }
 }
 
-/// How far the bandwidth estimate is to be believed (Linux only, see INITIAL_ESTIMATE). It sinks by
-/// itself: on a still page a little Wi-Fi jitter reads as congestion, and with next to nothing sent
-/// it hardly recovers. Real sessions spent a fifth of their time below 1 Mbps without losing a
+/// How far the bandwidth estimate is to be believed. It sinks by itself: on a still page a little
+/// Wi-Fi jitter reads as congestion, and with next to nothing sent it hardly recovers. Real sessions spent a fifth of their time below 1 Mbps without losing a
 /// packet, and every frame then takes that much longer. So a low estimate counts only on a link that
 /// shows it is full, by losing packets or by a queue that makes round trips longer; else the
 /// estimate starts over. A link that was full is trusted with less for a while.
@@ -592,7 +590,7 @@ impl Default for Trust {
 }
 
 impl Trust {
-    const FLOOR: u64 = if LINUX { 20_000_000 } else { 0 };
+    const FLOOR: u64 = 20_000_000;
     const LOWEST: u64 = 2_000_000;
     /// More loss than Wi-Fi has by itself.
     const LOSS: f32 = 0.02;
@@ -615,7 +613,7 @@ impl Trust {
     fn judge(&mut self, estimate: u64, now: Instant) -> Option<u64> {
         let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t));
         if since(self.full_at).is_some_and(|t| t < Self::HOLD) {
-            self.floor = self.floor.min(estimate).max(Self::LOWEST.min(Self::FLOOR));
+            self.floor = self.floor.min(estimate).max(Self::LOWEST);
             self.raised_at = Some(now);
             return None;
         }
@@ -1200,7 +1198,6 @@ impl Peer {
 mod tests {
     use super::EndReason;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_low_estimate_counts_only_on_a_full_link() {
         use super::Trust;

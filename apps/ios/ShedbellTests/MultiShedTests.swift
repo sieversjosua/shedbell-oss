@@ -149,6 +149,7 @@ final class MultiShedTests: XCTestCase {
     func testPushTapOpensTheOwningShed() async throws {
         let (model, mini, book) = makeModel(
             mini: [pending("r_a", at: 1)], book: [pending("r_b", at: 2)])
+        SessionController.forgetCanvas() // or the session connects right away, and looks as well
         model.openSession(requestID: "r_b")
         XCTAssertEqual(model.activeSession?.id, "r_b")
         try await waitUntil { model.activeSession?.shed != nil }

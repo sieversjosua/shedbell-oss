@@ -127,7 +127,7 @@ struct ShedClient: Sendable {
             "POST", "/v1/requests/\(escape(requestID))/resolve", body: try encode(Note(note: note, answer: answer)))
     }
 
-    /// Diagnostics report (JSON) for benchmarks; logged by the shed.
+    /// How a session ran, or a benchmark's numbers (JSON); logged by the shed.
     func report(requestID: String, json: Data) async throws {
         _ = try await perform("POST", "/v1/requests/\(escape(requestID))/report", body: json)
     }
