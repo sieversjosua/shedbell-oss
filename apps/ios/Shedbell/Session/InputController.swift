@@ -67,7 +67,7 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
     /// Velocity kept per 1/60 s (iOS-like deceleration).
     private let momentumDecay: CGFloat = 0.96
 
-    // Local view transform: screen = center + offset + zoom * (p - center)
+    // Local view transform: screen = center + offset + zoom * (p - center), p in `content`'s place.
     private var zoom: CGFloat = 1
     private var offset = CGPoint.zero
     private var reportedZoomed = false
@@ -92,9 +92,17 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
     /// The zoom at rest: 1, or with the keyboard up what keeps the window as large as without it.
     /// Only part of it shows then, with the field being filled.
     private var fitZoom: CGFloat {
-        guard hasField, let video, hasVideo, fullSize.width > 0, video.contentRect.width > 0 else { return 1 }
-        let full = AVMakeRect(aspectRatio: video.videoSize, insideRect: CGRect(origin: .zero, size: fullSize))
-        return min(max(full.width / video.contentRect.width, 1), maxZoom)
+        guard hasField, hasVideo, fullSize.width > 0, content.width > 0 else { return 1 }
+        return min(max(fitted(in: fullSize).width / content.width, 1), maxZoom)
+    }
+
+    /// Where the window sits on the canvas at zoom 1: all of it, above the keyboard.
+    private var content: CGRect { fitted(in: canvas?.bounds.size ?? .zero) }
+
+    private func fitted(in size: CGSize) -> CGRect {
+        let room = CGRect(origin: .zero, size: size)
+        guard let video, hasVideo else { return room }
+        return AVMakeRect(aspectRatio: video.videoSize, insideRect: room)
     }
 
     private let maxZoom: CGFloat = 6
@@ -198,8 +206,8 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
 
     /// A place on the canvas as fractions of the frame; nil beside the video.
     private func place(under location: CGPoint) -> CGPoint? {
-        guard let canvas, let video, hasVideo else { return nil }
-        let content = video.contentRect
+        guard let canvas, hasVideo else { return nil }
+        let content = content
         guard content.width > 0, content.height > 0 else { return nil }
         let center = CGPoint(x: canvas.bounds.midX, y: canvas.bounds.midY)
         let point = CGPoint(x: center.x + (location.x - center.x - offset.x) / zoom,
@@ -269,7 +277,7 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
 
     private func moveCursor(by delta: CGPoint, speed: CGFloat) {
         guard let video, hasVideo else { return }
-        let content = video.contentRect
+        let content = content
         guard content.width > 0, content.height > 0 else { return }
         let gain = baseGain + maxExtraGain * min(speed / accelerationVelocity, 1)
         // On-screen size of the frame is content × zoom, so the cursor tracks the finger 1:1 at base gain.
@@ -349,8 +357,8 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
 
     /// Natural scrolling: content follows the fingers. Deltas are fractions of the visible frame.
     private func scroll(from previous: CGPoint, to current: CGPoint) {
-        guard let video, hasVideo else { return }
-        let content = video.contentRect
+        guard hasVideo else { return }
+        let content = content
         let dx = -Double((current.x - previous.x) / (content.width * zoom))
         let dy = -Double((current.y - previous.y) / (content.height * zoom))
         pendingScroll = ((pendingScroll?.dx ?? 0) + dx, (pendingScroll?.dy ?? 0) + dy)
@@ -379,12 +387,12 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
 
     /// Advances the coast by one display frame.
     private func stepMomentum(_ link: CADisplayLink) {
-        guard var velocity = momentum, let video, hasVideo else { return }
+        guard var velocity = momentum, hasVideo else { return }
         let dt = CGFloat(max(link.targetTimestamp - link.timestamp, 1.0 / 120))
         velocity.x *= pow(momentumDecay, dt * 60)
         velocity.y *= pow(momentumDecay, dt * 60)
         let step = CGPoint(x: velocity.x * dt, y: velocity.y * dt)
-        let content = video.contentRect
+        let content = content
         let dx = -Double(step.x / (content.width * zoom))
         let dy = -Double(step.y / (content.height * zoom))
         if hypot(step.x, step.y) < momentumStopStep {
@@ -410,9 +418,9 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
         pinched = false
         zoom = fitZoom
         offset = .zero
-        if zoom > 1.001, let canvas, let video {
+        if zoom > 1.001, let canvas {
             // The field a little above the middle: the buttons that follow it stay visible.
-            let content = video.contentRect, bounds = canvas.bounds
+            let content = content, bounds = canvas.bounds
             let place = fieldPlace ?? cursor
             offset = clampedOffset(CGPoint(
                 x: -zoom * (content.minX + place.x * content.width - bounds.midX),
@@ -439,9 +447,9 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
 
     /// When zoomed, pans the view so the cursor stays on screen.
     private func followCursor() {
-        guard zoom > 1.001, let canvas, let video else { return }
+        guard zoom > 1.001, let canvas else { return }
         let bounds = canvas.bounds
-        let content = video.contentRect
+        let content = content
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         let point = CGPoint(x: content.minX + cursor.x * content.width, y: content.minY + cursor.y * content.height)
         let screen = CGPoint(x: center.x + offset.x + zoom * (point.x - center.x),
@@ -458,9 +466,9 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
 
     /// Keeps the zoomed content covering the canvas, or centered on an axis where it is smaller.
     private func clampedOffset(_ proposed: CGPoint, zoom: CGFloat) -> CGPoint {
-        guard let canvas, let video else { return proposed }
+        guard let canvas else { return proposed }
         let bounds = canvas.bounds
-        let content = video.contentRect
+        let content = content
         func axis(_ value: CGFloat, min contentMin: CGFloat, max contentMax: CGFloat, length: CGFloat) -> CGFloat {
             let center = length / 2
             let low = center + zoom * (contentMin - center)
@@ -475,17 +483,20 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
 
     private func applyTransform(animated: Bool = false) {
         guard let video else { return }
-        let transform = CGAffineTransform(translationX: offset.x, y: offset.y).scaledBy(x: zoom, y: zoom)
+        // The video keeps its full size whatever the keyboard covers, so this is all that moves it.
+        let full = fitted(in: fullSize).width
+        let scale = full > 0 ? zoom * content.width / full : zoom
+        let transform = CGAffineTransform(translationX: offset.x, y: offset.y).scaledBy(x: scale, y: scale)
         if animated {
-            UIView.animate(
-                withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.9, initialSpringVelocity: 0,
-                options: [.allowUserInteraction, .beginFromCurrentState]
-            ) { video.transform = transform }
+            // No bounce, and it blends into a keyboard movement still under way.
+            UIView.animate(springDuration: 0.35, bounce: 0, options: .allowUserInteraction) {
+                video.transform = transform
+            }
         } else {
             video.transform = transform
         }
         // The cursor lives inside the zoomed view; counter-scale it to keep its on-screen size.
-        video.cursorScale = 1 / zoom
+        video.cursorScale = 1 / scale
         let zoomed = pinched && abs(zoom - fitZoom) > 0.001
         if zoomed != reportedZoomed {
             reportedZoomed = zoomed
