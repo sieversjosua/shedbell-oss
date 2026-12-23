@@ -28,6 +28,24 @@ final class PlayoutBufferTests: XCTestCase {
         XCTAssertNil(buffer.take(dueBy: now + 5))
     }
 
+    /// Scrolling keeps to the finger, a frame behind at most.
+    func testScrollingWaitsOneFrameAtMost() throws {
+        let (buffer, now) = try jittery()
+        buffer.steer(at: now)
+        XCTAssertNil(buffer.take(dueBy: now + 5))
+        XCTAssertNotNil(buffer.take(dueBy: now + 9))
+    }
+
+    /// The view hears of each frame, and a due one can go on screen right then.
+    func testFramesAreAnnounced() throws {
+        let (buffer, now) = try jittery()
+        let arrived = expectation(description: "arrived")
+        buffer.onArrival { arrived.fulfill() }
+        let pixels = try XCTUnwrap(buffer.take(dueBy: now + 1000)).pixelBuffer
+        buffer.push(DecodedFrame(pixelBuffer: pixels, rtpMs: now, receivedMs: now, decodedMs: now))
+        wait(for: [arrived], timeout: 1)
+    }
+
     /// A click's answer doesn't wait for the smoothing.
     func testFramesComeAtOnceAfterAClick() throws {
         let (buffer, now) = try jittery()

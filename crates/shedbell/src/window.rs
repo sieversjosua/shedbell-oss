@@ -704,7 +704,7 @@ impl SessionLease {
 }
 
 /// The phone's free screen area: only Linux can shape windows for it so far.
-pub fn prefer_viewport(_width: f64, _height: f64) {}
+pub fn prefer_viewport(_width: f64, _height: f64, _density: Option<f64>) {}
 
 /// Something the human should know when a session starts on `target`.
 pub fn session_hint(_target: &Target) -> Option<String> {

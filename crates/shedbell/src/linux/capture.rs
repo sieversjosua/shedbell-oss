@@ -18,6 +18,8 @@ use crate::stats::Stats;
 use crate::vaapi::Crop;
 use crate::window::{Filter, Rect};
 
+/// wf-recorder sends every frame, changed or not, and keeps up with this many.
+const RECORDER_FPS: u32 = 60;
 /// wf-recorder can't make a keyframe on demand and emits one a second. A viewer that needs one (just
 /// connected, or lost a frame) gets the group since the last keyframe at once instead of waiting,
 /// at most this often.
@@ -123,7 +125,7 @@ pub fn start(
     stats: Arc<Stats>,
     frames: UnboundedSender<Frame>,
 ) -> Result<Capture, Box<dyn Error + Send + Sync>> {
-    match crate::window::wake_displays() {
+    match crate::window::wake_display(&filter.output) {
         Ok(true) => {
             println!("[capture] display was asleep; woke it");
             // The monitor needs a moment to come back before Hyprland renders frames again.
@@ -163,20 +165,37 @@ fn start_own(
 ) -> Result<Capture, String> {
     let shown = config.crop.unwrap_or(filter.frame);
     let pixels = |points: f64| (points * filter.scale).round() as i16;
-    let crop = Crop {
+    let mut crop = Crop {
         x: pixels(shown.x - filter.origin.0),
         y: pixels(shown.y - filter.origin.1),
         width: pixels(shown.width),
         height: pixels(shown.height),
     };
-    let job = Job { output: filter.output.clone(), crop, width: config.width, height: config.height, fps: config.fps };
+    let (width, height) = video_size(&mut crop, config.width.max(config.height));
+    let job = Job { output: filter.output.clone(), crop, width, height, fps: config.fps };
     let shared = Arc::new(Shared { stop: false.into(), alive_ms: 0.into(), epoch: Instant::now() });
     let capture = Capture::Own(shared.clone());
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || crate::screencopy::run(&job, &stats, &frames, &shared, ready_tx));
     ready_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "no picture from Hyprland")??;
-    println!("[encode] GPU H.264 {}x{} at up to {} fps", config.width, config.height, config.fps);
+    println!("[encode] GPU H.264 {width}x{height} at up to {} fps", config.fps);
     Ok(capture)
+}
+
+/// The video's size for what is shown: pixel for pixel, or smaller in the same shape if a side is
+/// longer than `longest`. Video has even sides: an odd last row or column is left out, because
+/// scaling to an even size would blur all the others.
+fn video_size(crop: &mut Crop, longest: u32) -> (u32, u32) {
+    crop.width &= !1;
+    crop.height &= !1;
+    let (width, height) = (f64::from(crop.width), f64::from(crop.height));
+    let by = f64::from(longest) / width.max(height);
+    // One pixel over is the row just dropped.
+    if width.max(height) <= f64::from(longest) + 1.0 {
+        return (crop.width as u32, crop.height as u32);
+    }
+    let even = |side: f64| ((side * by / 2.0).round() * 2.0).max(2.0) as u32;
+    (even(width), even(height))
 }
 
 fn start_encoder(
@@ -187,6 +206,7 @@ fn start_encoder(
     software: bool,
 ) -> Result<Capture, Box<dyn Error + Send + Sync>> {
     let recorder = recorder().ok_or("Install wf-recorder to capture the Hyprland session")?;
+    let fps = config.fps.min(RECORDER_FPS);
     let frame = config.crop.unwrap_or(filter.frame);
     let geometry = format!(
         "{},{} {}x{}",
@@ -211,7 +231,7 @@ fn start_encoder(
         "-g",
         &geometry,
         "-r",
-        &config.fps.to_string(),
+        &fps.to_string(),
         "-m",
         "h264",
         "-f",
@@ -219,7 +239,7 @@ fn start_encoder(
     ]);
     let width = config.width.max(2);
     let height = config.height.max(2);
-    let keyint = config.fps * KEYFRAME_SECONDS;
+    let keyint = fps * KEYFRAME_SECONDS;
     let (average, peak) = (config.initial_bitrate * BITRATE_AVERAGE, config.initial_bitrate * BITRATE_PEAK);
     if software {
         let params = format!(
@@ -249,7 +269,7 @@ fn start_encoder(
         // Its codec framerate is unset, so automatic level selection can advertise a 30-fps
         // level. Cover the actual macroblock rate, including taller/square window captures.
         let macroblocks = width.div_ceil(16) * height.div_ceil(16);
-        let level = if macroblocks <= 8704 && macroblocks * config.fps <= 522_240 {
+        let level = if macroblocks <= 8704 && macroblocks * fps <= 522_240 {
             "4.2"
         } else {
             "5.1"
@@ -363,7 +383,7 @@ fn start_encoder(
     println!(
         "[encode] {} H.264 {width}x{height} at {} fps",
         if software { "software" } else { "VAAPI" },
-        config.fps
+        fps
     );
     Ok(capture)
 }
@@ -454,6 +474,17 @@ mod tests {
         assert!(!parser.complete(), "the rest of a frame, without its delimiter");
         parser.bytes = [[0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 5].as_slice(), &[7; 4086]].concat();
         assert!(!parser.complete(), "ends exactly on a write block");
+    }
+
+    #[test]
+    fn video_keeps_the_shape_and_the_pixels() {
+        let crop = |width, height| Crop { x: 0, y: 0, width, height };
+        let mut odd = crop(1251, 2430);
+        assert_eq!(video_size(&mut odd, 2430), (1250, 2430));
+        assert_eq!((odd.width, odd.height), (1250, 2430), "cut, not scaled");
+        // The window turned out wider than the session thought.
+        assert_eq!(video_size(&mut crop(1500, 2340), 2340), (1500, 2340));
+        assert_eq!(video_size(&mut crop(3840, 2160), 2880), (2880, 1620));
     }
 
     #[test]

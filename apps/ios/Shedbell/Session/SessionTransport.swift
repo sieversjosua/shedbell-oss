@@ -20,12 +20,12 @@ final class WebRTCTransport: SessionTransport {
     private let client: ShedClient
     private let requestID: String
     /// The area the video gets, in points, for the shed to shape the window to.
-    private let viewport: CGSize?
+    private let viewport: Viewport?
     private var connection: StreamConnection?
     private var closed = false
     private let log = Logger(subsystem: "com.shedbell.app", category: "session")
 
-    init(client: ShedClient, requestID: String, viewport: CGSize?) {
+    init(client: ShedClient, requestID: String, viewport: Viewport?) {
         self.client = client
         self.requestID = requestID
         self.viewport = viewport

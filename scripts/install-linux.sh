@@ -8,8 +8,9 @@ for tool in hyprctl tailscale wl-copy wl-paste cc curl; do
     command -v "$tool" >/dev/null || missing+=("$tool")
 done
 [ -x /usr/bin/wf-recorder ] || [ -x "$deps/usr/bin/wf-recorder" ] || missing+=(wf-recorder)
+[ -f /usr/include/va/va.h ] || missing+=("libva headers")
 if [ ${#missing[@]} -gt 0 ]; then
-    printf 'Missing: %s\nOn Arch: sudo pacman -S --needed hyprland tailscale wl-clipboard wf-recorder base-devel curl\n' "${missing[*]}" >&2
+    printf 'Missing: %s\nOn Arch: sudo pacman -S --needed hyprland tailscale wl-clipboard wf-recorder libva base-devel curl\n' "${missing[*]}" >&2
     exit 1
 fi
 cargo_bin=${CARGO:-"$HOME/.cargo/bin/cargo"}

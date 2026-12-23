@@ -4,6 +4,7 @@
 //! Mac), PROBE_HOLD_MS (keep the session open, e.g. to watch for `clipboard` messages),
 //! PROBE_MESSAGES (input to send instead of the default, one JSON message per line),
 //! PROBE_GAP_MS (pause after each message, default 200),
+//! PROBE_VIEW (`402x780`: the viewer's free area in points),
 //! PROBE_LATENCY (`<count>:<message>`: times message → visible change on a page that repaints fully
 //! on input; prints p50/p95. Covers injection, app, capture, encode and transport, not the phone's
 //! display), PROBE_DUMP (file that gets the received H.264 stream), PROBE_LATENCY_AFTER (message that ends each round, e.g. the button's release).
@@ -114,7 +115,8 @@ fn main() {
     assert!(!client.is_null(), "client");
     let offer_json = unsafe { CStr::from_ptr(offer) }.to_string_lossy().into_owned();
     unsafe { sb_string_free(offer) };
-    let answer = post(host, &format!("/v1/requests/{id}/session"), &offer_json);
+    let view = std::env::var("PROBE_VIEW").ok().and_then(|v| v.split_once('x').map(|(w, h)| format!("?w={w}&h={h}")));
+    let answer = post(host, &format!("/v1/requests/{id}/session{}", view.filter(|v| v.len() > 7).unwrap_or_default()), &offer_json);
     println!("answer: {}", &answer[..answer.len().min(160)]);
     let answer = CString::new(answer).unwrap();
     assert!(unsafe { sb_client_start(client, answer.as_ptr()) }, "start");

@@ -44,6 +44,8 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
     private static let aimFor: Duration = .seconds(8)
     private var lastClick = -Double.infinity
     private static let doubleTapWithin = 0.35
+    /// Where the finger of the next tap landed, once the shed's pointer was sent there.
+    private var landed: CGPoint?
     private var lastMoveLocation = CGPoint.zero
     private var lastHoldLocation = CGPoint.zero
     private var buttonDown = false
@@ -150,7 +152,14 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
 
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, hasVideo else { return }
-        click(.left, at: recognizer.location(in: canvas))
+        // Where it landed, not where it lifted: the pointer is there already.
+        if let landed, !aiming, CACurrentMediaTime() - lastClick > Self.doubleTapWithin {
+            setCursor(landed)
+            click(.left)
+        } else {
+            click(.left, at: recognizer.location(in: canvas))
+        }
+        landed = nil
     }
 
     @objc private func handleTwoFingerTap(_ recognizer: UITapGestureRecognizer) {
@@ -159,10 +168,13 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
     }
 
     private func click(_ button: InputEvent.Button, at location: CGPoint) {
-        let now = CACurrentMediaTime()
         // The second tap of a double click never lands exactly on the first; the shed needs it to.
-        if now - lastClick > Self.doubleTapWithin { pointUnderFinger(location) }
-        lastClick = now
+        if CACurrentMediaTime() - lastClick > Self.doubleTapWithin { pointUnderFinger(location) }
+        click(button)
+    }
+
+    private func click(_ button: InputEvent.Button) {
+        lastClick = CACurrentMediaTime()
         flushPending()
         lightHaptic.impactOccurred()
         if !aiming { video?.showTap() }
@@ -174,16 +186,26 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
 
     /// Puts the cursor where the finger is, unless the human is aiming with it.
     private func pointUnderFinger(_ location: CGPoint) {
-        guard !aiming, let canvas, let video, hasVideo else { return }
+        guard !aiming, let place = place(under: location) else { return }
+        setCursor(place)
+    }
+
+    private func setCursor(_ place: CGPoint) {
+        cursor = place
+        video?.cursor = place
+        cursorDirty = true
+    }
+
+    /// A place on the canvas as fractions of the frame; nil beside the video.
+    private func place(under location: CGPoint) -> CGPoint? {
+        guard let canvas, let video, hasVideo else { return nil }
         let content = video.contentRect
-        guard content.width > 0, content.height > 0 else { return }
+        guard content.width > 0, content.height > 0 else { return nil }
         let center = CGPoint(x: canvas.bounds.midX, y: canvas.bounds.midY)
         let point = CGPoint(x: center.x + (location.x - center.x - offset.x) / zoom,
                             y: center.y + (location.y - center.y - offset.y) / zoom)
-        guard content.contains(point) else { return }
-        cursor = CGPoint(x: (point.x - content.minX) / content.width, y: (point.y - content.minY) / content.height)
-        video.cursor = cursor
-        cursorDirty = true
+        guard content.contains(point) else { return nil }
+        return CGPoint(x: (point.x - content.minX) / content.width, y: (point.y - content.minY) / content.height)
     }
 
     private func endAiming(after delay: Duration) {
@@ -500,7 +522,20 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
     /// Any new touch stops a coast, like on a real trackpad.
     func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         stopMomentum()
+        if recognizer === tap { announce(touch) }
         return true
+    }
+
+    /// Sends the pointer ahead to where a finger lands: a browser told of the movement only with the
+    /// click answers the click a frame later.
+    private func announce(_ touch: UITouch) {
+        landed = nil
+        guard !aiming, mode == .idle, tap.numberOfTouches == 0, let canvas,
+              CACurrentMediaTime() - lastClick > Self.doubleTapWithin,
+              let place = place(under: touch.location(in: canvas))
+        else { return }
+        landed = place
+        send(.pointer(.move, place))
     }
 
     func gestureRecognizer(

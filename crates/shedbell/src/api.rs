@@ -412,6 +412,8 @@ async fn fetch(State(app): Shared, Path(id): Path<String>) -> ApiResult<Request>
 struct Viewport {
     w: Option<f64>,
     h: Option<f64>,
+    /// Pixels of the viewer's display per point of `w` and `h`.
+    density: Option<f64>,
 }
 
 async fn session(
@@ -427,7 +429,7 @@ async fn session(
         println!("[session] app: {}", agent.split(' ').next().unwrap_or(agent));
     }
     if let (Some(width), Some(height)) = (viewport.w, viewport.h) {
-        crate::window::prefer_viewport(width, height);
+        crate::window::prefer_viewport(width, height, viewport.density);
     }
     let request = app.store.get(&id).ok_or(not_found())?;
     if request.approval.is_some() {

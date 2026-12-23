@@ -23,29 +23,29 @@ use crate::protocol::{InputMessage, Request, TargetChoice};
 use crate::stats::Stats;
 use crate::window::{self, Choice, Rect, Source, Target, WindowWatcher};
 
-const FPS: u32 = 60;
+/// Linux captures only what changes, at the rate of the session's own screen.
+const FPS: u32 = if LINUX { 120 } else { 60 };
+const LINUX: bool = cfg!(target_os = "linux");
 const INITIAL_BITRATE: u64 = 1_500_000;
-const MAX_BITRATE: u64 = 12_000_000;
+const MAX_BITRATE: u64 = if LINUX { 60_000_000 } else { 12_000_000 };
+/// The IP header's mark for interactive video (DSCP AF41).
+const INTERACTIVE_VIDEO: u32 = 34 << 2;
 const MIN_BITRATE: u64 = 500_000;
 /// Where the bandwidth estimate starts. It also sets the pacer's speed, and it can't rise on a mostly
-/// static page: at 1.5 Mbps a 16 KB repaint took 100 ms to leave. Overuse still lowers it within
-/// moments. Only for Linux so far; the Mac encoder follows the estimate and needs its own tuning.
-const INITIAL_ESTIMATE: u64 = if cfg!(target_os = "linux") { MAX_BITRATE } else { INITIAL_BITRATE };
-/// The estimate also sinks by itself: on a still page a little Wi-Fi jitter reads as congestion, and
-/// with next to nothing sent it hardly recovers. Real sessions spent a fifth of their time below
-/// 1 Mbps without losing a packet. Even at 1.2 Mbps a click takes 83 ms to show instead of 60, and
-/// every fifth one 143 instead of 90. Below this without loss, it starts over (Linux only, as above).
-const ESTIMATE_FLOOR: u64 = if cfg!(target_os = "linux") { 4_000_000 } else { 0 };
-/// Loss that makes a low estimate believable.
-const REAL_LOSS_PERMILLE: u64 = 20;
-/// Longest side of the encoded video. Phones are ~2600 px tall; more only costs bandwidth.
-const MAX_DIMENSION: f64 = 1920.0;
+/// static page: at 1.5 Mbps a 16 KB repaint took 100 ms to leave. Only for Linux so far; the Mac
+/// encoder follows the estimate and needs its own tuning.
+const INITIAL_ESTIMATE: u64 = if LINUX { 30_000_000 } else { INITIAL_BITRATE };
+
+/// Longest side of the encoded video. Phones are up to 2868 px tall; more only costs bandwidth.
+const MAX_DIMENSION: f64 = if LINUX { 2880.0 } else { 1920.0 };
 /// Windows that appeared or changed this long before a request count as "the agent just opened it".
 const RECENT_BEFORE_REQUEST_MS: u64 = 90_000;
 /// Keep the phone's Wi-Fi radio awake: without downlink traffic it dozes and the next packet waits
 /// up to ~300 ms (measured by Sill). A 1-byte message on the `tick` channel whenever no media went
 /// out for this long keeps round trips flat on static pages.
 const TICK_INTERVAL: Duration = Duration::from_millis(30);
+/// A keyframe asked for this recently is probably still on its way.
+const KEYFRAME_TRAVEL: Duration = Duration::from_millis(300);
 /// How long an unreachable phone may take to come back before the session ends.
 const ICE_GRACE: Duration = Duration::from_secs(15);
 /// How often to look for popups over the target window, and how long to keep showing them after.
@@ -97,6 +97,10 @@ enum Control {
     Notice(String),
     /// A login was typed; whether its password went in too (else the phone keeps it ready).
     Filled { password: bool },
+    /// The popups found over this window.
+    Popups(u32, Vec<window::Popup>),
+    /// What has focus in this window; None while a popup hides it.
+    Focus(u32, Option<crate::focus::Focus>),
 }
 
 impl Sessions {
@@ -135,6 +139,10 @@ impl Sessions {
             .set_stats_interval(Some(Duration::from_secs(1)))
             .build(Instant::now());
         let socket = bind_udp(host, ports).await?;
+        // Wi-Fi sends interactive video ahead of downloads, with shorter waits between bursts.
+        if let Err(e) = socket2::SockRef::from(&socket).set_tos_v4(INTERACTIVE_VIDEO) {
+            println!("[net] could not mark the video for Wi-Fi: {e}");
+        }
         crate::net::mark_interactive_video(&socket);
         let local = socket.local_addr().map_err(|e| e.to_string())?;
         rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
@@ -180,6 +188,7 @@ impl Sessions {
             input: None,
             connected: false,
             awaiting_keyframe: true,
+            keyframe_asked: None,
             epoch: Instant::now(),
             frame: Arc::new(Mutex::new(target.frame)),
             input_tx: spawn_injector(notices.clone(), shown_focus.clone(), overlays.clone()),
@@ -199,7 +208,10 @@ impl Sessions {
             login_requested: request.login,
             focus: shown_focus,
             focus_lost_at: None,
+            seeking_popups: false,
+            seeking_focus: false,
             ticks: crate::net::flag("tick", true),
+            trust: Trust::default(),
             last_media: Instant::now(),
         };
         tokio::spawn(async move {
@@ -312,6 +324,7 @@ async fn open_capture(
 }
 
 /// Whether a window moved or resized by more than 2 pt.
+#[cfg(target_os = "macos")]
 pub fn moved_rect(a: Rect, b: Rect) -> bool {
     moved(a, b)
 }
@@ -551,6 +564,62 @@ impl FocusGuard {
     }
 }
 
+/// How far the bandwidth estimate is to be believed (Linux only, see INITIAL_ESTIMATE). It sinks by
+/// itself: on a still page a little Wi-Fi jitter reads as congestion, and with next to nothing sent
+/// it hardly recovers. Real sessions spent a fifth of their time below 1 Mbps without losing a
+/// packet, and every frame then takes that much longer. So a low estimate counts only on a link that
+/// shows it is full, by losing packets or by a queue that makes round trips longer; else the
+/// estimate starts over. A link that was full is trusted with less for a while.
+struct Trust {
+    /// Below this the estimate has to be confirmed.
+    floor: u64,
+    best_rtt: Option<Duration>,
+    full_at: Option<Instant>,
+    raised_at: Option<Instant>,
+}
+
+impl Default for Trust {
+    fn default() -> Self {
+        Self { floor: Self::FLOOR, best_rtt: None, full_at: None, raised_at: None }
+    }
+}
+
+impl Trust {
+    const FLOOR: u64 = if LINUX { 20_000_000 } else { 0 };
+    const LOWEST: u64 = 2_000_000;
+    /// More loss than Wi-Fi has by itself.
+    const LOSS: f32 = 0.02;
+    /// Round trips this much longer than the best one mean packets are queueing.
+    const QUEUE: Duration = Duration::from_millis(60);
+    const HOLD: Duration = Duration::from_secs(3);
+    const RECOVER_EVERY: Duration = Duration::from_secs(8);
+
+    fn observe(&mut self, loss: f32, rtt: Option<Duration>, now: Instant) {
+        if let Some(rtt) = rtt {
+            self.best_rtt = Some(self.best_rtt.map_or(rtt, |best| best.min(rtt)));
+        }
+        let queueing = rtt.zip(self.best_rtt).is_some_and(|(rtt, best)| rtt > best + Self::QUEUE);
+        if loss >= Self::LOSS || queueing {
+            self.full_at = Some(now);
+        }
+    }
+
+    /// Takes a new estimate; returns where it should start over instead, if it isn't believed.
+    fn judge(&mut self, estimate: u64, now: Instant) -> Option<u64> {
+        let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t));
+        if since(self.full_at).is_some_and(|t| t < Self::HOLD) {
+            self.floor = self.floor.min(estimate).max(Self::LOWEST.min(Self::FLOOR));
+            self.raised_at = Some(now);
+            return None;
+        }
+        if self.floor < Self::FLOOR && since(self.raised_at).is_none_or(|t| t >= Self::RECOVER_EVERY) {
+            self.floor = (self.floor * 3 / 2).min(Self::FLOOR);
+            self.raised_at = Some(now);
+        }
+        (estimate < self.floor).then_some(self.floor * 3 / 2)
+    }
+}
+
 struct Peer {
     rtc: Rtc,
     socket: Arc<UdpSocket>,
@@ -560,6 +629,8 @@ struct Peer {
     /// After (re)connecting or switching windows, drop frames until a keyframe so the decoder
     /// starts cleanly.
     awaiting_keyframe: bool,
+    /// When the encoder was last asked for a keyframe.
+    keyframe_asked: Option<Instant>,
     epoch: Instant,
     /// Where the window currently is; input coordinates map through this.
     frame: Arc<Mutex<Rect>>,
@@ -575,6 +646,7 @@ struct Peer {
     /// Keep-awake channel opened by the phone (see TICK_INTERVAL).
     tick: Option<str0m::channel::ChannelId>,
     ticks: bool,
+    trust: Trust,
     last_media: Instant,
     disconnected_at: Option<Instant>,
     /// What the capture draws from; kept so a popup can widen it without looking for the window
@@ -594,6 +666,10 @@ struct Peer {
     login_requested: bool,
     /// Since when no field has had focus (see FOCUS_LOSS_AFTER).
     focus_lost_at: Option<Instant>,
+    /// Looking for popups or the focus right now. Apps take up to 60 ms to answer: waiting for that
+    /// in the media loop would hold back every frame and touch meanwhile.
+    seeking_popups: bool,
+    seeking_focus: bool,
 }
 
 impl Peer {
@@ -638,6 +714,18 @@ impl Peer {
                     Control::Filled { password } => {
                         self.send_input(&serde_json::json!({ "t": "filled", "password": password }).to_string());
                     }
+                    Control::Popups(window, popups) => {
+                        self.seeking_popups = false;
+                        if window == self.target.window_id {
+                            self.follow_popups(popups).await;
+                        }
+                    }
+                    Control::Focus(window, focus) => {
+                        self.seeking_focus = false;
+                        if window == self.target.window_id {
+                            self.follow_focus(focus);
+                        }
+                    }
                 },
                 Some(frame) = frames.recv() => {
                     if let Err(e) = self.write(&frame) {
@@ -655,8 +743,8 @@ impl Peer {
                     let _ = self.rtc.handle_input(input);
                 }
                 _ = tick.tick() => self.keep_awake(),
-                _ = popups.tick() => self.follow_popups().await,
-                _ = focus.tick() => self.follow_focus().await,
+                _ = popups.tick() => self.seek_popups(),
+                _ = focus.tick() => self.seek_focus(),
                 _ = tokio::time::sleep_until(deadline.into()) => {
                     let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
                 }
@@ -693,15 +781,24 @@ impl Peer {
         }
     }
 
+    /// Looks for popups over the target; the answer comes as `Control::Popups`.
+    fn seek_popups(&mut self) {
+        if self.target.window_id == 0 || !self.connected || self.seeking_popups || crate::net::flag("app_capture", false) {
+            return;
+        }
+        self.seeking_popups = true;
+        let (target, overlays, notices) = (self.target.clone(), self.overlays.clone(), self.notices.clone());
+        tokio::spawn(async move {
+            let window = target.window_id;
+            let popups = tokio::task::spawn_blocking(move || window::popups(&target, &overlays)).await.unwrap_or_default();
+            let _ = notices.send(Control::Popups(window, popups));
+        });
+    }
+
     /// Captures the part of the screen around the target only while popups are up, so dropdowns,
     /// autofill lists and system dialogs of any process are visible without paying the screen
     /// capture's latency all the time.
-    async fn follow_popups(&mut self) {
-        if self.target.window_id == 0 || !self.connected || crate::net::flag("app_capture", false) {
-            return;
-        }
-        let (target, overlays) = (self.target.clone(), self.overlays.clone());
-        let popups = tokio::task::spawn_blocking(move || window::popups(&target, &overlays)).await.unwrap_or_default();
+    async fn follow_popups(&mut self, popups: Vec<window::Popup>) {
         if !popups.is_empty() {
             if self.region.is_none() {
                 println!("[session] popup over target: {:?}", popups.iter().map(|p| (&p.owner, p.frame)).collect::<Vec<_>>());
@@ -749,29 +846,34 @@ impl Peer {
         Ok(())
     }
 
+    /// Reads what has focus in the target; the answer comes as `Control::Focus`.
+    fn seek_focus(&mut self) {
+        if self.input.is_none() || !self.connected || self.seeking_focus {
+            return;
+        }
+        self.seeking_focus = true;
+        let (target, overlays, notices) = (self.target.clone(), self.overlays.clone(), self.notices.clone());
+        #[cfg(target_os = "macos")]
+        let login_requested = self.login_requested;
+        tokio::spawn(async move {
+            let window = target.window_id;
+            let found = tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "macos")]
+                let now = crate::focus::read_window(target.pid, target.window_id, login_requested);
+                #[cfg(not(target_os = "macos"))]
+                let now = target_focus(&target);
+                // An open dropdown (Chrome's autofill list, a <select>) takes Accessibility focus from
+                // the field it belongs to; the field is still what the human is filling.
+                (now.field.is_some() || window::popups(&target, &overlays).is_empty()).then_some(now)
+            });
+            let _ = notices.send(Control::Focus(window, found.await.unwrap_or_default()));
+        });
+    }
+
     /// Tells the phone which kind of field has focus and on which site:
     /// `{"t":"focus","field":"password","site":"account.mirakl.net","unreadable":false}`, only when
     /// it changes.
-    async fn follow_focus(&mut self) {
-        if self.input.is_none() || !self.connected {
-            return;
-        }
-        let (target, overlays) = (self.target.clone(), self.overlays.clone());
-        #[cfg(target_os = "macos")]
-        let login_requested = self.login_requested;
-        let Ok(now) = tokio::task::spawn_blocking(move || {
-            #[cfg(target_os = "macos")]
-            let now = crate::focus::read_window(target.pid, target.window_id, login_requested);
-            #[cfg(not(target_os = "macos"))]
-            let now = target_focus(&target);
-            // An open dropdown (Chrome's autofill list, a <select>) takes Accessibility focus from
-            // the field it belongs to; the field is still what the human is filling.
-            (now.field.is_some() || window::popups(&target, &overlays).is_empty()).then_some(now)
-        })
-        .await
-        else {
-            return;
-        };
+    fn follow_focus(&mut self, now: Option<crate::focus::Focus>) {
         let Some(mut now) = now else {
             self.focus_lost_at = None;
             return;
@@ -910,6 +1012,11 @@ impl Peer {
     async fn drain(&mut self) -> Result<Instant, String> {
         loop {
             match self.rtc.poll_output().map_err(|e| e.to_string())? {
+                // The pacer asks for a turn after every packet. Going through tokio's timer for that,
+                // which counts in whole milliseconds, spread a 20-packet frame over 13 ms.
+                Output::Timeout(at) if at <= Instant::now() => {
+                    self.rtc.handle_input(Input::Timeout(Instant::now())).map_err(|e| e.to_string())?;
+                }
                 Output::Timeout(at) => return Ok(at),
                 Output::Transmit(t) => {
                     let _ = self.socket.send_to(&t.contents, t.destination).await;
@@ -924,9 +1031,19 @@ impl Peer {
     fn begin_video(&mut self) {
         if self.connected && self.video.is_some() {
             self.awaiting_keyframe = true;
+            self.keyframe_asked = Some(Instant::now());
             self.stats.force_keyframe.store(true, Relaxed);
             #[cfg(target_os = "macos")]
             self.capture.begin_video();
+        }
+    }
+
+    /// Asks for a keyframe unless one is on its way: another would only delay it. If that one gets
+    /// lost, the phone asks again.
+    fn ask_keyframe(&mut self) {
+        if self.keyframe_asked.is_none_or(|t| t.elapsed() >= KEYFRAME_TRAVEL) {
+            self.keyframe_asked = Some(Instant::now());
+            self.stats.force_keyframe.store(true, Relaxed);
         }
     }
 
@@ -1000,13 +1117,13 @@ impl Peer {
             Event::ChannelData(data) => {
                 println!("[session] data on unexpected channel {:?} (input={:?})", data.id, self.input);
             }
-            Event::KeyframeRequest(_) => stats.force_keyframe.store(true, Relaxed),
+            Event::KeyframeRequest(_) => self.ask_keyframe(),
             Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
                 // Leave headroom for RTX and RTCP; the floor keeps text readable.
                 let target = (estimate.as_u64() as f64 * 0.85) as u64;
                 stats.target_bitrate.store(target.clamp(MIN_BITRATE, MAX_BITRATE), Relaxed);
-                if estimate.as_u64() < ESTIMATE_FLOOR && stats.loss_permille.load(Relaxed) < REAL_LOSS_PERMILLE {
-                    self.rtc.bwe().reset(Bitrate::bps(INITIAL_ESTIMATE));
+                if let Some(restart) = self.trust.judge(estimate.as_u64(), Instant::now()) {
+                    self.rtc.bwe().reset(Bitrate::bps(restart));
                 }
             }
             Event::MediaEgressStats(s) => {
@@ -1014,6 +1131,7 @@ impl Peer {
                 stats.plis.store(s.plis, Relaxed);
                 stats.loss_permille.store(s.loss.map_or(0, |l| (l * 1000.0) as u64), Relaxed);
                 stats.rtt_ms.store(s.rtt.map_or(0, |r| r.as_millis() as u64), Relaxed);
+                self.trust.observe(s.loss.unwrap_or(0.0), s.rtt, Instant::now());
             }
             // A Wi-Fi ↔ 5G handover or a relay fallback disconnects briefly; ICE often recovers.
             Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
@@ -1038,7 +1156,7 @@ impl Peer {
         }
         if self.awaiting_keyframe {
             if !frame.keyframe {
-                self.stats.force_keyframe.store(true, Relaxed);
+                self.ask_keyframe();
                 return Ok(());
             }
             self.awaiting_keyframe = false;
@@ -1059,6 +1177,27 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::EndReason;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_low_estimate_counts_only_on_a_full_link() {
+        use super::Trust;
+        use std::time::{Duration, Instant};
+        let (mut trust, start) = (Trust::default(), Instant::now());
+        let ms = Duration::from_millis;
+        trust.observe(0.0, Some(ms(12)), start);
+        assert_eq!(trust.judge(40_000_000, start), None);
+        assert_eq!(trust.judge(1_000_000, start), Some(30_000_000), "jitter on a still page");
+        // Round trips grow: the link is full, and stays trusted with less afterwards.
+        let full = start + ms(5000);
+        trust.observe(0.0, Some(ms(140)), full);
+        assert_eq!(trust.judge(6_000_000, full), None);
+        let later = full + ms(4000);
+        trust.observe(0.0, Some(ms(15)), later);
+        assert_eq!(trust.judge(5_000_000, later), Some(9_000_000));
+        let much_later = later + ms(60_000);
+        assert!(trust.judge(5_000_000, much_later).is_some_and(|b| b > 9_000_000 && b < 30_000_000));
+    }
 
     #[test]
     fn end_messages_name_the_reason() {

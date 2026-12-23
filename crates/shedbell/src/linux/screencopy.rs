@@ -162,7 +162,9 @@ impl Screen {
         }
         let shown = state.outputs.values().find(|(_, name)| name.as_deref() == Some(output)).ok_or("the monitor is gone")?;
         let source = sources.create_source(&shown.0, &qh, ());
-        let session = captures.create_session(&source, Options::PaintCursors, &qh, ());
+        // The phone draws its own pointer; a captured one would lag behind it and show twice.
+        // Hyprland still shows one it drew itself (see `show_pointer`).
+        let session = captures.create_session(&source, Options::empty(), &qh, ());
         source.destroy();
         queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
         Ok(Self { queue, qh, state, dmabuf, session, buffers: Vec::new(), pending: None })

@@ -110,7 +110,7 @@ private final class MockShed: ShedService, @unchecked Sendable {
         return HelpRequest(id: "r_mock_remote", kind: .remote, status: .pending, reason: "Remote session", app: "Screen", agent: device)
     }
 
-    @MainActor func makeTransport(requestID: String, viewport: CGSize) -> SessionTransport { NoTransport() }
+    @MainActor func makeTransport(requestID: String, viewport: Viewport?) -> SessionTransport { NoTransport() }
 }
 
 /// Mock sheds don't stream.

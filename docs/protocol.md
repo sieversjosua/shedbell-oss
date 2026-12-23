@@ -47,7 +47,7 @@ equal the shed owner's. Others get 403.
 | GET | `/v1/changes?after=` | – | `{version}`: long poll for inboxes. Answers once a request was created or closed since version `after`, else after 25 s; at once without `after`. Then fetch `/v1/requests`. |
 | POST | `/v1/remote` | `{app?, title?, device?}` | `Request` of kind `remote` (see "Remote sessions") |
 | GET | `/v1/requests/{id}` | – | `Request` |
-| POST | `/v1/requests/{id}/session?w=&h=` | str0m/browser SDP offer JSON `{type:"offer", sdp}`. Optional query parameters `w` and `h` give the preferred window size in logical points. Linux shapes the window on connection. Sheds without resizing ignore them. | SDP answer JSON |
+| POST | `/v1/requests/{id}/session?w=&h=&density=` | str0m/browser SDP offer JSON `{type:"offer", sdp}`. Optional query parameters `w` and `h` give the preferred window size in logical points, and `density` the pixels of the phone's display per such point, which the video should match. Linux shapes the window on connection. Sheds without resizing ignore them. | SDP answer JSON |
 | POST | `/v1/requests/{id}/resolve` | `{note?, answer?}` | `Request` |
 | GET | `/v1/requests/{id}/windows` | – | `[{id, app, title}]` windows the session can switch to |
 | POST | `/v1/requests/{id}/target` | `{window: id}` or `{screen: true}` | 204; switches the live session, no reconnect |

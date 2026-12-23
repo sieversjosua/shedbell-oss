@@ -31,6 +31,9 @@ mod lan;
 mod mcp;
 mod net;
 mod pastes;
+#[cfg(target_os = "linux")]
+#[path = "linux/pointer.rs"]
+mod pointer;
 mod power;
 mod protocol;
 mod push;
@@ -79,9 +82,10 @@ SHEDBELL_TAILNET_PORT (8640), SHEDBELL_LAN_PORT (8642; session UDP uses the next
 run a second daemon beside the installed one.";
 
 /// A stop mid-session (systemd, a deploy) would leave the window in the phone's shape and a browser
-/// without its bars: put it back first.
+/// without its bars: put it back first. A crash leaves the session's screen behind: removed on start.
 #[cfg(target_os = "linux")]
 async fn restore_on_stop() {
+    let _ = tokio::task::spawn_blocking(window::restore_shape).await;
     use tokio::signal::unix::{SignalKind, signal};
     let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
         return;
