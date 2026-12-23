@@ -38,6 +38,7 @@ final class SessionWindows: NSObject, NSWindowDelegate {
         window.delegate = self
         session.onFinished = { [weak window] in window?.close() }
         session.viewport = Self.videoArea(of: window)
+        session.density = window.backingScaleFactor
         open[key] = (window, session)
         window.makeKeyAndOrderFront(nil)
         session.start()

@@ -37,6 +37,8 @@ final class MacSession: ObservableObject {
     /// The video's area in this window, in points. The shed shapes the request's window to it, so
     /// a page lays out for this window instead of for a phone.
     var viewport: CGSize?
+    /// Pixels per point of the display it is on.
+    var density: CGFloat = 2
     /// The viewport the current connection gave the shed, which its window is shaped to.
     private var shapedViewport: CGSize?
 
@@ -100,7 +102,9 @@ final class MacSession: ObservableObject {
         if !keepingVideo { hasVideo = false }
         let playout = PlayoutBuffer()
         self.playout = playout
-        let transport = WebRTCTransport(client: shed, requestID: request.id, viewport: viewport)
+        let transport = WebRTCTransport(
+            client: shed, requestID: request.id,
+            viewport: viewport.map { Viewport(size: $0, density: density) })
         shapedViewport = viewport
         self.transport = transport
         connectTask = Task { [weak self] in
