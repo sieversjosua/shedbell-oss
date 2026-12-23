@@ -91,6 +91,45 @@ final class LoginFillOfferTests: XCTestCase {
         }
     }
 
+    /// The shed can fail to read a page for a moment; choosing a login takes longer than that.
+    func testAChoiceSurvivesAMomentWithoutAField() throws {
+        var sent = [InputEvent]()
+        let fill = LoginFill { sent.append($0) }
+        let target = AutofillTarget(site: "login.example.com", window: 42)
+        let field = ShedFocus(field: .text, site: target.site, loginTarget: target)
+        fill.shedFocusChanged(field)
+        fill.start()
+        let choice = try XCTUnwrap(fill.picker)
+        fill.shedFocusChanged(ShedFocus())
+        XCTAssertEqual(fill.picker?.id, choice.id)
+        fill.picked(choice, username: "alex", password: "example")
+        XCTAssertTrue(sent.isEmpty, "typed without a field")
+        fill.shedFocusChanged(field)
+        guard sent.count == 1, case .login("alex", "example", target)? = sent.first else { return XCTFail("\(sent.count) sent") }
+        fill.shedFocusChanged(field)
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    func testALoginWaitingForItsFieldNeverGoesIntoAnother() throws {
+        let target = AutofillTarget(site: "login.example.com", window: 42)
+        for other in [
+            ShedFocus(field: .password, site: target.site, loginTarget: target),
+            ShedFocus(field: .text, site: "evil.example", loginTarget: nil),
+            ShedFocus(field: .text, site: target.site, loginTarget: AutofillTarget(site: target.site, window: 22)),
+            ShedFocus(field: nil, site: "evil.example"),
+        ] {
+            let fill = LoginFill { _ in XCTFail("Sent to another field") }
+            let field = ShedFocus(field: .text, site: target.site, loginTarget: target)
+            fill.shedFocusChanged(field)
+            fill.start()
+            let choice = try XCTUnwrap(fill.picker)
+            fill.shedFocusChanged(ShedFocus())
+            fill.picked(choice, username: "alex", password: "example")
+            fill.shedFocusChanged(other)
+            fill.shedFocusChanged(field)
+        }
+    }
+
     func testAddressKeepsTheFullHost() {
         XCTAssertEqual(
             SiteFormSheet.address(forSite: "Account.Mirakl.net")?.absoluteString, "https://account.mirakl.net/")
