@@ -34,11 +34,20 @@ mod pastes;
 mod power;
 mod protocol;
 mod push;
+#[cfg(target_os = "linux")]
+#[path = "linux/screencopy.rs"]
+mod screencopy;
 mod session;
+#[cfg(target_os = "linux")]
+#[path = "linux/sharpness.rs"]
+mod sharpness;
 mod stats;
 mod status;
 mod store;
 mod tailscale;
+#[cfg(target_os = "linux")]
+#[path = "linux/vaapi.rs"]
+mod vaapi;
 #[cfg_attr(target_os = "linux", path = "linux/window.rs")]
 mod window;
 

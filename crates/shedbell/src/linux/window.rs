@@ -124,6 +124,9 @@ pub enum Source {
 
 pub struct Filter {
     pub output: String,
+    /// The monitor's place in the layout and its pixels per point.
+    pub origin: (f64, f64),
+    pub scale: f64,
     pub frame: Rect,
 }
 
@@ -148,6 +151,8 @@ impl Source {
         Ok((
             Filter {
                 output: monitor.name,
+                origin: (monitor.x, monitor.y),
+                scale: monitor.scale,
                 frame,
             },
             None,

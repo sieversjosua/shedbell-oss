@@ -2670,6 +2670,7 @@ dependencies = [
  "apple-cf",
  "axum",
  "base64 0.22.1",
+ "cc",
  "core-foundation",
  "core-graphics",
  "enigo",
@@ -2692,6 +2693,7 @@ dependencies = [
  "tokio-rustls",
  "videotoolbox",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-misc",
  "zbus",
 ]

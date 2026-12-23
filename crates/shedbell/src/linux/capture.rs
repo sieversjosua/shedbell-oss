@@ -1,5 +1,6 @@
-//! wf-recorder captures a Hyprland desktop region directly into VAAPI surfaces and H.264.
-//! Software encoding takes over for the rest of a session if hardware startup or capture fails.
+//! Captures a region of the Hyprland desktop as H.264: with Shedbell's own capture on the GPU
+//! (screencopy.rs), else through wf-recorder with VAAPI, else through wf-recorder in software for
+//! the rest of the session.
 
 use std::error::Error;
 use std::io::Read;
@@ -12,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::screencopy::Shared;
 use crate::stats::Stats;
+use crate::vaapi::Crop;
 use crate::window::{Filter, Rect};
 
 /// wf-recorder can't make a keyframe on demand and emits one a second. A viewer that needs one (just
@@ -49,6 +52,16 @@ pub struct CaptureConfig {
     pub crop: Option<Rect>,
 }
 
+/// What screencopy.rs captures.
+pub struct Job {
+    pub output: String,
+    /// The part of the output's picture to show, in its pixels.
+    pub crop: Crop,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
 pub fn recorder() -> Option<PathBuf> {
     let local = crate::push::home_dir().join(".local/share/shedbell/deps/usr/bin/wf-recorder");
     [PathBuf::from("/usr/bin/wf-recorder"), local]
@@ -56,7 +69,12 @@ pub fn recorder() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-pub struct Capture {
+pub enum Capture {
+    Own(Arc<Shared>),
+    Recorder(Recorder),
+}
+
+pub struct Recorder {
     child: Child,
     reader: Option<std::thread::JoinHandle<()>>,
     epoch: Instant,
@@ -65,10 +83,11 @@ pub struct Capture {
 
 impl Capture {
     pub fn encoder_hung(&self) -> Option<Duration> {
-        let elapsed = self
-            .epoch
-            .elapsed()
-            .saturating_sub(Duration::from_millis(self.last_frame_ms.load(Relaxed)));
+        let (epoch, alive_ms) = match self {
+            Capture::Own(shared) => (shared.epoch, &shared.alive_ms),
+            Capture::Recorder(r) => (r.epoch, &*r.last_frame_ms),
+        };
+        let elapsed = epoch.elapsed().saturating_sub(Duration::from_millis(alive_ms.load(Relaxed)));
         (elapsed > Duration::from_secs(3)).then_some(elapsed)
     }
 
@@ -79,6 +98,15 @@ impl Capture {
 }
 
 impl Drop for Capture {
+    fn drop(&mut self) {
+        // The thread notices within a few ms. Not waited for: a hung driver would hang the session.
+        if let Capture::Own(shared) = self {
+            shared.stop.store(true, Relaxed);
+        }
+    }
+}
+
+impl Drop for Recorder {
     fn drop(&mut self) {
         // Only the recorder launched for this capture is stopped. Never pkill another recording.
         let _ = self.child.kill();
@@ -104,6 +132,12 @@ pub fn start(
         Ok(false) => {}
         Err(e) => eprintln!("[capture] cannot wake the display: {e}"),
     }
+    if stats.hardware_failures.load(Relaxed) == 0 && crate::net::flag("own_capture", true) {
+        match start_own(filter, config, stats.clone(), frames.clone()) {
+            Ok(capture) => return Ok(capture),
+            Err(e) => eprintln!("[capture] cannot capture directly ({e}); using wf-recorder"),
+        }
+    }
     if !stats.software_encoder.load(Relaxed) {
         match start_encoder(filter, config, stats.clone(), frames.clone(), false) {
             Ok(capture) => return Ok(capture),
@@ -119,6 +153,30 @@ pub fn start(
         }
     }
     start_encoder(filter, config, stats, frames, true)
+}
+
+fn start_own(
+    filter: &Filter,
+    config: &CaptureConfig,
+    stats: Arc<Stats>,
+    frames: UnboundedSender<Frame>,
+) -> Result<Capture, String> {
+    let shown = config.crop.unwrap_or(filter.frame);
+    let pixels = |points: f64| (points * filter.scale).round() as i16;
+    let crop = Crop {
+        x: pixels(shown.x - filter.origin.0),
+        y: pixels(shown.y - filter.origin.1),
+        width: pixels(shown.width),
+        height: pixels(shown.height),
+    };
+    let job = Job { output: filter.output.clone(), crop, width: config.width, height: config.height, fps: config.fps };
+    let shared = Arc::new(Shared { stop: false.into(), alive_ms: 0.into(), epoch: Instant::now() });
+    let capture = Capture::Own(shared.clone());
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || crate::screencopy::run(&job, &stats, &frames, &shared, ready_tx));
+    ready_rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "no picture from Hyprland")??;
+    println!("[encode] GPU H.264 {}x{} at up to {} fps", config.width, config.height, config.fps);
+    Ok(capture)
 }
 
 fn start_encoder(
@@ -298,12 +356,7 @@ fn start_encoder(
             }
         }
     });
-    let capture = Capture {
-        child,
-        reader: Some(reader),
-        epoch,
-        last_frame_ms,
-    };
+    let capture = Capture::Recorder(Recorder { child, reader: Some(reader), epoch, last_frame_ms });
     ready_rx
         .recv_timeout(Duration::from_secs(8))
         .map_err(|e| format!("No video from wf-recorder ({e}); see ~/.shedbell/capture.log"))?;

@@ -6,7 +6,7 @@
 //! PROBE_GAP_MS (pause after each message, default 200),
 //! PROBE_LATENCY (`<count>:<message>`: times message → visible change on a page that repaints fully
 //! on input; prints p50/p95. Covers injection, app, capture, encode and transport, not the phone's
-//! display), PROBE_LATENCY_AFTER (message that ends each round, e.g. the button's release).
+//! display), PROBE_DUMP (file that gets the received H.264 stream), PROBE_LATENCY_AFTER (message that ends each round, e.g. the button's release).
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::{Read, Write};
@@ -19,6 +19,7 @@ use shedbell_rx::{sb_client_free, sb_client_new, sb_client_send_input, sb_client
 
 static STATE: AtomicI32 = AtomicI32::new(0);
 static FRAMES: AtomicUsize = AtomicUsize::new(0);
+static DUMP: OnceLock<Option<std::fs::File>> = OnceLock::new();
 static STARTED: OnceLock<Instant> = OnceLock::new();
 /// Largest non-key frame since the last reset, and when one first beat `CHANGED_OVER`.
 static LARGEST: AtomicUsize = AtomicUsize::new(0);
@@ -32,7 +33,11 @@ const REPAINT_FACTOR: usize = 2;
 const SETTLE: Duration = Duration::from_millis(900);
 const QUIET: Duration = Duration::from_millis(250);
 
-extern "C" fn on_frame(_: *mut c_void, _: *const u8, len: usize, keyframe: bool, _: f64, _: f64) {
+extern "C" fn on_frame(_: *mut c_void, data: *const u8, len: usize, keyframe: bool, _: f64, _: f64) {
+    if let Some(dump) = DUMP.get_or_init(|| std::env::var_os("PROBE_DUMP").and_then(|p| std::fs::File::create(p).ok())) {
+        // SAFETY: the receive core hands over `len` readable bytes for the length of the call.
+        let _ = (&mut &*dump).write_all(unsafe { std::slice::from_raw_parts(data, len) });
+    }
     if FRAMES.fetch_add(1, Ordering::Relaxed) == 0 {
         println!("first frame after {} ms", STARTED.get().map_or(0, |t| t.elapsed().as_millis()));
     }
