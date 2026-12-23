@@ -18,6 +18,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::capture::{self, Capture, CaptureConfig, Frame};
+use crate::echo::Echo;
 use crate::input::Injector;
 use crate::protocol::{InputMessage, Request, TargetChoice};
 use crate::stats::Stats;
@@ -44,6 +45,10 @@ const RECENT_BEFORE_REQUEST_MS: u64 = 90_000;
 /// up to ~300 ms (measured by Sill). A 1-byte message on the `tick` channel whenever no media went
 /// out for this long keeps round trips flat on static pages.
 const TICK_INTERVAL: Duration = Duration::from_millis(30);
+/// A frame that keeps the link busy for less than this is sent again a moment later (see echo.rs).
+/// That covers most answers to a click or a letter; bigger ones wait for the phone to ask.
+const ECHO_COST: Duration = Duration::from_millis(2);
+const FRAME_AGAIN: &[Duration] = &[Duration::from_millis(7)];
 /// A keyframe asked for this recently is probably still on its way.
 const KEYFRAME_TRAVEL: Duration = Duration::from_millis(300);
 /// How long an unreachable phone may take to come back before the session ends.
@@ -213,6 +218,8 @@ impl Sessions {
             ticks: crate::net::flag("tick", true),
             trust: Trust::default(),
             last_media: Instant::now(),
+            echo: Echo::new(FRAME_AGAIN),
+            small_leaving: false,
         };
         tokio::spawn(async move {
             peer.run(frame_rx, stop_rx, control_rx).await;
@@ -648,6 +655,9 @@ struct Peer {
     ticks: bool,
     trust: Trust,
     last_media: Instant,
+    echo: Echo,
+    /// The packets on their way out belong to a small frame.
+    small_leaving: bool,
     disconnected_at: Option<Instant>,
     /// What the capture draws from; kept so a popup can widen it without looking for the window
     /// again, which would raise it and close the popup.
@@ -1010,6 +1020,9 @@ impl Peer {
 
     /// Drains str0m output until it asks to be woken at a deadline.
     async fn drain(&mut self) -> Result<Instant, String> {
+        while let Some((to, packet)) = self.echo.take(Instant::now()) {
+            let _ = self.socket.send_to(&packet, to).await;
+        }
         loop {
             match self.rtc.poll_output().map_err(|e| e.to_string())? {
                 // The pacer asks for a turn after every packet. Going through tokio's timer for that,
@@ -1017,9 +1030,15 @@ impl Peer {
                 Output::Timeout(at) if at <= Instant::now() => {
                     self.rtc.handle_input(Input::Timeout(Instant::now())).map_err(|e| e.to_string())?;
                 }
-                Output::Timeout(at) => return Ok(at),
+                Output::Timeout(at) => {
+                    self.small_leaving = false;
+                    return Ok(self.echo.next().map_or(at, |echo| echo.min(at)));
+                }
                 Output::Transmit(t) => {
                     let _ = self.socket.send_to(&t.contents, t.destination).await;
+                    if self.small_leaving {
+                        self.echo.add(Instant::now(), t.destination, &t.contents);
+                    }
                 }
                 Output::Event(event) => self.on_event(event)?,
             }
@@ -1092,6 +1111,7 @@ impl Peer {
                 match serde_json::from_slice::<InputMessage>(&data.data) {
                     Ok(InputMessage::Bye) => return Err("the phone left".into()),
                     Ok(message) => {
+                        stats.inputs.fetch_add(1, Relaxed);
                         // Never log typed or pasted content: it is often a password or code.
                         match &message {
                             InputMessage::Pointer { phase: crate::protocol::PointerPhase::Move, .. } => {}
@@ -1170,6 +1190,8 @@ impl Peer {
             .map_err(|e| e.to_string())?;
         self.stats.sent_frames.fetch_add(1, Relaxed);
         self.last_media = Instant::now();
+        let affordable = self.stats.target_bitrate.load(Relaxed) as f64 / 8.0 * ECHO_COST.as_secs_f64();
+        self.small_leaving = frame.data.len() as f64 <= affordable;
         Ok(())
     }
 }

@@ -49,6 +49,11 @@ static void quiet(void *ctx, const char *msg) { (void)ctx; (void)msg; }
 
 const char *sb_va_error(sb_va *e) { return e->error; }
 
+const char *sb_va_vendor(sb_va *e) {
+    const char *name = vaQueryVendorString(e->dpy);
+    return name ? name : "";
+}
+
 // ---- bit writer -----------------------------------------------------------------------------
 
 typedef struct { uint8_t b[256]; unsigned bits; } bw;
