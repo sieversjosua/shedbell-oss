@@ -49,10 +49,15 @@ use serde_json::json;
 
 const USAGE: &str = "shedbell: ring the owner's iPhone when an agent needs a human
 
-  shedbell request \"<reason>\" [--app APP] [--title TITLE] [--login] [--wait SECONDS]
+  shedbell request \"<reason>\" [--app APP] [--title TITLE] [--login] [--wait SECONDS] [--expires MINUTES]
       Ask the human to act on a window (sign-in, 2FA, consent, dialog).
       Prints the final request as JSON: status resolved | declined | cancelled, note, answer.
-  shedbell mcp          MCP server (stdio) with request_human / wait_for_human / cancel_human_request
+      Still pending after --wait? It stays on the phone: withdraw it when you no longer need it.
+      It ends by itself after --expires, or 12 hours after the last wait.
+  shedbell list         requests still open on this machine
+  shedbell cancel ID…   withdraw requests nobody needs any more
+  shedbell mcp          MCP server (stdio) with request_human / wait_for_human /
+                        cancel_human_request / list_human_requests
   shedbell hook claude  Claude Code hook (reads the event on stdin)
   shedbell permissions  Screen Recording / Accessibility as seen by a fresh process
   shedbell doctor       Linux only: what works on this shed, and how to fix what doesn't
@@ -87,6 +92,8 @@ async fn main() {
         None | Some("daemon") => daemon().await,
         Some("mcp") => mcp::serve().await,
         Some("request") => request(&args[1..]).await,
+        Some("list") => list_requests().await,
+        Some("cancel") => cancel_requests(&args[1..]).await,
         Some("hook") => hook::run(&args[1..]).await,
         Some("lan") => lan_command(&args[1..]).await,
         // A fresh process sees permission changes; a running one keeps what it had at launch.
@@ -163,6 +170,7 @@ async fn daemon() {
     tokio::spawn(watch_agents(app.clone()));
     tokio::spawn(serve_lan(app.clone()));
     tokio::spawn(api::sweep_remote(app.clone()));
+    tokio::spawn(api::sweep_expired(app.clone()));
     #[cfg(target_os = "linux")]
     tokio::spawn(restore_on_stop());
 
@@ -345,22 +353,64 @@ fn write_pid_file() {
     let _ = std::fs::write(dir.join("daemon.pid"), std::process::id().to_string());
 }
 
-/// `shedbell request "<reason>" [--app A] [--title T] [--login] [--wait SECONDS]`
+/// `shedbell list`
+async fn list_requests() {
+    match mcp::open_requests(&reqwest::Client::new()).await {
+        Ok(open) if open.is_empty() => println!("No open requests."),
+        Ok(open) => open.iter().for_each(|r| println!("{}", mcp::request_line(r, protocol::now_ms()))),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `shedbell cancel ID…`
+async fn cancel_requests(ids: &[String]) {
+    if ids.is_empty() || ids.iter().any(|id| id.starts_with('-')) {
+        eprintln!("usage: shedbell cancel ID…   (see `shedbell list`)");
+        std::process::exit(2);
+    }
+    let client = reqwest::Client::new();
+    let mut failed = false;
+    for id in ids {
+        match mcp::cancel(&client, id).await {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("{e}");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}
+
+/// `shedbell request "<reason>" [--app A] [--title T] [--login] [--wait SECONDS] [--expires MINUTES]`
 async fn request(args: &[String]) {
     // `--help` must not become a request (an agent once rang the phone with reason "--help").
     let Some(reason) = args.first().filter(|r| !r.starts_with('-')) else {
-        eprintln!("usage: shedbell request \"<reason>\" [--app A] [--title T] [--login] [--wait SECONDS]");
+        eprintln!("usage: shedbell request \"<reason>\" [--app A] [--title T] [--login] [--wait SECONDS] [--expires MINUTES]");
         std::process::exit(2);
     };
     let flag = |name: &str| {
         args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
     };
+    let expires_in_s = flag("--expires").map(|m| match m.parse::<u64>() {
+        Ok(minutes) => minutes.saturating_mul(60),
+        Err(_) => {
+            eprintln!("--expires takes minutes, e.g. --expires 15");
+            std::process::exit(2);
+        }
+    });
     let client = reqwest::Client::new();
     let base = format!("http://127.0.0.1:{}/v1/requests", net::local_port());
     let created: serde_json::Value = match client
         .post(&base)
         .json(&json!({
             "reason": reason, "app": flag("--app"), "title": flag("--title"), "agent": "shell",
+            "expires_in_s": expires_in_s,
             "login": args[1..].iter().any(|a| a == "--login"),
         }))
         .send()
@@ -396,4 +446,7 @@ async fn request(args: &[String]) {
         }
     };
     println!("{done}");
+    if done["status"] == "pending" {
+        eprintln!("Still open on the human's phone. No longer needed? Withdraw it: shedbell cancel {id}");
+    }
 }

@@ -81,6 +81,17 @@ final class MultiShedTests: XCTestCase {
         XCTAssertTrue(inbox.problems.isEmpty)
     }
 
+    /// Shedbell for Mac 0.2.0 answers without a revision and drops ⌘R and ⌘Space silently.
+    func testOnlyAnOldMacLacksKeys() async {
+        let current = FakeShed("mini") { _ in InboxSnapshot(requests: [], revision: 1) }
+        let inbox = InboxModel()
+        XCTAssertTrue(inbox.takesAnyKey(shedID: "mini"), "not heard from yet")
+        await inbox.refresh(sheds: [current, FakeShed("old", requests: []), FakeShed("off") { _ in throw ShedError.unreachable }])
+        XCTAssertTrue(inbox.takesAnyKey(shedID: "mini"))
+        XCTAssertFalse(inbox.takesAnyKey(shedID: "old"))
+        XCTAssertTrue(inbox.takesAnyKey(shedID: "off"), "unknown while unreachable")
+    }
+
     func testRemovingAShedDropsItsRequests() async {
         let mini = FakeShed("mini", requests: [pending("r_a", at: 300)])
         let book = FakeShed("book", requests: [pending("r_c", at: 200)])

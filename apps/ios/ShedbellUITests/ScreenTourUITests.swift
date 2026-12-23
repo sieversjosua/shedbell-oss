@@ -180,6 +180,24 @@ final class ScreenTourUITests: XCTestCase {
         shot("21-session-code")
     }
 
+    func test22SessionMenu() {
+        openDemoSession("Quarry sign-in")
+        pause(1.5)
+        app.buttons["More"].tap()
+        XCTAssertTrue(app.buttons["Reload Page"].waitForExistence(timeout: 3))
+        pause(1)
+        shot("22-session-menu")
+        app.buttons["Reload Page"].tap()
+    }
+
+    func test23InboxRecent() {
+        launch(["-mockSheds", "YES"])
+        pause(2.5)
+        app.swipeUp(velocity: .fast)
+        pause(1)
+        shot("23-inbox-recent")
+    }
+
     // MARK: - Helpers
 
     private func launch(_ arguments: [String]) {

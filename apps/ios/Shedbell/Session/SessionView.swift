@@ -490,7 +490,8 @@ struct SessionView: View {
             .disabled(!canInteract)
 
             Menu {
-                shortcuts
+                reloadButton
+                Section { shortcuts }
             } label: {
                 Image(systemName: "command")
                     .accessibilityLabel("Shortcuts")
@@ -516,10 +517,20 @@ struct SessionView: View {
         model.endRemote(on: session.shed, requestID: session.requestID)
     }
 
+    private var takesAnyKey: Bool { isDemo || model.inbox.takesAnyKey(shedID: session.shed.id) }
+
+    @ViewBuilder private var reloadButton: some View {
+        if takesAnyKey {
+            Button("Reload Page", systemImage: "arrow.clockwise") { session.send(.key(.reload)) }
+        }
+    }
+
     @ViewBuilder private var shortcuts: some View {
         Button("Switch App (⌘Tab)", systemImage: "square.on.square") { session.send(.key(.switchApp)) }
         // Spotlight by default; Raycast or Alfred where they took the shortcut over.
-        Button("Search (⌘Space)", systemImage: "magnifyingglass") { session.send(.key(.spotlight)) }
+        if takesAnyKey {
+            Button("Search (⌘Space)", systemImage: "magnifyingglass") { session.send(.key(.spotlight)) }
+        }
         Button("Escape", systemImage: "escape") { session.send(.key(.escape)) }
     }
 
@@ -537,6 +548,7 @@ struct SessionView: View {
             Menu {
                 Button("Done with note…", systemImage: "text.bubble") { showDoneNote = true }
                 Button("Can't fix…", systemImage: "xmark.circle", role: .destructive) { showDecline = true }
+                Section { reloadButton.disabled(!canInteract) }
                 Section("Keys") { shortcuts.disabled(!canInteract) }
             } label: {
                 Image(systemName: "ellipsis")

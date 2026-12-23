@@ -25,6 +25,8 @@ enum InputEvent {
         case copy, selectAll
         /// ⌘Tab and ⌘Space on a Mac (Ctrl on a Linux shed, which maps ⌘ to Ctrl).
         case switchApp, spotlight
+        /// ⌘R: a sign-in page left open for hours may no longer react to clicks.
+        case reload
 
         fileprivate var wire: (k: String, mods: [String]) {
             switch self {
@@ -45,6 +47,7 @@ enum InputEvent {
             case .selectAll: ("a", ["cmd"])
             case .switchApp: ("tab", ["cmd"])
             case .spotlight: ("space", ["cmd"])
+            case .reload: ("r", ["cmd"])
             }
         }
     }

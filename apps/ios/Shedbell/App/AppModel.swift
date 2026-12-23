@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import UIKit
 import UserNotifications
@@ -108,6 +109,7 @@ final class AppModel: ObservableObject {
     /// The client for a paired shed (a fake one in tests and screenshots).
     private let client: (PairedShed) -> any ShedService
     private var locating: Task<Void, Never>?
+    private var closedRequests: AnyCancellable?
 
     static let demoKey = "demoMode"
     private static let demoNotificationID = "demo-arrival"
@@ -124,6 +126,7 @@ final class AppModel: ObservableObject {
         #endif
         self.store = store ?? ShedStore()
         self.client = client ?? { ShedClient($0) }
+        closedRequests = inbox.$history.sink { Self.clearNotifications(of: $0) }
         // The demo survives a relaunch (reviewers may switch apps), starting over fresh.
         if UserDefaults.standard.bool(forKey: Self.demoKey) { demo = DemoShed() }
         #if DEBUG
@@ -391,6 +394,20 @@ final class AppModel: ObservableObject {
 
     func notificationArrived() {
         refreshInbox()
+    }
+
+    /// A closed request's notification would still call the human from the lock screen.
+    private static func clearNotifications(of closed: [ShedRequest]) {
+        let ids = Set(closed.map(\.request.id))
+        guard !ids.isEmpty else { return }
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let stale = await center.deliveredNotifications().filter { notification in
+                (notification.request.content.userInfo["request_id"] as? String).map(ids.contains) ?? false
+            }
+            guard !stale.isEmpty else { return }
+            center.removeDeliveredNotifications(withIdentifiers: stale.map(\.request.identifier))
+        }
     }
 
     private func refreshInbox() {

@@ -70,7 +70,7 @@ final class ASCaptureTests: XCTestCase {
 
         // 5. Done -> inbox with the undo bar
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.staticTexts["Marked as done"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 5))
         pause(0.6)
         shot("05-done-undo")
         pause(6)
@@ -107,8 +107,8 @@ final class ASCaptureTests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 3))
         pause(1.0)
         shot("04-answer")
-        app.buttons["Done"].tap()
-        XCTAssertTrue(app.staticTexts["Marked as done"].waitForExistence(timeout: 5))
+        app.buttons["Send and finish"].tap()
+        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 5))
         pause(0.6)
         shot("05-done-undo-code")
     }

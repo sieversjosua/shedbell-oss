@@ -42,14 +42,15 @@ struct HistoryRow: View {
         switch request.status {
         case .resolved: "Done"
         case .declined: "Couldn't fix"
-        case .cancelled: "Withdrawn by the agent"
+        case .cancelled: request.expired ? "Expired" : "Withdrawn by the agent"
         case .pending, .unknown: "Open"
         }
     }
 
     /// "Couldn't fix · Needs an admin password · Claude Code"
     private var detail: String {
-        [label, request.note, AgentLabel(request.agent).name, shedName]
+        // The shed's note on an expired request only repeats that for older apps.
+        [label, request.expired ? nil : request.note, AgentLabel(request.agent).name, shedName]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 

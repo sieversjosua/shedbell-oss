@@ -321,6 +321,24 @@ final class RealShedUITests: XCTestCase {
         }
     }
 
+    /// A page left open for hours may ignore clicks: the menu reloads it.
+    func testJReload() throws {
+        try open(page: "Test Sign-In")
+        try click("user")
+        showKeyboard()
+        type("half")
+        tap(app.buttons["Hide keyboard"])
+        began = Date()
+        tap(app.buttons["More"])
+        tap(app.buttons["Reload Page"])
+        note("page loaded again", eventually {
+            self.events("layout").contains { ($0["at"] as? Double ?? 0) > self.began.timeIntervalSince1970 * 1000 }
+        })
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("j-reloaded")
+        report("reload")
+    }
+
     /// Long and awkward text, typed fast.
     func test7TypeFast() throws {
         try open(page: "Test Copy Source")

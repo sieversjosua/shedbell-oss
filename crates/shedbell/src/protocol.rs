@@ -60,6 +60,32 @@ pub struct Request {
     /// …and when a phone last started a live session on it.
     #[serde(default)]
     pub session_at: Option<u64>,
+    /// How long after `created_at` the step stays useful, if the agent said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_s: Option<u64>,
+    /// When an agent last started waiting for the outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited_at: Option<u64>,
+    /// Closed (`cancelled`) because its time ran out, not because the agent withdrew it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
+}
+
+/// An agent that hasn't asked for this long has moved on. Half a day: a request from the evening is
+/// still there in the morning.
+pub const DEFAULT_LIFETIME_S: u64 = 12 * 60 * 60;
+/// What an agent may choose itself.
+pub const LIFETIME_S: std::ops::RangeInclusive<u64> = 60..=3 * 24 * 60 * 60;
+
+impl Request {
+    /// When it ends by itself. Every wait renews the default; a time the agent chose stands, since
+    /// waiting doesn't keep a sign-in code valid.
+    pub fn expires_at(&self) -> u64 {
+        match self.expires_in_s {
+            Some(seconds) => self.created_at + seconds * 1000,
+            None => self.waited_at.unwrap_or(0).max(self.created_at) + DEFAULT_LIFETIME_S * 1000,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,6 +99,9 @@ pub struct CreateRequest {
     pub agent: Option<String>,
     #[serde(default)]
     pub ask: Option<String>,
+    /// Withdraw it by itself after this many seconds, e.g. as long as a sign-in code is valid.
+    #[serde(default)]
+    pub expires_in_s: Option<u64>,
     /// Skip the push (self-tests, scripted checks). Local API only.
     #[serde(default)]
     pub silent: bool,
