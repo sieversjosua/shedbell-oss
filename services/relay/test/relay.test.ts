@@ -90,6 +90,39 @@ describe("POST /v1/handles", () => {
   });
 });
 
+describe("POST /v1/take-back", () => {
+  it("sends a silent background push naming the closed requests", async () => {
+    const ip = freshIp();
+    const handle = await createHandle(ip);
+    const calls = mockApns(() => new Response(null, { status: 200 }));
+    const response = await post("/v1/take-back", { push_handle: handle, request_ids: ["r_a", "r_b"] }, ip);
+    expect(response.status).toBe(204);
+    expect(calls[0]?.headers.get("apns-push-type")).toBe("background");
+    expect(calls[0]?.headers.get("apns-priority")).toBe("5");
+    expect(JSON.parse(calls[0]?.body ?? "")).toEqual({
+      aps: { "content-available": 1 },
+      closed_request_ids: ["r_a", "r_b"],
+    });
+  });
+
+  it("leaves the budget for calls alone", async () => {
+    const ip = freshIp();
+    const handle = await createHandle(ip);
+    mockApns(() => new Response(null, { status: 200 }));
+    for (let i = 0; i < PUSHES_PER_PHONE; i++) {
+      await post("/v1/take-back", { push_handle: handle, request_ids: ["r_a"] }, ip);
+    }
+    expect((await post("/v1/take-back", { push_handle: handle, request_ids: ["r_a"] }, ip)).status).toBe(429);
+    expect((await post("/v1/push", { push_handle: handle, request_id: "r_b" }, ip)).status).toBe(204);
+  });
+
+  it.each([[[]], [["../etc"]], ["r_a"], [Array<string>(21).fill("r_a")]])("rejects request_ids %j", async (ids) => {
+    const calls = mockApns(() => new Response(null, { status: 200 }));
+    expect((await post("/v1/take-back", { push_handle: "A".repeat(80), request_ids: ids }, freshIp())).status).toBe(400);
+    expect(calls).toHaveLength(0);
+  });
+});
+
 describe("POST /v1/push", () => {
   it("sends the fixed payload to APNs with a valid ES256 provider token", async () => {
     const ip = freshIp();

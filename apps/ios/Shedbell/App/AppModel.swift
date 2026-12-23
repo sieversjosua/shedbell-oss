@@ -400,14 +400,26 @@ final class AppModel: ObservableObject {
     private static func clearNotifications(of closed: [ShedRequest]) {
         let ids = Set(closed.map(\.request.id))
         guard !ids.isEmpty else { return }
-        Task {
-            let center = UNUserNotificationCenter.current()
-            let stale = await center.deliveredNotifications().filter { notification in
+        Task { await clearNotifications(ofRequests: ids) }
+    }
+
+    /// Returns once they are gone: a silent push wakes the app only until its handler is done.
+    @discardableResult
+    static func clearNotifications(ofRequests ids: Set<String>) async -> Bool {
+        let center = UNUserNotificationCenter.current()
+        func stale() async -> [String] {
+            await center.deliveredNotifications().filter { notification in
                 (notification.request.content.userInfo["request_id"] as? String).map(ids.contains) ?? false
-            }
-            guard !stale.isEmpty else { return }
-            center.removeDeliveredNotifications(withIdentifiers: stale.map(\.request.identifier))
+            }.map(\.request.identifier)
         }
+        let identifiers = await stale()
+        guard !identifiers.isEmpty else { return false }
+        center.removeDeliveredNotifications(withIdentifiers: identifiers)
+        for _ in 0..<20 {
+            if await stale().isEmpty { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return true
     }
 
     private func refreshInbox() {

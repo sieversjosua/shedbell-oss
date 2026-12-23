@@ -184,6 +184,7 @@ async fn daemon() {
     tokio::spawn(serve_lan(app.clone()));
     tokio::spawn(api::sweep_remote(app.clone()));
     tokio::spawn(api::sweep_expired(app.clone()));
+    tokio::spawn(api::take_back_notifications(app.clone()));
     #[cfg(target_os = "linux")]
     tokio::spawn(restore_on_stop());
 
