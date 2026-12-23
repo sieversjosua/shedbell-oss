@@ -2691,6 +2691,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "videotoolbox",
+ "wayland-client",
+ "wayland-protocols-misc",
  "zbus",
 ]
 

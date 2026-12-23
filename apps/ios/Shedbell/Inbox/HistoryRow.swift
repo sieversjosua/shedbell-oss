@@ -115,9 +115,9 @@ struct DoneView: View {
                             .foregroundStyle(.black)
                             .padding(.horizontal, 22)
                             .frame(minHeight: 46)
-                            .background(Theme.card, in: Capsule())
+                            .glass(interactive: true, in: Capsule())
                     }
-                    .buttonStyle(PressableStyle())
+                    .buttonStyle(.plain)
                     .accessibilityLabel("Undo")
                     Countdown()
                         .frame(width: 72)

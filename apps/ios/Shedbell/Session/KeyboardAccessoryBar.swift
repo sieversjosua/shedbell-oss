@@ -5,8 +5,8 @@ import UIKit
 final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
     private weak var keyInput: KeyInputView?
     private let arrowsToggle = UIButton()
-    private let arrows = KeyboardAccessoryBar.capsule()
-    private let tools = KeyboardAccessoryBar.capsule()
+    private let arrows = KeyCapsule()
+    private let tools = KeyCapsule()
     private let spacer = UIView()
     private var loginKey = UIButton()
     private var loginDivider = UIView()
@@ -17,20 +17,24 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
     private var fullWidth: [NSLayoutConstraint] = []
     private var withinSafeArea: [NSLayoutConstraint] = []
 
-    private static let keyHeight: CGFloat = 36
+    /// From iOS 26 on the keys are glass and float above the keyboard.
+    private static let isGlass = if #available(iOS 26, *) { true } else { false }
+    fileprivate static let keyHeight: CGFloat = isGlass ? 40 : 36
     private static let keyWidth: CGFloat = 33
-    private static let fill = UIColor.systemGray4
-    private static let pressedFill = UIColor.systemGray2
+    fileprivate static let fill = UIColor.systemGray4
+    private static let pressedFill = isGlass ? UIColor.label.withAlphaComponent(0.12) : .systemGray2
 
     var enableInputClicksWhenVisible: Bool { true }
 
     init(keyInput: KeyInputView) {
         self.keyInput = keyInput
-        super.init(frame: CGRect(x: 0, y: 0, width: 0, height: 48), inputViewStyle: .keyboard)
+        super.init(
+            frame: CGRect(x: 0, y: 0, width: 0, height: Self.isGlass ? 54 : 48),
+            inputViewStyle: Self.isGlass ? .default : .keyboard)
         autoresizingMask = .flexibleWidth
         allowsSelfSizing = false
 
-        let editing = Self.capsule()
+        let editing = KeyCapsule()
         add([
             textKey("Tab", label: "Tab") { $0.onKey(.tab) },
             textKey("Esc", label: "Escape") { $0.onKey(.escape) },
@@ -47,13 +51,8 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         arrows.setContentHuggingPriority(.init(100), for: .horizontal)
         arrows.isHidden = true
 
-        arrowsToggle.configuration = keyConfiguration(symbol: "arrow.up.and.down.and.arrow.left.and.right")
-        arrowsToggle.configuration?.cornerStyle = .capsule
         arrowsToggle.accessibilityLabel = "Arrow keys"
-        arrowsToggle.configurationUpdateHandler = { button in
-            button.configuration?.background.backgroundColor = button.isSelected ? .label : Self.fill
-            button.configuration?.baseForegroundColor = button.isSelected ? .systemBackground : .label
-        }
+        styleArrowsToggle()
         arrowsToggle.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             UIDevice.current.playInputClick()
@@ -72,16 +71,18 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
 
         // A saved login from this iPhone (Passwords, 1Password…), typed into the shed's field.
         loginKey = symbolKey("key", label: "Fill a saved login") { $0.onLogin() }
-        // ⌘C on the shed; the shed's clipboard watcher then offers the text as an answer.
-        let copy = symbolKey("doc.on.doc", label: "Copy on shed") { $0.onKey(.copy) }
-        add([loginKey, copy, makePasteControl(target: keyInput)], to: tools)
-        loginDivider = tools.arrangedSubviews[1]
+        // ⌘C on the shed; what it copies comes to this iPhone. In words: its symbol looks like the
+        // paste control's, which iOS draws.
+        let copy = textKey("Copy", label: "Copy on shed", width: 44) { $0.onKey(.copy) }
+        add([loginKey, copy], to: tools)
+        let paste = makePasteControl(target: keyInput)
+        loginDivider = tools.stack.arrangedSubviews[1]
 
-        let dismiss = symbolKey("keyboard.chevron.compact.down", label: "Hide keyboard", resting: Self.fill) {
-            _ = $0.resignFirstResponder()
-        }
+        let dismiss = UIButton(configuration: Self.standalone(symbol: "keyboard.chevron.compact.down"))
+        dismiss.accessibilityLabel = "Hide keyboard"
+        dismiss.addAction(primaryAction { _ = $0.resignFirstResponder() }, for: .primaryActionTriggered)
 
-        let row = UIStackView(arrangedSubviews: [editing, arrowsToggle, arrows, loginOffer, spacer, tools, dismiss])
+        let row = UIStackView(arrangedSubviews: [editing, arrowsToggle, arrows, loginOffer, spacer, tools, paste, dismiss])
         row.alignment = .center
         row.spacing = 7
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -89,9 +90,9 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         NSLayoutConstraint.activate([
             row.topAnchor.constraint(equalTo: topAnchor),
             row.bottomAnchor.constraint(equalTo: bottomAnchor),
-            arrowsToggle.widthAnchor.constraint(equalToConstant: 38),
+            arrowsToggle.widthAnchor.constraint(equalToConstant: Self.isGlass ? Self.keyHeight : 38),
             arrowsToggle.heightAnchor.constraint(equalToConstant: Self.keyHeight),
-            dismiss.widthAnchor.constraint(equalToConstant: 38),
+            dismiss.widthAnchor.constraint(equalToConstant: Self.isGlass ? Self.keyHeight : 38),
             dismiss.heightAnchor.constraint(equalToConstant: Self.keyHeight),
             loginOffer.heightAnchor.constraint(equalToConstant: Self.keyHeight),
         ])
@@ -129,6 +130,7 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
     func showArrows(_ shown: Bool) {
         guard shown != arrowsToggle.isSelected else { return }
         arrowsToggle.isSelected = shown
+        styleArrowsToggle()
         arrowsToggle.accessibilityTraits = shown ? [.button, .selected] : .button
         if !shown { stopRepeating() }
         UIView.animate(withDuration: 0.22, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
@@ -152,10 +154,7 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         loginOffer.isHidden = !offerShown
         guard let offer else { return }
 
-        var configuration = UIButton.Configuration.filled()
-        configuration.cornerStyle = .capsule
-        configuration.baseBackgroundColor = .label
-        configuration.baseForegroundColor = .systemBackground
+        var configuration = Self.standalone(symbol: nil, prominent: true)
         configuration.imagePadding = 5
         configuration.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 12)
         configuration.titleLineBreakMode = .byTruncatingMiddle
@@ -180,46 +179,60 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
     /// `mediamarktsaturn.mirakl.net` → `mirakl.net`: the name a saved login is found by.
     static func shortSite(_ host: String) -> String {
         let labels = host.split(separator: ".")
-        guard labels.count > 2 else { return host }
+        guard labels.count > 2, labels.last?.allSatisfy(\.isNumber) == false else { return host }
         // Two-part suffixes like co.uk keep three labels.
         let keep = labels[labels.count - 2].count <= 3 && labels.last?.count == 2 ? 3 : 2
         return labels.suffix(keep).joined(separator: ".")
     }
 
+    /// Beside the capsules rather than in one: clipped by a rounded parent, iOS draws it as a blank
+    /// box and ignores taps on it.
     private func makePasteControl(target: KeyInputView) -> UIPasteControl {
         let configuration = UIPasteControl.Configuration()
         configuration.displayMode = .iconOnly
         configuration.cornerStyle = .capsule
         configuration.baseForegroundColor = .label
         // A solid color: iOS only takes the tap from a paste control it can tell is legible.
-        configuration.baseBackgroundColor = Self.fill
+        configuration.baseBackgroundColor = Self.isGlass ? .white : Self.fill
         let control = UIPasteControl(configuration: configuration)
         control.target = target
         control.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            control.widthAnchor.constraint(equalToConstant: Self.keyWidth),
-            control.heightAnchor.constraint(equalToConstant: Self.keyHeight - 4),
+            control.widthAnchor.constraint(equalToConstant: 44),
+            control.heightAnchor.constraint(equalToConstant: Self.keyHeight),
         ])
         return control
     }
 
-    private static func capsule() -> UIStackView {
-        let stack = UIStackView()
-        stack.alignment = .center
-        stack.backgroundColor = fill
-        stack.layer.cornerRadius = keyHeight / 2
-        stack.layer.cornerCurve = .continuous
-        stack.clipsToBounds = true
-        stack.isLayoutMarginsRelativeArrangement = true
-        // Reaching into iPhone Duo's camera column must not widen the capsule.
-        stack.insetsLayoutMarginsFromSafeArea = false
-        stack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 0, leading: 3, bottom: 0, trailing: 3)
-        stack.heightAnchor.constraint(equalToConstant: keyHeight).isActive = true
-        return stack
+    /// A button of its own beside the capsules, black when `prominent`.
+    private static func standalone(symbol: String?, prominent: Bool = false) -> UIButton.Configuration {
+        var configuration: UIButton.Configuration
+        if #available(iOS 26, *) {
+            configuration = prominent ? .prominentGlass() : .glass()
+            if prominent { configuration.baseBackgroundColor = .black }
+        } else {
+            configuration = .filled()
+            configuration.baseBackgroundColor = prominent ? .black : fill
+        }
+        // Fixed: on black glass the system colors turn into their dark versions.
+        configuration.baseForegroundColor = prominent ? .white : .label
+        configuration.cornerStyle = .capsule
+        configuration.contentInsets = .zero
+        if let symbol { configuration.image = keyImage(symbol) }
+        return configuration
+    }
+
+    private func styleArrowsToggle() {
+        arrowsToggle.configuration = Self.standalone(
+            symbol: "arrow.up.and.down.and.arrow.left.and.right", prominent: arrowsToggle.isSelected)
+    }
+
+    private static func keyImage(_ symbol: String) -> UIImage? {
+        UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium))
     }
 
     /// Adds the keys with a hairline between them.
-    private func add(_ keys: [UIView], to capsule: UIStackView) {
+    private func add(_ keys: [UIView], to capsule: KeyCapsule) {
         for (index, key) in keys.enumerated() {
             if index > 0 {
                 let divider = UIView()
@@ -229,9 +242,9 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
                     divider.widthAnchor.constraint(equalToConstant: 1),
                     divider.heightAnchor.constraint(equalToConstant: 16),
                 ])
-                capsule.addArrangedSubview(divider)
+                capsule.stack.addArrangedSubview(divider)
             }
-            capsule.addArrangedSubview(key)
+            capsule.stack.addArrangedSubview(key)
         }
     }
 
@@ -240,26 +253,25 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         configuration.baseForegroundColor = .label
         configuration.cornerStyle = .capsule
         configuration.contentInsets = .zero
-        if let symbol {
-            configuration.image = UIImage(
-                systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium))
-        }
+        if let symbol { configuration.image = Self.keyImage(symbol) }
         return configuration
     }
 
-    private func textKey(_ title: String, label: String, action: @escaping @MainActor (KeyInputView) -> Void) -> UIButton {
+    private func textKey(
+        _ title: String, label: String, width: CGFloat = 37, action: @escaping @MainActor (KeyInputView) -> Void
+    ) -> UIButton {
         var configuration = keyConfiguration()
         configuration.attributedTitle = AttributedString(
             title, attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 14, weight: .medium)]))
-        let button = key(configuration, label: label, width: 37)
+        let button = key(configuration, label: label, width: width)
         button.addAction(primaryAction(action), for: .primaryActionTriggered)
         return button
     }
 
     private func symbolKey(
-        _ symbol: String, label: String, resting: UIColor = .clear, action: @escaping @MainActor (KeyInputView) -> Void
+        _ symbol: String, label: String, action: @escaping @MainActor (KeyInputView) -> Void
     ) -> UIButton {
-        let button = key(keyConfiguration(symbol: symbol), label: label, width: Self.keyWidth, resting: resting)
+        let button = key(keyConfiguration(symbol: symbol), label: label, width: Self.keyWidth)
         button.addAction(primaryAction(action), for: .primaryActionTriggered)
         return button
     }
@@ -289,13 +301,11 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         return button
     }
 
-    private func key(
-        _ configuration: UIButton.Configuration, label: String, width: CGFloat, resting: UIColor = .clear
-    ) -> UIButton {
+    private func key(_ configuration: UIButton.Configuration, label: String, width: CGFloat) -> UIButton {
         let button = UIButton(configuration: configuration)
         button.accessibilityLabel = label
         button.configurationUpdateHandler = { button in
-            button.configuration?.background.backgroundColor = button.isHighlighted ? Self.pressedFill : resting
+            button.configuration?.background.backgroundColor = button.isHighlighted ? Self.pressedFill : .clear
         }
         button.translatesAutoresizingMaskIntoConstraints = false
         // Weaker than the arrows' equal widths, which let them share a wider capsule.
@@ -337,4 +347,45 @@ final class KeyboardAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         UIDevice.current.playInputClick()
         keyInput?.onKey(key)
     }
+}
+
+/// Keys that belong together, on one piece of glass (a flat capsule before iOS 26).
+private final class KeyCapsule: UIView {
+    let stack = UIStackView()
+
+    init() {
+        super.init(frame: .zero)
+        stack.alignment = .center
+        stack.isLayoutMarginsRelativeArrangement = true
+        // Reaching into iPhone Duo's camera column must not widen the capsule.
+        stack.insetsLayoutMarginsFromSafeArea = false
+        stack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 0, leading: 3, bottom: 0, trailing: 3)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        if #available(iOS 26, *) {
+            let effect = UIGlassEffect(style: .regular)
+            effect.isInteractive = true
+            let glass = UIVisualEffectView(effect: effect)
+            glass.cornerConfiguration = .capsule()
+            glass.frame = bounds
+            glass.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            addSubview(glass)
+            glass.contentView.addSubview(stack)
+        } else {
+            backgroundColor = KeyboardAccessoryBar.fill
+            layer.cornerRadius = KeyboardAccessoryBar.keyHeight / 2
+            layer.cornerCurve = .continuous
+            clipsToBounds = true
+            addSubview(stack)
+        }
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            heightAnchor.constraint(equalToConstant: KeyboardAccessoryBar.keyHeight),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 }

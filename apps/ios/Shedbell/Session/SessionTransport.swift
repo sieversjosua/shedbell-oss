@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// The video and input path of one connection attempt. `SessionController` owns the lifecycle and
 /// the request; a transport only delivers frames into a `PlayoutBuffer` and carries input back.
@@ -22,6 +23,7 @@ final class WebRTCTransport: SessionTransport {
     private let viewport: CGSize?
     private var connection: StreamConnection?
     private var closed = false
+    private let log = Logger(subsystem: "com.shedbell.app", category: "session")
 
     init(client: ShedClient, requestID: String, viewport: CGSize?) {
         self.client = client
@@ -35,6 +37,7 @@ final class WebRTCTransport: SessionTransport {
 
     func open(playout: PlayoutBuffer, onEvent: @escaping @Sendable (StreamEvent) -> Void) async throws {
         let host = client.host
+        let began = ContinuousClock.now
         // sb_client_new resolves the host, which can block.
         let opening = Task.detached(priority: .userInitiated) {
             try StreamConnection.open(host: host, playout: playout, onEvent: onEvent)
@@ -59,8 +62,10 @@ final class WebRTCTransport: SessionTransport {
             throw CancellationError()
         }
         self.connection = connection
+        let offered = ContinuousClock.now
         let answer = try await client.openSession(requestID: requestID, offer: offer, viewport: viewport)
         guard !closed, !Task.isCancelled else { throw CancellationError() }
+        log.info("offer in \((offered - began).milliseconds) ms, answer in \((ContinuousClock.now - offered).milliseconds) ms")
         // On failure the core reports the reason through `onEvent`.
         connection.start(answer: answer)
     }
@@ -75,4 +80,8 @@ final class WebRTCTransport: SessionTransport {
         connection?.close()
         connection = nil
     }
+}
+
+extension Duration {
+    var milliseconds: Int { Int(self / .milliseconds(1)) }
 }

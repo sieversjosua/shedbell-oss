@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 
 /// Drives the demo end to end like a reviewer: Try the Demo, both requests, the trackpad, the
@@ -128,6 +129,7 @@ final class DemoFlowUITests: XCTestCase {
         pad.click()
         let chip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Use text copied'")).firstMatch
         XCTAssertTrue(chip.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Copied to this iPhone"].waitForExistence(timeout: 2))
         pause(0.6)
         screenshot("demo-chip")
 
@@ -203,25 +205,30 @@ final class DemoFlowUITests: XCTestCase {
         XCTAssertTrue(signIn.waitForExistence(timeout: 8), "the request is still open")
     }
 
-    /// The keyboard slides over the bottom bar: only the video makes room for it, and all of it is
-    /// back in place once the keyboard is gone. It stays gone, too.
+    /// The keyboard slides over the bottom bar: only the video makes room for it, at the size it had,
+    /// and all of it is back in place once the keyboard is gone. It stays gone, too.
     func testKeyboardOnlyMovesTheVideo() throws {
         openDemo()
         let signIn = row("Quarry sign-in")
         XCTAssertTrue(signIn.waitForExistence(timeout: 5))
         signIn.tap()
-        let pad = try Trackpad(app: app)
+        var pad = try Trackpad(app: app)
         pause(1)
         let done = app.buttons["Done"]
         let bar = done.frame
         let video = pad.canvas.frame
+        pad.move(to: Target.emailField)
+        pad.click()
+        pause(1)
 
         app.buttons["Show keyboard"].tap()
         let hide = app.buttons["Hide keyboard"]
         XCTAssertTrue(hide.waitForExistence(timeout: 3))
         pause(1)
-        XCTAssertEqual(pad.canvas.frame.minY, video.minY)
-        XCTAssertLessThanOrEqual(pad.canvas.frame.maxY, hide.frame.minY)
+        let shown = AVMakeRect(aspectRatio: CGSize(width: 480, height: 700), insideRect: pad.canvas.frame)
+        let before = AVMakeRect(aspectRatio: CGSize(width: 480, height: 700), insideRect: video)
+        XCTAssertEqual(shown.width, before.width, accuracy: 2, "the window must not shrink")
+        XCTAssertFalse(app.buttons["Fit"].exists)
 
         pad.keyboardKey("Hide keyboard")
         pause(1)
@@ -245,6 +252,9 @@ final class DemoFlowUITests: XCTestCase {
         XCTAssertTrue(copy.waitForExistence(timeout: 3))
         XCTAssertFalse(left.exists)
         pause(1)
+        pad.keyboardKey("Copy on shed")
+        XCTAssertTrue(app.staticTexts["Nothing copied. Select text first."].waitForExistence(timeout: 4))
+        screenshot("demo-nothing-copied")
         pad.keyboardKey("Arrow keys")
         XCTAssertTrue(left.waitForExistence(timeout: 2))
         XCTAssertFalse(copy.exists)
@@ -369,15 +379,14 @@ final class DemoFlowUITests: XCTestCase {
         pause(0.5)
         screenshot("demo-code-button")
         code.tap()
-        let codeSheet = app.navigationBars["Code for example.com"]
-        XCTAssertTrue(codeSheet.waitForExistence(timeout: 3))
-        XCTAssertTrue(app.webViews.textFields["Code"].waitForExistence(timeout: 5))
+        let codeField = app.webViews.textFields["Code"]
+        XCTAssertTrue(codeField.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Code for example.com"].exists)
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3), "no keyboard, no suggestions")
         pause(0.8)
         screenshot("demo-code-sheet")
-        // Not a code after all: Cancel brings the login button back. On iPhone Duo it sits in the
-        // camera column, outside the navigation bar.
-        app.buttons["cancelForm"].tap()
+        // Not a code after all: Cancel brings the login button back.
+        app.buttons["Cancel code"].tap()
         XCTAssertTrue(login.waitForExistence(timeout: 3))
 
         pad = try Trackpad(app: app, cursor: pad.cursor)
@@ -422,9 +431,8 @@ final class DemoFlowUITests: XCTestCase {
         XCTAssertTrue(code.waitForExistence(timeout: 3))
         UIPasteboard.general.string = "123456"
         code.tap()
-        let codeSheet = app.navigationBars["Code for example.com"]
-        XCTAssertTrue(codeSheet.waitForExistence(timeout: 3))
-        XCTAssertTrue(app.webViews.textFields["Code"].waitForExistence(timeout: 5))
+        let codeField = app.webViews.textFields["Code"]
+        XCTAssertTrue(codeField.waitForExistence(timeout: 5))
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
         pause(1)
         screenshot("demo-code-paste")
@@ -433,7 +441,7 @@ final class DemoFlowUITests: XCTestCase {
         XCTAssertEqual(paste.midY, app.webViews.textFields["Code"].frame.midY, accuracy: 4, "beside the field")
         // iOS 27 gives XCUITest no hit point for it.
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: paste.midX, dy: paste.midY)).tap()
-        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: codeSheet)
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: codeField)
         waitForExpectations(timeout: 3)
         XCTAssertTrue(login.waitForExistence(timeout: 3), "the code is in, the login button is back")
     }
@@ -480,7 +488,7 @@ private enum Target {
     static let copyCode = CGPoint(x: 240.0 / 480, y: 331.0 / 700)
 }
 
-/// Moves the session's relative cursor by dragging on the canvas, like a finger would.
+/// Aims with the session's cursor by dragging on the canvas, like a finger would.
 private struct Trackpad {
     let app: XCUIApplication
     let canvas: XCUIElement
@@ -524,8 +532,11 @@ private struct Trackpad {
         cursor = target
     }
 
+    /// Taps where the cursor is: that clicks there whether the cursor still shows or not.
     func click() {
-        canvas.tap()
+        let frame = AVMakeRect(aspectRatio: CGSize(width: 480, height: 700), insideRect: canvas.frame)
+        app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: frame.minX + cursor.x * frame.width, dy: frame.minY + cursor.y * frame.height)).tap()
         Thread.sleep(forTimeInterval: 0.3)
     }
 

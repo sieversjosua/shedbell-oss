@@ -67,7 +67,7 @@ struct SetupView: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
-            .safeAreaInset(edge: .bottom, spacing: 0) { actions }
+            .bottomActions(fallback: Color(.systemBackground)) { actions }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(isPresented: $manual) {
                 ManualAddressView { host in onConnected(host, nil) }
@@ -99,7 +99,7 @@ struct SetupView: View {
                     .font(.body.weight(.semibold))
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .prominentButton()
             .foregroundStyle(Color(.systemBackground)) // the tint is black/white, so the label flips with it
             .controlSize(.large)
 
@@ -112,7 +112,6 @@ struct SetupView: View {
         .padding(.bottom, 8)
         .frame(maxWidth: 520)
         .frame(maxWidth: .infinity)
-        .background(Color(.systemBackground))
     }
 
     private func scannerDismissed() {

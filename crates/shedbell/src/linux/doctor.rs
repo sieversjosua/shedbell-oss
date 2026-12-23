@@ -39,13 +39,12 @@ fn flag_is_set() -> bool {
 
 pub fn checks() -> Vec<Check> {
     let granted = crate::status::permissions();
-    let keyboard = crate::input::keyboard();
     let mut checks = vec![
         check("Hyprland session", granted.accessibility && crate::window::command(&["version"]).is_ok(),
             "Start Shedbell inside the Hyprland session: systemctl --user import-environment WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR, then restart shedbell.service"),
         check("Screen capture (wf-recorder)", crate::capture::recorder().is_some(), "Install wf-recorder"),
         check("Hardware video encoding", render_device(), "No GPU render device: streams fall back to software H.264"),
-        check("Typing (wtype)", keyboard.is_file() || on_path("wtype"), "Run scripts/install-linux.sh"),
+        check("Typing (virtual keyboard)", crate::keyboard::Keyboard::connect().is_ok(), "The compositor must support zwp_virtual_keyboard_v1"),
         check("Clipboard (wl-clipboard)", on_path("wl-copy") && on_path("wl-paste"), "Install wl-clipboard"),
         check("Accessibility bus (AT-SPI)", crate::atspi::connected(), "Install at-spi2-core"),
         check("Saved logins in Chrome", flag_is_set(), "Run scripts/install-linux.sh, then restart Chrome"),

@@ -118,10 +118,10 @@ impl Push {
         }
         let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
         let mut devices = self.lock();
+        // Never by name: iOS calls every phone "iPhone", and two of them would push each other out.
+        // What a reinstalled app leaves behind goes with its first failed push.
         devices.retain(|d| {
-            d.name != device.name
-                && !same(&d.apns_token, &device.apns_token)
-                && !same(&d.push_handle, &device.push_handle)
+            !same(&d.apns_token, &device.apns_token) && !same(&d.push_handle, &device.push_handle)
         });
         println!(
             "[push] registered {} ({:?}{}{})",
@@ -458,9 +458,12 @@ mod tests {
         assert!(push.register(device("Renamed", Some("handle-1"), None)));
         assert!(push.register(device("iPad", None, Some("token-2"))));
         assert_eq!(push.mode().1, 2);
+        // Another phone with the same name is another phone.
+        assert!(push.register(device("iPad", None, Some("token-3"))));
+        assert_eq!(push.mode().1, 3);
         let saved: Vec<Device> =
             serde_json::from_str(&std::fs::read_to_string(dir.join("devices.json")).unwrap()).unwrap();
-        assert_eq!(saved.len(), 2);
+        assert_eq!(saved.len(), 3);
         assert_eq!(saved[0].name, "Renamed");
         // Absent fields stay absent on disk.
         assert!(!std::fs::read_to_string(dir.join("devices.json")).unwrap().contains("null"));

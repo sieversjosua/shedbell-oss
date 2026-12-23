@@ -33,11 +33,8 @@ struct FinishSheet: View {
                 Spacer()
                 Button { dismiss() } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.black)
-                        .frame(width: 30, height: 30)
-                        .background(Theme.soft, in: Circle())
                 }
+                .buttonStyle(RoundChromeButtonStyle())
                 .accessibilityLabel("Close")
             }
 
@@ -81,9 +78,8 @@ struct FinishSheet: View {
         .padding(.horizontal, 20)
         .padding(.top, 20)
         .padding(.bottom, 8)
-        .background(Theme.card.ignoresSafeArea())
         .presentationDetents([.medium, .large])
-        .presentationCornerRadius(Theme.cardRadius)
+        .modifier(PlainSheet())
         .animation(.easeInOut(duration: 0.2), value: notice)
         .animation(.easeInOut(duration: 0.2), value: trimmed.isEmpty)
         .sensoryFeedback(.success, trigger: filled)
@@ -128,6 +124,19 @@ struct FinishSheet: View {
         .padding(.trailing, 4)
         .frame(minHeight: 60)
         .background(Theme.soft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    /// Before iOS 26 the sheet is a white card; from then on the system's own glass sheet.
+    private struct PlainSheet: ViewModifier {
+        func body(content: Content) -> some View {
+            if #available(iOS 26, *) {
+                content
+            } else {
+                content
+                    .background(Theme.card.ignoresSafeArea())
+                    .presentationCornerRadius(Theme.cardRadius)
+            }
+        }
     }
 
     private func copiedChip(_ length: Int) -> some View {

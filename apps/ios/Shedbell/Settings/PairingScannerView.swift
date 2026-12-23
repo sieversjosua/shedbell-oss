@@ -156,7 +156,7 @@ struct PairingScannerView: View {
                 Image(systemName: "xmark")
                     .font(.body.weight(.semibold))
                     .frame(width: 44, height: 44)
-                    .background(.ultraThinMaterial, in: Circle())
+                    .glass(tint: nil, interactive: true, in: Circle(), fallback: .ultraThinMaterial)
             }
             .accessibilityLabel("Close")
             Spacer()
@@ -187,7 +187,7 @@ struct PairingScannerView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
                         .frame(minHeight: 44)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .glass(tint: nil, interactive: true, in: Capsule(), fallback: .ultraThinMaterial)
                 }
             }
             .foregroundStyle(.white)
@@ -264,7 +264,7 @@ struct PairingStatusCard: View {
         }
         .padding(18)
         .fixedSize(horizontal: false, vertical: true)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .glass(tint: nil, in: RoundedRectangle(cornerRadius: 28, style: .continuous), fallback: .regularMaterial)
     }
 
     @ViewBuilder

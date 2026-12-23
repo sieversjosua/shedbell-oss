@@ -55,7 +55,7 @@ struct GestureHint: View {
             Image(systemName: "hand.draw")
                 .font(.title3)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Drag to move the pointer, tap to click")
+                Text("Tap to click, drag to aim with the pointer")
                     .font(.footnote.weight(.semibold))
                 Text("Pinch to zoom, two fingers to scroll")
                     .font(.caption)
@@ -65,9 +65,7 @@ struct GestureHint: View {
         .foregroundStyle(.white)
         .padding(.horizontal, 18)
         .padding(.vertical, 11)
-        .background(.black.opacity(0.86), in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 1))
-        .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+        .glass(tint: .black.opacity(0.8), in: Capsule(), fallback: .black.opacity(0.86), raised: true)
         .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
     }

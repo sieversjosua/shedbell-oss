@@ -132,7 +132,7 @@ struct ShedClient: Sendable {
     }
 
     /// Windows on the shed that a running session can switch to.
-    /// Text the human copied on the shed (≤ 4 KB), or nil when nothing usable is copied.
+    /// Text the human copied on the shed (≤ 256 KB), or nil when nothing usable is copied.
     func clipboard(requestID: String) async throws -> String? {
         do {
             let data = try await perform("GET", "/v1/requests/\(escape(requestID))/clipboard")

@@ -22,6 +22,8 @@ final class MacSession: ObservableObject {
     @Published private(set) var playout: PlayoutBuffer?
     /// A frame is on screen (it stays up while a dropped connection comes back).
     @Published private(set) var hasVideo = false
+    /// Live, but nothing arrives from the other machine right now: the picture is old.
+    @Published private(set) var isQuiet = false
     @Published private(set) var isFinishing = false
     @Published var actionError: String?
     /// Text copied on the other machine and put on this Mac's clipboard, briefly shown.
@@ -109,6 +111,7 @@ final class MacSession: ObservableObject {
     /// The window closed. A remote session ends with it; an agent's request stays pending.
     func windowClosed() {
         generation += 1
+        transport?.send(.bye)
         teardown()
         if isRemote, !finished, phase != .closed, !isEnded {
             let shed = shed, id = request.id
@@ -152,6 +155,10 @@ final class MacSession: ObservableObject {
     // MARK: - Input
 
     func send(_ event: InputEvent) {
+        switch event {
+        case .pointer(.move, _, _), .scroll: break
+        default: playout?.hurry()
+        }
         transport?.send(event)
     }
 
@@ -243,7 +250,9 @@ final class MacSession: ObservableObject {
             retries.streamUp()
             phase = .live
             reshapeIfNeeded()
-        case .inputReady, .focus, .filled:
+        case .quiet(let quiet):
+            isQuiet = quiet
+        case .inputReady, .focus, .filled, .clipboardTooLong:
             break
         case .clipboard:
             Task { await takeCopiedText() }
@@ -284,6 +293,7 @@ final class MacSession: ObservableObject {
     }
 
     private func teardown() {
+        isQuiet = false
         retryTask?.cancel()
         retryTask = nil
         connectTask?.cancel()

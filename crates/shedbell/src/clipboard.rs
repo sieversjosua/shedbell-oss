@@ -6,10 +6,13 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::pastes::Pastes;
+
 /// Longest text the phone may fetch, in UTF-8 bytes after trimming.
-pub const MAX_BYTES: usize = 4096;
+pub const MAX_BYTES: usize = 256 * 1024;
 /// How often a session checks whether the clipboard changed. One `changeCount` call per tick.
 const POLL: Duration = Duration::from_millis(300);
 /// Strings longer than this (UTF-16 units) are not even copied out of the pasteboard.
@@ -57,7 +60,7 @@ static OWN_COUNT: AtomicIsize = AtomicIsize::new(-1);
 
 /// Brackets a clipboard write by Shedbell: `f` runs with watchers paused, and the resulting change
 /// is remembered as ours.
-pub fn own_write<T>(f: impl FnOnce() -> T) -> T {
+fn own_write<T>(f: impl FnOnce() -> T) -> T {
     OWN_WRITE.store(true, Ordering::SeqCst);
     let result = f();
     OWN_COUNT.store(pasteboard::change_count(), Ordering::SeqCst);
@@ -65,10 +68,42 @@ pub fn own_write<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
+static PASTES: Mutex<Pastes<Option<Vec<u8>>>> = Mutex::new(Pastes::new());
+
+fn pastes() -> MutexGuard<'static, Pastes<Option<Vec<u8>>>> {
+    PASTES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Pastes like a person would: puts `text` on the clipboard, lets `press` send the shortcut, and
+/// brings the previous text back shortly after the last paste, unless the human copied something
+/// meanwhile.
+pub fn paste(text: &str, restore_after: Duration, press: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let set = |bytes: &[u8]| -> Result<(), String> {
+        let mut child = Command::new("/usr/bin/pbcopy").stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        child.stdin.take().ok_or("pbcopy stdin")?.write_all(bytes).map_err(|e| e.to_string())?;
+        child.wait().map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    let ticket = pastes().begin(|| Command::new("/usr/bin/pbpaste").output().ok().map(|o| o.stdout));
+    let pressed = own_write(|| set(text.as_bytes())).and_then(|()| press());
+    std::thread::spawn(move || {
+        std::thread::sleep(restore_after);
+        // Held while restoring, so a paste starting now saves the human's content, not ours.
+        let mut pastes = pastes();
+        let ours = pasteboard::change_count() == OWN_COUNT.load(Ordering::SeqCst);
+        if let Some(previous) = pastes.finish(ticket).flatten().filter(|_| ours) {
+            let _ = own_write(|| set(&previous));
+        }
+    });
+    pressed
+}
+
 /// Watches the clipboard on its own thread while `alive` says so, and calls `changed` with the
-/// character count whenever it changes to offerable text. Never touches the media path: one
+/// character count whenever it changes to offerable text (`None`: too long to offer). Never touches the media path: one
 /// cheap `changeCount` query per 300 ms, and the text is only read when the count moved.
-pub fn watch(alive: impl Fn() -> bool + Send + 'static, changed: impl Fn(usize) + Send + 'static) {
+pub fn watch(alive: impl Fn() -> bool + Send + 'static, changed: impl Fn(Option<usize>) + Send + 'static) {
     let spawned = std::thread::Builder::new()
         .name("clipboard-watch".into())
         .spawn(move || {
@@ -86,8 +121,10 @@ pub fn watch(alive: impl Fn() -> bool + Send + 'static, changed: impl Fn(usize) 
                 if count == OWN_COUNT.load(Ordering::SeqCst) {
                     continue;
                 }
-                if let Copied::Text(text) = read() {
-                    changed(text.chars().count());
+                match read() {
+                    Copied::Text(text) => changed(Some(text.chars().count())),
+                    Copied::TooLong => changed(None),
+                    Copied::Nothing => {}
                 }
             }
         });
@@ -209,8 +246,8 @@ mod tests {
             Copied::Text("a".repeat(MAX_BYTES))
         );
         assert_eq!(clean(&"a".repeat(MAX_BYTES + 1)), Copied::TooLong);
-        // The limit is in bytes: 2000 three-byte characters exceed it.
-        assert_eq!(clean(&"€".repeat(2000)), Copied::TooLong);
+        // The limit is in bytes, not characters.
+        assert_eq!(clean(&"€".repeat(MAX_BYTES / 2)), Copied::TooLong);
     }
 
     /// Uses the real clipboard and restores it afterwards. Run on purpose:
@@ -251,7 +288,7 @@ mod tests {
         alive.store(false, Ordering::SeqCst);
         let announced = seen.lock().unwrap().clone();
         copy(&backup);
-        assert_eq!(announced, vec![9]);
+        assert_eq!(announced, vec![Some(9)]);
     }
 
     #[test]

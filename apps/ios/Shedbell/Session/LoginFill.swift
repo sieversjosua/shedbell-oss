@@ -15,20 +15,28 @@ final class LoginFill {
         case pickLogin(site: String?, field: ShedFocus.Field)
         /// The username step of a two-step login is done; its password waits for this password field.
         case typePassword(site: String?)
-        /// The password just went in and this site now asks for text: most likely its one-time code.
+        /// The field asks for a one-time code, or a password just went in and this site now asks for
+        /// text: most likely its code.
         case enterCode(site: String?)
     }
 
     struct Picker: Identifiable {
         let id = UUID()
         let address: URL
+        /// Empty outside a browser (codes only).
         let site: String
         let field: ShedFocus.Field
+        /// A one-time code rather than a login.
+        var code = false
     }
 
     private(set) var picker: Picker?
     private(set) var offer: Offer?
     var macTarget: AutofillTarget? { focus?.onePassword }
+    /// Where the focused field is in the shed's window, as fractions.
+    var fieldPlace: CGPoint? { focus?.place }
+    /// The shed says a field has focus, so the keyboard is for it.
+    var hasField: Bool { focus?.field != nil }
     var browserSite: String? { focus?.loginTarget?.site ?? macTarget?.site }
 
     /// nil while the shed doesn't report focus (older sheds): then a password is typed as text.
@@ -41,6 +49,10 @@ final class LoginFill {
     /// Set when a password went in, while a text field on the same site is probably the code's.
     private var codeExpected: (site: String?, until: Date)?
     private static let expectCodeFor: TimeInterval = 120
+    /// The human left the app while the shed asked for a code, most likely to fetch it: coming back
+    /// goes straight to the code field.
+    private var fetchingCode: Date?
+    private static let fetchFor: TimeInterval = 300
     /// AutoFill fills the whole password at once; typing by hand adds a character at a time.
     private static let autofillMinimumLength = 4
 
@@ -56,7 +68,10 @@ final class LoginFill {
 
     func shedFocusChanged(_ focus: ShedFocus) {
         if focus.onePassword != self.focus?.onePassword { cancelAuthorization() }
-        if focus.field != self.focus?.field || focus.site != self.focus?.site
+        if picker?.code == true {
+            // Split code fields move focus from box to box, and pages redraw them.
+            if focus.field == .password || focus.site.map({ $0 != picker?.site }) == true { cancelPicker() }
+        } else if focus.field != self.focus?.field || focus.site != self.focus?.site
             || focus.loginTarget != self.focus?.loginTarget {
             cancelPicker()
         }
@@ -71,6 +86,15 @@ final class LoginFill {
             self.codeExpected = nil
         }
         updateOffer()
+        if case .enterCode = offer, let left = fetchingCode {
+            fetchingCode = nil
+            if Date().timeIntervalSince(left) < Self.fetchFor { start() }
+        }
+    }
+
+    /// The app goes to the background, which ends the connection.
+    func leave() {
+        if case .enterCode = offer { fetchingCode = Date() } else { fetchingCode = nil }
     }
 
     /// The shed typed a login; with `password` false, the password waits for the next step.
@@ -142,7 +166,9 @@ final class LoginFill {
             if let target = focus?.loginTarget, target.site != site { return }
             picker = Picker(address: address, site: site, field: field)
         case .enterCode(let site):
-            presentCodeSheet(site: site)
+            let site = site ?? ""
+            guard let address = SiteFormSheet.address(forSite: site.isEmpty ? "localhost" : site) else { return }
+            picker = Picker(address: address, site: site, field: .text, code: true)
         case nil where focus == nil:
             presentLegacyPicker()
         case nil where focus?.unreadable == true:
@@ -163,7 +189,7 @@ final class LoginFill {
         }
         if field == .password, let held, held.until > Date() {
             offer = .typePassword(site: focus?.site)
-        } else if field == .text, let codeExpected, codeExpected.until > Date() {
+        } else if field == .text, focus?.code == true || codeExpected.map({ $0.until > Date() }) == true {
             offer = .enterCode(site: focus?.site)
         } else {
             offer = .pickLogin(site: focus?.site, field: field)
@@ -180,11 +206,29 @@ final class LoginFill {
         picker = nil
     }
 
+    /// The X beside the fields. A text field that only looked like a code's gets its login back.
+    func dismissPicker() {
+        cancelPicker()
+        codeExpected = nil
+        updateOffer()
+    }
+
     /// The WebKit callback can arrive after dismissal, a reconnect, or a switch away and back.
     func picked(_ selection: Picker, username: String, password: String) {
         guard picker?.id == selection.id else { return }
         cancelPicker()
         fill(username: username, password: password, into: selection.field, site: selection.site)
+    }
+
+    /// A code from AutoFill, the clipboard or the keyboard. Pasted: split code fields take a paste.
+    func picked(_ selection: Picker, code: String) {
+        guard picker?.id == selection.id, selection.code, !code.isEmpty else { return }
+        cancelPicker()
+        codeExpected = nil
+        updateOffer()
+        // Over the code that was wrong or has expired.
+        if focus?.field == .text { send(.key(.selectAll)) }
+        send(.paste(code))
     }
 
     private func sendPassword(_ password: String) {
@@ -193,24 +237,6 @@ final class LoginFill {
         } else {
             send(.fill(password, .password))
         }
-    }
-
-    /// A code from AutoFill or the clipboard, pasted because split code fields only take a paste. Not
-    /// a code after all: Cancel brings the login button back.
-    private func presentCodeSheet(site: String?) {
-        let cancelled = { [weak self] in
-            self?.codeExpected = nil
-            self?.updateOffer()
-        }
-        guard let site, let address = SiteFormSheet.address(forSite: site) else { return cancelled() }
-        present(SiteFormSheet.presentingCode(
-            title: "Code for \(KeyboardAccessoryBar.shortSite(site))", address: address,
-            onFill: { [weak self] filled in
-                guard case .code(let code) = filled else { return }
-                self?.send(.paste(code))
-                cancelled()
-            },
-            onCancel: cancelled))
     }
 
     /// Without a host, use native AutoFill fields for the current login step.

@@ -40,6 +40,9 @@ final class PlayoutBuffer: @unchecked Sendable {
     /// Current adaptive playout delay (ms), for diagnostics.
     var currentDelay: Double { lock.withLock { delay } }
     private var lastUpdate = 0.0
+    private var hurriedUntil = 0.0
+    /// How long after a click or key frames are shown at once.
+    private let hurryMs = 600.0
     private var firstFrameMs: Double?
 
     private let baseWindowMs = 10_000.0
@@ -79,9 +82,16 @@ final class PlayoutBuffer: @unchecked Sendable {
         }
     }
 
+    /// The human clicked or typed and waits for the answer: show frames as they come for a moment.
+    /// Smoothing is for motion, and it would add its whole delay to every click and letter.
+    func hurry(at now: Double = WallClock.nowMs()) {
+        lock.withLock { hurriedUntil = now + hurryMs }
+    }
+
     /// The newest frame scheduled at or before `deadlineMs`; older due frames are skipped.
     func take(dueBy deadlineMs: Double) -> DecodedFrame? {
         lock.withLock {
+            let delay = deadlineMs < hurriedUntil ? 0 : delay
             var due: DecodedFrame?
             while let first = queue.first, first.rtpMs + base + delay <= deadlineMs {
                 due = queue.removeFirst()

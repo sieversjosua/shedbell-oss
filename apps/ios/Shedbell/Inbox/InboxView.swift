@@ -17,36 +17,11 @@ struct InboxView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                header
-                if model.demo != nil { DemoBanner { model.leaveDemo() } }
-                if allFailed {
-                    unreachable
-                } else if !problemLines.isEmpty {
-                    // A shed that can't be reached never hides the others' requests.
-                    problems
-                }
-                if let first = queue.first {
-                    waiting(first: first)
-                } else if inbox.hasLoaded, !allFailed {
-                    quiet
-                } else if !inbox.hasLoaded {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, minHeight: 120)
-                }
-                if model.demo == nil, !sheds.isEmpty { machines }
-                if !inbox.history.isEmpty { recent }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 8)
-            .padding(.bottom, 32)
-            .animation(.smooth(duration: 0.35), value: inbox.requests.map(\.id))
-            .animation(.smooth(duration: 0.35), value: inbox.history.map(\.id))
+        NavigationStack {
+            list
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { toolbar }
         }
-        .scrollIndicators(.hidden)
-        .background(Theme.background.ignoresSafeArea())
-        .refreshable { await inbox.refresh(sheds: sheds) }
         .overlay {
             if let finish = model.pendingFinish {
                 DoneView(
@@ -119,9 +94,54 @@ struct InboxView: View {
         }
     }
 
+    private var list: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                if model.demo != nil { DemoBanner { model.leaveDemo() } }
+                if allFailed {
+                    unreachable
+                } else if !problemLines.isEmpty {
+                    // A shed that can't be reached never hides the others' requests.
+                    problems
+                }
+                if let first = queue.first {
+                    waiting(first: first)
+                } else if inbox.hasLoaded, !allFailed {
+                    quiet
+                } else if !inbox.hasLoaded {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, minHeight: 120)
+                }
+                if model.demo == nil, !sheds.isEmpty { machines }
+                if !inbox.history.isEmpty { recent }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+            .padding(.bottom, 32)
+            .animation(.smooth(duration: 0.35), value: inbox.requests.map(\.id))
+            .animation(.smooth(duration: 0.35), value: inbox.history.map(\.id))
+        }
+        .scrollIndicators(.hidden)
+        .background(Theme.background.ignoresSafeArea())
+        .refreshable { await inbox.refresh(sheds: sheds) }
+    }
+
     // MARK: - Sections
 
-    private var header: some View {
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        if #available(iOS 26, *) {
+            ToolbarItem(placement: .topBarLeading) { brand }
+                .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .topBarLeading) { brand }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button("Settings", systemImage: "gearshape") { showSettings = true }
+                .tint(.black)
+        }
+    }
+
+    private var brand: some View {
         HStack(spacing: 10) {
             Image("ShedTile")
                 .resizable()
@@ -132,17 +152,8 @@ struct InboxView: View {
                 .font(.title3.weight(.bold))
                 .foregroundStyle(.black)
                 .accessibilityAddTraits(.isHeader)
-            Spacer()
-            Button { showSettings = true } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.black)
-                    .frame(width: 40, height: 40)
-                    .background(Theme.card, in: Circle())
-            }
-            .accessibilityLabel("Settings")
         }
-        .padding(.top, 4)
+        .fixedSize()
     }
 
     private func waiting(first: ShedRequest) -> some View {

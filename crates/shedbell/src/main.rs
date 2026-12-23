@@ -15,6 +15,7 @@ mod bonjour;
 mod capture;
 #[cfg_attr(target_os = "linux", path = "linux/clipboard.rs")]
 mod clipboard;
+mod code_field;
 #[cfg_attr(target_os = "linux", path = "linux/focus.rs")]
 mod focus;
 #[cfg(target_os = "linux")]
@@ -23,9 +24,13 @@ mod doctor;
 mod hook;
 #[cfg_attr(target_os = "linux", path = "linux/input.rs")]
 mod input;
+#[cfg(target_os = "linux")]
+#[path = "linux/keyboard.rs"]
+mod keyboard;
 mod lan;
 mod mcp;
 mod net;
+mod pastes;
 mod power;
 mod protocol;
 mod push;

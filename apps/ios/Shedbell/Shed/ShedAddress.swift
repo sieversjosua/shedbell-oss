@@ -7,7 +7,15 @@ enum ShedAddress {
     static let storageKey = "shedAddress"
     static let nameKey = "shedName"
     static let ownerKey = "shedOwner"
+    #if DEBUG
+    /// `-shedPort <port>` reaches a second daemon on a shed whose own one is in use.
+    static let port: Int = {
+        let port = UserDefaults.standard.integer(forKey: "shedPort")
+        return port > 0 ? port : 8640
+    }()
+    #else
     static let port = 8640
+    #endif
 
     /// Trims what people tend to paste: whitespace, a scheme, a path, the API port.
     static func normalize(_ raw: String) -> String {

@@ -2,8 +2,8 @@
 
 Linux host for the Shedbell iPhone app. It runs inside the logged-in
 Hyprland desktop as a systemd user service. It captures a desktop region through wf-recorder and
-VAAPI H.264 with GPU scaling and color conversion, and sends keyboard/pointer events through Wayland virtual input protocols (`wtype` for Unicode
-keyboard input). No root daemon.
+VAAPI H.264 with GPU scaling and color conversion, and sends keyboard/pointer events through Wayland virtual input
+protocols. No root daemon.
 
 ## Install
 
@@ -22,12 +22,7 @@ The host also accepts a user-local wf-recorder at
 `~/.local/share/shedbell/deps/usr/bin/wf-recorder` when system packages cannot be installed.
 Its shared-library dependencies must still be installed.
 
-The installer builds a private copy of upstream wtype at commit
-`4b9cc29664f178cf380ccfe7f98405d38dffda3c` (requires `cc`, `pkg-config` and `wayland-scanner`).
-This fixes literal text accidentally behaving like Backspace or Enter in Chromium with Arch's
-wtype 0.4. It leaves `/usr/bin/wtype` unchanged.
-
-The installer also adds `--force-renderer-accessibility=form-controls` to Chrome's and Chromium's
+The installer adds `--force-renderer-accessibility=form-controls` to Chrome's and Chromium's
 flag files: browsers show their form fields to AT-SPI only with it. **Restart the browser once
 afterwards.** Flag files only reach the launchers: a browser started by its binary or a script (say
 an agent with its own profile) needs the flag on its command line. `shedbell doctor` lists every

@@ -31,6 +31,13 @@ const MIN_BITRATE: u64 = 500_000;
 /// static page: at 1.5 Mbps a 16 KB repaint took 100 ms to leave. Overuse still lowers it within
 /// moments. Only for Linux so far; the Mac encoder follows the estimate and needs its own tuning.
 const INITIAL_ESTIMATE: u64 = if cfg!(target_os = "linux") { MAX_BITRATE } else { INITIAL_BITRATE };
+/// The estimate also sinks by itself: on a still page a little Wi-Fi jitter reads as congestion, and
+/// with next to nothing sent it hardly recovers. Real sessions spent a fifth of their time below
+/// 1 Mbps without losing a packet. Even at 1.2 Mbps a click takes 83 ms to show instead of 60, and
+/// every fifth one 143 instead of 90. Below this without loss, it starts over (Linux only, as above).
+const ESTIMATE_FLOOR: u64 = if cfg!(target_os = "linux") { 4_000_000 } else { 0 };
+/// Loss that makes a low estimate believable.
+const REAL_LOSS_PERMILLE: u64 = 20;
 /// Longest side of the encoded video. Phones are ~2600 px tall; more only costs bandwidth.
 const MAX_DIMENSION: f64 = 1920.0;
 /// Windows that appeared or changed this long before a request count as "the agent just opened it".
@@ -84,8 +91,8 @@ impl EndReason {
 
 enum Control {
     Switch(TargetChoice, oneshot::Sender<Result<(), String>>),
-    /// The shed's clipboard changed to text of this many characters.
-    Clipboard(usize),
+    /// The shed's clipboard changed to text of this many characters (`None`: too long to offer).
+    Clipboard(Option<usize>),
     /// Something the human should know about their input (a refused fill), shown on the phone.
     Notice(String),
     /// A login was typed; whether its password went in too (else the phone keeps it ready).
@@ -236,7 +243,7 @@ impl Sessions {
 
     /// Whether a phone is streaming right now (for `/v1/status`).
     pub fn is_active(&self) -> bool {
-        self.lock().is_some()
+        self.active_request().is_some()
     }
 
     /// The request a session is streaming right now, if any. A session that ended on its own (the
@@ -322,6 +329,12 @@ fn spawn_injector(
     let (tx, rx) = std::sync::mpsc::channel::<(InputMessage, Target)>();
     std::thread::spawn(move || {
         let mut injector = Injector::default();
+        #[cfg(target_os = "linux")]
+        if let Err(e) = injector.prepare() {
+            println!("[session] input isn't ready: {e}");
+        }
+        #[cfg(target_os = "linux")]
+        crate::focus::session_started();
         let mut focus = FocusGuard::default();
         for (message, target) in rx {
             // Never raise a different window to satisfy an approval made against an earlier frame.
@@ -374,7 +387,7 @@ fn spawn_injector(
             ) {
                 focus.ensure_front(&target);
             }
-            if let InputMessage::Fill { field, .. } = &message {
+            if let InputMessage::Fill { s, field } = &message {
                 // Checked right before typing: the page may have moved on since the phone asked.
                 let focused = focused_field(&target, &shown_focus, &overlays);
                 if focused != Some(*field) {
@@ -382,6 +395,10 @@ fn spawn_injector(
                     let _ = notices.send(Control::Notice(refusal(*field)));
                     continue;
                 }
+                if let Err(e) = replace_field(&mut injector, s, &target) {
+                    println!("[session] input failed: {e}");
+                }
+                continue;
             }
             if let Err(e) = injector.apply(message, target.frame) {
                 println!("[session] input failed: {e}");
@@ -399,11 +416,27 @@ fn focused_field(
     shown: &Mutex<Option<crate::focus::Focus>>,
     overlays: &HashSet<u32>,
 ) -> Option<crate::focus::Field> {
-    let focused = crate::focus::read(target.pid).field;
+    let focused = target_focus(target).field;
     if focused.is_none() && !window::popups(target, overlays).is_empty() {
         return lock(shown).as_ref().and_then(|f| f.field);
     }
     focused
+}
+
+/// The focus in the session's window. On Linux a browser's windows share one process, so the field
+/// another of its windows last focused must not count.
+fn target_focus(target: &Target) -> crate::focus::Focus {
+    #[cfg(target_os = "macos")]
+    return crate::focus::read(target.pid);
+    #[cfg(not(target_os = "macos"))]
+    crate::focus::read_window(target.pid, target.window_id, false)
+}
+
+/// Types over what the focused field holds: after a wrong password the last try is still there.
+fn replace_field(injector: &mut Injector, s: &str, target: &Target) -> Result<(), String> {
+    use crate::protocol::{Key, Modifier};
+    injector.apply(InputMessage::Key { k: Key::Char('a'), mods: vec![Modifier::Cmd] }, target.frame)?;
+    injector.apply(InputMessage::Text { s: s.to_string() }, target.frame)
 }
 
 /// Types a saved login into the focused field: the password into a password field; into a username
@@ -420,7 +453,6 @@ fn type_login(
 ) -> Result<bool, String> {
     use crate::focus::Field;
     const NEXT_FIELD_WAIT: Duration = Duration::from_millis(600);
-    let text = |s: &str| InputMessage::Text { s: s.to_string() };
     // A verified browser login may never use the last field underneath a popup.
     let live_field = || {
         #[cfg(target_os = "macos")]
@@ -428,7 +460,7 @@ fn type_login(
             let current = crate::focus::read_window(target.pid, target.window_id, false);
             return current.field.filter(|&field| current.allows_login(approved, field));
         }
-        crate::focus::read(target.pid).field
+        target_focus(target).field
     };
     #[cfg(target_os = "macos")]
     let first = if let Some(approved) = approved {
@@ -444,11 +476,11 @@ fn type_login(
     let first = focused_field(target, shown, overlays);
     match first {
         Some(Field::Password) => {
-            injector.apply(text(password), target.frame)?;
+            replace_field(injector, password, target)?;
             Ok(true)
         }
         Some(Field::Text) => {
-            injector.apply(text(user), target.frame)?;
+            replace_field(injector, user, target)?;
             let tab = InputMessage::Key { k: crate::protocol::Key::Tab, mods: Vec::new() };
             injector.apply(tab, target.frame)?;
             // A two-step login has no password field yet: the phone keeps the password for it.
@@ -456,7 +488,7 @@ fn type_login(
             while started.elapsed() < NEXT_FIELD_WAIT {
                 std::thread::sleep(Duration::from_millis(60));
                 if live_field() == Some(Field::Password) {
-                    injector.apply(text(password), target.frame)?;
+                    replace_field(injector, password, target)?;
                     return Ok(true);
                 }
             }
@@ -493,6 +525,10 @@ impl FocusGuard {
     const CHECK_EVERY: Duration = Duration::from_millis(500);
     const RAISE_EVERY: Duration = Duration::from_secs(2);
     const HOLD_AT_MOST: Duration = Duration::from_millis(600);
+    /// A key sent some 10 ms after a window got its focus back can lose its release on Linux, and
+    /// the app then repeats it until the next one. Most likely the input method (fcitx) takes over
+    /// the keyboard in that moment. Rare, so give it time to settle.
+    const SETTLE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 100 } else { 0 });
 
     fn ensure_front(&mut self, target: &Target) {
         if target.window_id == 0 || self.last_check.is_some_and(|t| t.elapsed() < Self::CHECK_EVERY) {
@@ -511,6 +547,7 @@ impl FocusGuard {
         while !window::is_front(target.window_id) && started.elapsed() < Self::HOLD_AT_MOST {
             std::thread::sleep(Duration::from_millis(40));
         }
+        std::thread::sleep(Self::SETTLE);
     }
 }
 
@@ -726,7 +763,7 @@ impl Peer {
             #[cfg(target_os = "macos")]
             let now = crate::focus::read_window(target.pid, target.window_id, login_requested);
             #[cfg(not(target_os = "macos"))]
-            let now = crate::focus::read(target.pid);
+            let now = target_focus(&target);
             // An open dropdown (Chrome's autofill list, a <select>) takes Accessibility focus from
             // the field it belongs to; the field is still what the human is filling.
             (now.field.is_some() || window::popups(&target, &overlays).is_empty()).then_some(now)
@@ -765,11 +802,15 @@ impl Peer {
         let unreadable = now.unreadable;
         #[cfg(not(target_os = "linux"))]
         let unreadable = false;
+        #[cfg(target_os = "linux")]
+        let at = now.at;
+        #[cfg(not(target_os = "linux"))]
+        let at = ();
         let message = serde_json::json!({
-            "t": "focus", "unreadable": unreadable, "field": now.field, "site": now.site, "loginTarget": login_target, "onePassword": one_password,
+            "t": "focus", "unreadable": unreadable, "field": now.field, "site": now.site, "code": now.code, "at": at, "loginTarget": login_target, "onePassword": one_password,
         });
         if self.send_input(&message.to_string()) {
-            println!("[focus] {:?} on {}", now.field, now.site.as_deref().unwrap_or("-"));
+            println!("[focus] {:?}{} on {}", now.field, if now.code { " for a code" } else { "" }, now.site.as_deref().unwrap_or("-"));
             *lock(&self.focus) = Some(now);
         }
     }
@@ -786,10 +827,15 @@ impl Peer {
     }
 
     /// Tells the phone that text was copied on the shed: `{"t":"clipboard","len":N}` on `input`.
-    /// Only the length: the app fetches the text from `/clipboard` when the human taps.
-    fn announce_clipboard(&mut self, len: usize) {
-        if self.send_input(&format!(r#"{{"t":"clipboard","len":{len}}}"#)) {
-            println!("[clipboard] copied text on the shed ({len} chars), told the phone");
+    /// Only the length: the app fetches the text from `/clipboard`.
+    fn announce_clipboard(&mut self, len: Option<usize>) {
+        let message = match len {
+            Some(len) => serde_json::json!({ "t": "clipboard", "len": len }),
+            None => serde_json::json!({ "t": "clipboard", "len": 0, "tooLong": true }),
+        };
+        if self.send_input(&message.to_string()) {
+            println!("[clipboard] text copied on the shed ({}), told the phone",
+                len.map_or("too long to send".into(), |len| format!("{len} chars")));
         }
     }
 
@@ -927,6 +973,7 @@ impl Peer {
             Event::ChannelData(data) if Some(data.id) == self.tick => {}
             Event::ChannelData(data) if Some(data.id) == self.input => {
                 match serde_json::from_slice::<InputMessage>(&data.data) {
+                    Ok(InputMessage::Bye) => return Err("the phone left".into()),
                     Ok(message) => {
                         // Never log typed or pasted content: it is often a password or code.
                         match &message {
@@ -940,6 +987,7 @@ impl Peer {
                             #[cfg(target_os = "macos")]
                             InputMessage::OnePassword { .. } => println!("[input] Universal Autofill requested"),
                             InputMessage::Key { k, .. } => println!("[input] key {k:?}"),
+                            InputMessage::Bye => {}
                         }
                         // Coordinates are fractions of what the phone sees: a widened region or the window.
                         let mut target = self.target.clone();
@@ -957,6 +1005,9 @@ impl Peer {
                 // Leave headroom for RTX and RTCP; the floor keeps text readable.
                 let target = (estimate.as_u64() as f64 * 0.85) as u64;
                 stats.target_bitrate.store(target.clamp(MIN_BITRATE, MAX_BITRATE), Relaxed);
+                if estimate.as_u64() < ESTIMATE_FLOOR && stats.loss_permille.load(Relaxed) < REAL_LOSS_PERMILLE {
+                    self.rtc.bwe().reset(Bitrate::bps(INITIAL_ESTIMATE));
+                }
             }
             Event::MediaEgressStats(s) => {
                 stats.nacks.store(s.nacks, Relaxed);

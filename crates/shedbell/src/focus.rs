@@ -33,6 +33,8 @@ pub struct Focus {
     pub field: Option<Field>,
     /// Host of the page the field is on (`account.mirakl.net`), for web pages only.
     pub site: Option<String>,
+    /// The text field asks for a one-time code.
+    pub code: bool,
     pub login_target: Option<AutofillTarget>,
     pub one_password: Option<AutofillTarget>,
 }
@@ -127,6 +129,10 @@ pub fn read_window(pid: i32, window: u32, login_requested: bool) -> Focus {
             (Some("AXTextField" | "AXTextArea" | "AXComboBox"), _) => Some(Field::Text),
             _ => None,
         };
+        let code = field == Some(Field::Text) && {
+            let names = ["AXTitle", "AXDescription", "AXPlaceholderValue", "AXDOMIdentifier"].map(|name| string(element, name).unwrap_or_default());
+            crate::code_field::asks_for_code(&names.each_ref().map(String::as_str), None)
+        };
         let offer = window != 0 && (field.is_some() || login_requested) && supported_browser(pid);
         if !offer && field.is_none() {
             return Focus::default();
@@ -148,7 +154,7 @@ pub fn read_window(pid: i32, window: u32, login_requested: bool) -> Focus {
             return Focus::default();
         }
         let one_password = login_target.as_ref().filter(|_| one_password_running()).cloned();
-        Focus { field, site, login_target, one_password }
+        Focus { field, site, code, login_target, one_password }
     }
 }
 

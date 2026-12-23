@@ -129,18 +129,9 @@ struct MacSessionView: View {
     @ViewBuilder private var overlay: some View {
         switch session.phase {
         case .connecting where session.hasVideo:
-            // Coming back after a drop: the last frame stays, with a quiet note on top.
-            VStack {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Reconnecting…")
-                }
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(.regularMaterial, in: Capsule())
-                .padding(.top, 12)
-                Spacer()
-            }
-            .allowsHitTesting(false)
+            reconnecting
+        case .live where session.hasVideo && session.isQuiet:
+            reconnecting
         case .connecting:
             status {
                 ProgressView().controlSize(.small)
@@ -180,6 +171,21 @@ struct MacSessionView: View {
                     .keyboardShortcut(.defaultAction)
             }
         }
+    }
+
+    /// Coming back after a drop: the last frame stays, with a quiet note on top.
+    private var reconnecting: some View {
+        VStack {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Reconnecting…")
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(.regularMaterial, in: Capsule())
+            .padding(.top, 12)
+            Spacer()
+        }
+        .allowsHitTesting(false)
     }
 
     private func status<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {

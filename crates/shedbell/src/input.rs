@@ -123,7 +123,7 @@ impl Injector {
             // The session checked the focused field before handing a fill over.
             InputMessage::Text { s } | InputMessage::Fill { s, .. } => type_text(&s)?,
             // The session types logins field by field (it checks each field first).
-            InputMessage::Login { .. } | InputMessage::OnePassword { .. } => {
+            InputMessage::Login { .. } | InputMessage::OnePassword { .. } | InputMessage::Bye => {
                 return Err("login goes through the session".into());
             }
             InputMessage::Paste { s } => paste(&s)?,
@@ -181,25 +181,7 @@ fn type_text(text: &str) -> Result<(), String> {
 
 /// Pastes like a person would: clipboard + ⌘V. The shed's previous clipboard comes back afterwards.
 fn paste(text: &str) -> Result<(), String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let previous = Command::new("/usr/bin/pbpaste").output().ok().map(|o| o.stdout);
-    let set = |bytes: &[u8]| -> Result<(), String> {
-        let mut child = Command::new("/usr/bin/pbcopy").stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-        child.stdin.take().ok_or("pbcopy stdin")?.write_all(bytes).map_err(|e| e.to_string())?;
-        child.wait().map_err(|e| e.to_string())?;
-        Ok(())
-    };
-    // Our own writes must not show up on the phone as "copied on the shed".
-    crate::clipboard::own_write(|| set(text.as_bytes()))?;
-    post_chord(KEY_V, CGEventFlags::CGEventFlagCommand)?;
-    if let Some(previous) = previous {
-        std::thread::spawn(move || {
-            std::thread::sleep(CLIPBOARD_RESTORE_AFTER);
-            let _ = crate::clipboard::own_write(|| set(&previous));
-        });
-    }
-    Ok(())
+    crate::clipboard::paste(text, CLIPBOARD_RESTORE_AFTER, || post_chord(KEY_V, CGEventFlags::CGEventFlagCommand))
 }
 
 /// 1Password Universal Autofill, default Mac shortcut ⌘\ (kVK_ANSI_Backslash).

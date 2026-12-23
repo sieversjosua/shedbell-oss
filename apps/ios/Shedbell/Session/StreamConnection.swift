@@ -3,12 +3,16 @@ import Foundation
 enum StreamEvent: Sendable {
     /// Media path is up.
     case connected
+    /// Nothing arrives from the shed at the moment (true), or it is back (false).
+    case quiet(Bool)
     /// The `input` data channel is open.
     case inputReady
     /// The session is over; the string is the receive core's reason.
     case disconnected(String)
     /// Text was copied on the shed (`{"t":"clipboard","len":N}`); only its length, never the text.
     case clipboard(length: Int)
+    /// Text was copied on the shed, but it's too long to fetch.
+    case clipboardTooLong
     /// Which field has focus on the shed, and on which site (`{"t":"focus",...}`).
     case focus(ShedFocus)
     /// Something about the human's input the shed wants them to know (a refused fill).
@@ -36,6 +40,10 @@ struct ShedFocus: Equatable, Sendable {
     var field: Field?
     /// Host of the web page (`account.mirakl.net`); nil outside a browser.
     var site: String?
+    /// The text field asks for a one-time code.
+    var code = false
+    /// The middle of the field, as fractions of the window.
+    var place: CGPoint?
     var loginTarget: AutofillTarget?
     var onePassword: AutofillTarget?
     /// A browser that doesn't show the shed its fields: no tap can make `field` appear.
@@ -46,8 +54,11 @@ struct ShedFocus: Equatable, Sendable {
 private struct ShedMessage: Decodable {
     let t: String
     let len: Int?
+    let tooLong: Bool?
     let field: String?
     let site: String?
+    let code: Bool?
+    let at: [Double]?
     let loginTarget: AutofillTarget?
     let onePassword: AutofillTarget?
     let unreadable: Bool?
@@ -168,6 +179,8 @@ private final class StreamSink {
         switch state {
         case SB_STATE_CONNECTED: onEvent(.connected)
         case SB_STATE_INPUT_READY: onEvent(.inputReady)
+        case SB_STATE_QUIET: onEvent(.quiet(true))
+        case SB_STATE_HEARD: onEvent(.quiet(false))
         case SB_STATE_DISCONNECTED:
             lastDetail = detail
             onEvent(.disconnected(detail))
@@ -176,10 +189,16 @@ private final class StreamSink {
             guard let message = try? JSONDecoder().decode(ShedMessage.self, from: Data(detail.utf8)) else { return }
             switch message.t {
             case "clipboard":
-                if let length = message.len, length > 0 { onEvent(.clipboard(length: length)) }
+                if message.tooLong == true {
+                    onEvent(.clipboardTooLong)
+                } else if let length = message.len, length > 0 {
+                    onEvent(.clipboard(length: length))
+                }
             case "focus":
                 onEvent(.focus(ShedFocus(
                     field: message.field.flatMap(ShedFocus.Field.init), site: message.site,
+                    code: message.code ?? false,
+                    place: message.at.flatMap { $0.count == 2 ? CGPoint(x: $0[0] / 1000, y: $0[1] / 1000) : nil },
                     loginTarget: message.loginTarget, onePassword: message.onePassword,
                     unreadable: message.unreadable ?? false)))
             case "notice":
