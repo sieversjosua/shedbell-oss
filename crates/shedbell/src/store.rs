@@ -13,8 +13,9 @@ use crate::protocol::{CreateRequest, Kind, Request, Status, now_ms};
 
 /// Closed requests reloaded at startup.
 const HISTORY_LOAD: usize = 50;
-/// Pending requests older than this are not resurrected after a restart.
-const PENDING_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+/// Pending requests older than this are not resurrected after a restart. Three days: a request that
+/// waited over a weekend is still open to the human, and an update must not drop it.
+const PENDING_MAX_AGE_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 
 /// A phone fetching a request is journaled the first time, then at most this often: the app
 /// polls, and every journal line stays on disk.
@@ -372,6 +373,20 @@ mod tests {
         std::fs::write(&path, format!("{line}\n")).unwrap();
         let store = Store::with_history(path.clone());
         assert_eq!(store.get("r_old").map(|r| r.kind), Some(Kind::Agent));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_restart_keeps_pending_requests_for_three_days() {
+        let path = std::env::temp_dir().join(format!("shedbell-store-age-{}.jsonl", now_ms()));
+        let line = |id: &str, hours: u64| {
+            let created = now_ms() - hours * 60 * 60 * 1000;
+            format!(r#"{{"id":"{id}","status":"pending","reason":"Sign in","app":null,"title":null,"agent":null,"created_at":{created},"updated_at":{created},"note":null}}"#)
+        };
+        std::fs::write(&path, format!("{}\n{}\n", line("r_weekend", 71), line("r_stale", 73))).unwrap();
+        let store = Store::with_history(path.clone());
+        assert!(store.get("r_weekend").is_some());
+        assert!(store.get("r_stale").is_none());
         let _ = std::fs::remove_file(path);
     }
 

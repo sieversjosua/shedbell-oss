@@ -23,6 +23,10 @@ final class SessionController: ObservableObject {
     @Published private(set) var request: HelpRequest?
     /// A frame from the current connection is on screen.
     @Published private(set) var hasVideo = false
+    /// Live, but nothing arrives from the shed right now: the picture is old.
+    @Published private(set) var isQuiet = false
+    /// The picture on screen isn't what the shed shows now.
+    var isStale: Bool { hasVideo && (isQuiet || phase == .connecting) }
     @Published private(set) var playout: PlayoutBuffer?
     @Published private(set) var isFinishing = false
     /// Set once Done / Can't fix went through.
@@ -125,12 +129,15 @@ final class SessionController: ObservableObject {
         case .background:
             guard phase == .live || phase == .connecting else { return }
             // iOS suspends us shortly anyway; release the shed's stream cleanly.
+            loginFill.leave()
             generation += 1
             teardown()
             phase = .disconnected("Paused while Shedbell was in the background.")
         case .active:
             guard case .disconnected = phase, !takenOver else { return }
-            connect()
+            // The last picture stays up meanwhile: back from Messages, not starting over.
+            retries.reset()
+            open(keepingVideo: true)
         default:
             break
         }
@@ -163,6 +170,10 @@ final class SessionController: ObservableObject {
     // MARK: - Input
 
     func send(_ event: InputEvent) {
+        switch event {
+        case .pointer(.move, _, _), .scroll: break
+        default: playout?.hurry()
+        }
         transport?.send(event)
     }
 
@@ -271,6 +282,8 @@ final class SessionController: ObservableObject {
         case .connected:
             retries.streamUp()
             phase = .live
+        case .quiet(let quiet):
+            isQuiet = quiet
         case .inputReady:
             break
         case .clipboard(let length):
@@ -305,6 +318,7 @@ final class SessionController: ObservableObject {
     }
 
     private func teardown() {
+        isQuiet = false
         loginFill.reset()
         retryTask?.cancel()
         retryTask = nil

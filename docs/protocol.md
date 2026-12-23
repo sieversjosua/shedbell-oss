@@ -112,6 +112,8 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
   cancelled its request) gets `ended` with reason `replaced`. It must not reconnect on its own, or two
   devices take the stream from each other forever; it says "Opened on another device" and offers a
   manual Reconnect.
+- Video or a `tick` arrives every 30 ms, so a viewer takes silence as news: after 1.2 s it stops showing
+  the picture as live, after 5 s it connects anew.
 - Viewers reconnect quietly after other drops (network, a shed-side capture failure), a few times with
   backoff. The retry budget only refills after the stream stayed up for 25 s, so a session that fails
   right after connecting ends in the Reconnect card instead of looping.
@@ -143,7 +145,7 @@ Shed → phone (data channel `input`, JSON text):
 
 ```json
 {"t": "clipboard", "len": 46}
-{"t": "focus", "field": "password" | "text" | null, "site": "account.mirakl.net" | null, "unreadable": true | false}
+{"t": "focus", "field": "password" | "text" | null, "site": "account.mirakl.net" | null, "code": true | false, "at": [500, 320] | null, "unreadable": true | false}
 {"t": "notice", "text": "Not typed: the field with focus on your Mac isn't a password field. …"}
 {"t": "filled", "password": true | false}
 {"t": "ended", "reason": "replaced" | "closed"}
@@ -153,6 +155,10 @@ Shed → phone (data channel `input`, JSON text):
   Viewers treat an unknown `reason` like `closed`; apps ignore unknown `t`, so older apps just see the
   connection drop.
 
+- `code`: the text field asks for a one-time code, judging by its label, placeholder, id and name. The app
+  then offers the code from Messages or Mail instead of a saved login. Older sheds omit it.
+- `at`: the middle of the field in thousandths of its window's width and height (Linux), so the app can keep
+  it in view above the keyboard.
 - For a verified Chrome or Safari window on Mac, `focus` includes
   `"loginTarget": {"site":"accounts.example.com","window":42}` even without a Mac vault.
   When the phone uses iOS AutoFill it echoes this as `target` in `login`. A nonempty

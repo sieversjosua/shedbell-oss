@@ -1,5 +1,6 @@
 //! Messages the shed sends on the `input` channel reach the app as `SB_STATE_MESSAGE`.
-//! A minimal str0m "shed" on loopback answers the core's offer and sends a clipboard note.
+//! A minimal str0m "shed" on loopback answers the core's offer, sends a clipboard note and then
+//! falls silent, which the app must hear about soon.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::net::UdpSocket;
@@ -7,7 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use shedbell_rx::{
-    SB_STATE_MESSAGE, sb_client_free, sb_client_new, sb_client_start, sb_string_free,
+    SB_STATE_DISCONNECTED, SB_STATE_MESSAGE, SB_STATE_QUIET, sb_client_free, sb_client_new, sb_client_start, sb_string_free,
 };
 use str0m::change::SdpOffer;
 use str0m::net::{Protocol, Receive};
@@ -16,6 +17,7 @@ use str0m::{Candidate, Event, Input, Output, RtcConfig};
 const NOTE: &str = r#"{"t":"clipboard","len":46}"#;
 
 static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static SILENCE: Mutex<Vec<(i32, Instant)>> = Mutex::new(Vec::new());
 
 extern "C" fn on_frame(_: *mut c_void, _: *const u8, _: usize, _: bool, _: f64, _: f64) {}
 
@@ -23,11 +25,13 @@ extern "C" fn on_state(_: *mut c_void, state: i32, detail: *const c_char) {
     if state == SB_STATE_MESSAGE {
         let text = unsafe { CStr::from_ptr(detail) }.to_string_lossy().into_owned();
         MESSAGES.lock().unwrap().push(text);
+    } else if state == SB_STATE_QUIET || state == SB_STATE_DISCONNECTED {
+        SILENCE.lock().unwrap().push((state, Instant::now()));
     }
 }
 
 #[test]
-fn clipboard_note_reaches_the_app() {
+fn clipboard_note_and_silence_reach_the_app() {
     let host = CString::new("127.0.0.1").unwrap();
     let mut offer_ptr: *mut c_char = std::ptr::null_mut();
     let client = unsafe {
@@ -49,7 +53,12 @@ fn clipboard_note_reaches_the_app() {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut buf = vec![0u8; 2000];
-    while Instant::now() < deadline && MESSAGES.lock().unwrap().is_empty() {
+    // Goes on a little after the note, until the `tick` channel is open too.
+    let mut noted = None;
+    while Instant::now() < deadline && noted.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(500)) {
+        if noted.is_none() && !MESSAGES.lock().unwrap().is_empty() {
+            noted = Some(Instant::now());
+        }
         let timeout = match rtc.poll_output().unwrap() {
             Output::Timeout(t) => t,
             Output::Transmit(t) => {
@@ -81,6 +90,14 @@ fn clipboard_note_reaches_the_app() {
         let _ = rtc.handle_input(input);
     }
 
+    // The shed is gone from here on.
+    let gone = Instant::now();
+    while gone.elapsed() < Duration::from_secs(8) && SILENCE.lock().unwrap().len() < 2 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     unsafe { sb_client_free(client) };
+    let silence = SILENCE.lock().unwrap();
+    assert_eq!(silence.iter().map(|(state, _)| *state).collect::<Vec<_>>(), [SB_STATE_QUIET, SB_STATE_DISCONNECTED]);
+    assert!(silence[0].1 - gone < Duration::from_secs(2));
     assert_eq!(MESSAGES.lock().unwrap().as_slice(), [NOTE.to_string()]);
 }

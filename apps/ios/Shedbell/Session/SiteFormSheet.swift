@@ -24,13 +24,10 @@ final class SiteFormSheet: UIViewController {
     private static let longestCode = 32
     /// The page's padding above its first field.
     private static let formInset: CGFloat = 8
-    /// Solid: a sheet this small is glass otherwise, and takes on the bright page behind it.
-    private static let background = UIColor.white
 
     private let form: Form
     private let address: URL
     private let onFill: (Filled) -> Void
-    private let onCancel: () -> Void
     private let webView: WKWebView
     private var finished = false
     private var pageLoaded = false
@@ -48,33 +45,15 @@ final class SiteFormSheet: UIViewController {
         return components.url
     }
 
-    /// In a navigation controller, sized to sit right above the keyboard.
-    static func presentingCode(
-        title: String, address: URL,
-        onFill: @escaping (Filled) -> Void, onCancel: @escaping () -> Void
-    ) -> UIViewController {
-        let sheet = SiteFormSheet(form: .code, address: address, onFill: onFill, onCancel: onCancel)
-        sheet.title = title
-        let navigation = UINavigationController(rootViewController: sheet)
-        // The app is always light; SwiftUI's setting stops at what's presented from the root.
-        navigation.overrideUserInterfaceStyle = .light
-        navigation.view.backgroundColor = background
-        navigation.sheetPresentationController?.detents = [.custom { _ in 124 }]
-        navigation.sheetPresentationController?.prefersEdgeAttachedInCompactHeight = true
-        return navigation
-    }
-
     fileprivate init(
-        form: Form, address: URL,
-        onFill: @escaping (Filled) -> Void, onCancel: @escaping () -> Void
+        form: Form, address: URL, onFill: @escaping (Filled) -> Void
     ) {
         self.form = form
         self.address = address
         self.onFill = onFill
-        self.onCancel = onCancel
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
-        webView = WKWebView(frame: .zero, configuration: configuration)
+        webView = FormWebView(frame: .zero, configuration: configuration)
         super.init(nibName: nil, bundle: nil)
         pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
     }
@@ -84,10 +63,9 @@ final class SiteFormSheet: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // Light like the rest of the app, also inline above the keyboard (no navigation controller).
+        // Light like the rest of the app, also inline above the keyboard.
         overrideUserInterfaceStyle = .light
-        view.backgroundColor = Self.background
-        if form == .code { configureCodeButtons() }
+        view.backgroundColor = .clear
 
         webView.isOpaque = false
         webView.backgroundColor = .clear
@@ -102,42 +80,35 @@ final class SiteFormSheet: UIViewController {
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: safeArea.topAnchor),
             webView.heightAnchor.constraint(equalToConstant: 60),
-            webView.leadingAnchor.constraint(equalTo: safeArea.leadingAnchor),
+            // Up to the panel's edges, also beside iPhone Duo's camera column.
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
         ])
         if form == .code {
             addPasteControl()
         } else {
-            webView.trailingAnchor.constraint(equalTo: safeArea.trailingAnchor).isActive = true
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor).isActive = true
         }
         webView.loadHTMLString(Self.page(form), baseURL: address)
-    }
-
-    private func configureCodeButtons() {
-        navigationItem.leftBarButtonItem = UIBarButtonItem(
-            systemItem: .cancel, primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
-        navigationItem.leftBarButtonItem?.accessibilityIdentifier = "cancelForm"
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            title: "Fill", primaryAction: UIAction { [weak self] _ in
-                self?.webView.evaluateJavaScript("form.requestSubmit()")
-            })
     }
 
     private func addPasteControl() {
         let safeArea = view.safeAreaLayoutGuide
         let paste = makePasteControl()
+        paste.setContentHuggingPriority(.required, for: .horizontal)
+        paste.setContentCompressionResistancePriority(.required, for: .horizontal)
         view.addSubview(paste)
         NSLayoutConstraint.activate([
             paste.topAnchor.constraint(equalTo: safeArea.topAnchor, constant: Self.formInset),
-            paste.trailingAnchor.constraint(equalTo: safeArea.trailingAnchor, constant: -16),
+            paste.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             webView.trailingAnchor.constraint(equalTo: paste.leadingAnchor, constant: 4),
         ])
     }
 
-    /// 1Password copies a site's code as it fills the login, if that's turned on there; this is one
-    /// tap for it. AutoFill can't be relied on for codes from other apps than Passwords.
+    /// One tap for a code copied in Mail, Messages or an authenticator. 1Password also copies a site's
+    /// code as it fills the login, if that's turned on there.
     private func makePasteControl() -> UIPasteControl {
         let configuration = UIPasteControl.Configuration()
-        configuration.displayMode = .iconOnly
+        configuration.displayMode = .iconAndLabel
         configuration.cornerStyle = .capsule
         configuration.baseForegroundColor = .white
         // A solid color: iOS only takes the tap from a paste control it can tell is legible.
@@ -146,7 +117,6 @@ final class SiteFormSheet: UIViewController {
         control.target = self
         control.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            control.widthAnchor.constraint(equalToConstant: 44),
             control.heightAnchor.constraint(equalToConstant: 44),
         ])
         return control
@@ -188,13 +158,11 @@ final class SiteFormSheet: UIViewController {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.handlerName)
-        if !finished { onCancel() }
     }
 
     private func finish(_ filled: Filled) {
         guard !finished else { return }
         finished = true
-        if form == .code { dismiss(animated: true) }
         onFill(filled)
     }
 
@@ -206,7 +174,7 @@ final class SiteFormSheet: UIViewController {
             """ : ""
         let fields = form == .code ? """
             <input id="secret" name="code" autocomplete="one-time-code" autocapitalize="none" \
-            autocorrect="off" spellcheck="false" placeholder="Code">
+            autocorrect="off" spellcheck="false" placeholder="Code" required><button type="submit">Fill</button>
             """ : """
             \(username)
             <input id="secret" name="password" type="password" autocomplete="current-password" \
@@ -263,6 +231,12 @@ final class SiteFormSheet: UIViewController {
     }
 }
 
+/// Without the arrows and checkmark above the keyboard: there is nothing to step through, and the
+/// video needs the room.
+private final class FormWebView: WKWebView {
+    override var inputAccessoryView: UIView? { nil }
+}
+
 extension SiteFormSheet: WKScriptMessageHandler {
     nonisolated func userContentController(
         _ controller: WKUserContentController, didReceive message: WKScriptMessage
@@ -306,12 +280,13 @@ struct InlineLoginFields: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> SiteFormSheet {
         SiteFormSheet(
-            form: selection.field == .password ? .password : .login, address: selection.address,
+            form: selection.code ? .code : selection.field == .password ? .password : .login, address: selection.address,
             onFill: { result in
-                guard case .login(let username, let password) = result else { return }
-                fill.picked(selection, username: username, password: password)
-            },
-            onCancel: {})
+                switch result {
+                case .login(let username, let password): fill.picked(selection, username: username, password: password)
+                case .code(let code): fill.picked(selection, code: code)
+                }
+            })
     }
 
     func updateUIViewController(_ controller: SiteFormSheet, context: Context) {}

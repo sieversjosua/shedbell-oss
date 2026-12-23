@@ -37,3 +37,5 @@ videotoolbox = "0.21"
 enigo = { version = "0.6.1", default-features = false, features = ["wayland"] }
 str0m = { version = "0.24.1", default-features = false, features = ["rust-crypto"] }
 zbus = "5"
+wayland-client = "0.31.15"
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }

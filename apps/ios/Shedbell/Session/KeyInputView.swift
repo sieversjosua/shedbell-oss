@@ -19,6 +19,12 @@ final class KeyInputView: UIView, UITextInput {
         didSet {
             guard loginOffer != oldValue else { return }
             accessoryBar.show(loginOffer)
+            // With the keyboard already up, a code from Messages or Mail shows right above it.
+            let kind: UITextContentType? = if case .enterCode = loginOffer { .oneTimeCode } else { nil }
+            if kind != textContentType {
+                textContentType = kind
+                if isFirstResponder { reloadInputViews() }
+            }
         }
     }
 
@@ -41,6 +47,7 @@ final class KeyInputView: UIView, UITextInput {
     var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
     var inlinePredictionType: UITextInlinePredictionType = .no
     var keyboardType: UIKeyboardType = .default
+    var textContentType: UITextContentType?
     var keyboardAppearance: UIKeyboardAppearance = .light
     var returnKeyType: UIReturnKeyType = .default
 

@@ -1,11 +1,13 @@
+import AVFoundation
 import UIKit
 
-/// Turns touches on the session canvas into mouse input, like a laptop trackpad, and owns the
-/// local zoom.
+/// Turns touches on the session canvas into mouse input and owns the local zoom.
 ///
-/// - One-finger move: moves the cursor relatively (with acceleration). The cursor is drawn locally,
-///   so it follows the finger without waiting for the stream.
-/// - Tap: left click at the cursor. Two quick taps: double click (the shed counts clicks).
+/// - Tap: left click under the finger, like on any page. Two quick taps: double click (the shed
+///   counts clicks).
+/// - One-finger move: shows the cursor and moves it relatively, like a laptop trackpad (with
+///   acceleration), for targets smaller than a finger. While it shows, taps click at the cursor,
+///   wherever the finger is; it fades after the click, or when left alone.
 /// - Two-finger tap: right click.
 /// - Press and hold, then move: drag with the left button down (select text, move windows).
 /// - Two-finger pan: scroll the shed, always (also when zoomed).
@@ -34,6 +36,14 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
     // Cursor, normalized to the video frame.
     private var cursor = CGPoint(x: 0.5, y: 0.5)
     private var cursorDirty = false
+    /// The cursor shows, and taps click at it.
+    private var aiming = false {
+        didSet { if aiming != oldValue { video?.showCursor(aiming) } }
+    }
+    private var aimingEnds: Task<Void, Never>?
+    private static let aimFor: Duration = .seconds(8)
+    private var lastClick = -Double.infinity
+    private static let doubleTapWithin = 0.35
     private var lastMoveLocation = CGPoint.zero
     private var lastHoldLocation = CGPoint.zero
     private var buttonDown = false
@@ -59,6 +69,31 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
     private var zoom: CGFloat = 1
     private var offset = CGPoint.zero
     private var reportedZoomed = false
+    /// The canvas without the keyboard over it.
+    var fullSize = CGSize.zero
+    /// Pinched by the human; otherwise the view keeps to `fitZoom`.
+    private var pinched = false
+    /// The focused field, as fractions of the frame: stays in view while the keyboard is up.
+    var fieldPlace: CGPoint? {
+        didSet {
+            guard fieldPlace != oldValue, !pinched, mode == .idle, fitZoom > 1.001 else { return }
+            resetZoom(animated: true)
+        }
+    }
+
+    /// A field has focus. Without one (a terminal, say) there is no telling where the typed text
+    /// appears, so the whole window stays visible above the keyboard.
+    var hasField = false {
+        didSet { if hasField != oldValue, !pinched, mode == .idle { resetZoom(animated: true) } }
+    }
+
+    /// The zoom at rest: 1, or with the keyboard up what keeps the window as large as without it.
+    /// Only part of it shows then, with the field being filled.
+    private var fitZoom: CGFloat {
+        guard hasField, let video, hasVideo, fullSize.width > 0, video.contentRect.width > 0 else { return 1 }
+        let full = AVMakeRect(aspectRatio: video.videoSize, insideRect: CGRect(origin: .zero, size: fullSize))
+        return min(max(full.width / video.contentRect.width, 1), maxZoom)
+    }
 
     private let maxZoom: CGFloat = 6
     /// Scale change that marks a two-finger gesture as a pinch rather than a scroll.
@@ -115,20 +150,50 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
 
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, hasVideo else { return }
-        flushPending()
-        lightHaptic.impactOccurred()
-        send(.pointer(.down, cursor))
-        send(.pointer(.up, cursor))
-        lightHaptic.prepare()
+        click(.left, at: recognizer.location(in: canvas))
     }
 
     @objc private func handleTwoFingerTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, hasVideo else { return }
+        click(.right, at: recognizer.location(in: canvas))
+    }
+
+    private func click(_ button: InputEvent.Button, at location: CGPoint) {
+        let now = CACurrentMediaTime()
+        // The second tap of a double click never lands exactly on the first; the shed needs it to.
+        if now - lastClick > Self.doubleTapWithin { pointUnderFinger(location) }
+        lastClick = now
         flushPending()
         lightHaptic.impactOccurred()
-        send(.pointer(.down, cursor, .right))
-        send(.pointer(.up, cursor, .right))
+        if !aiming { video?.showTap() }
+        send(.pointer(.down, cursor, button))
+        send(.pointer(.up, cursor, button))
         lightHaptic.prepare()
+        endAiming(after: .milliseconds(600))
+    }
+
+    /// Puts the cursor where the finger is, unless the human is aiming with it.
+    private func pointUnderFinger(_ location: CGPoint) {
+        guard !aiming, let canvas, let video, hasVideo else { return }
+        let content = video.contentRect
+        guard content.width > 0, content.height > 0 else { return }
+        let center = CGPoint(x: canvas.bounds.midX, y: canvas.bounds.midY)
+        let point = CGPoint(x: center.x + (location.x - center.x - offset.x) / zoom,
+                            y: center.y + (location.y - center.y - offset.y) / zoom)
+        guard content.contains(point) else { return }
+        cursor = CGPoint(x: (point.x - content.minX) / content.width, y: (point.y - content.minY) / content.height)
+        video.cursor = cursor
+        cursorDirty = true
+    }
+
+    private func endAiming(after delay: Duration) {
+        aimingEnds?.cancel()
+        aimingEnds = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            if self.isActive(self.move) || self.isActive(self.hold) { return self.endAiming(after: Self.aimFor) }
+            self.aiming = false
+        }
     }
 
     // MARK: - Cursor movement
@@ -139,6 +204,8 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
         switch recognizer.state {
         case .began:
             lastMoveLocation = location
+            aiming = true
+            endAiming(after: Self.aimFor)
         case .changed:
             let velocity = recognizer.velocity(in: canvas)
             moveCursor(by: CGPoint(x: location.x - lastMoveLocation.x, y: location.y - lastMoveLocation.y),
@@ -146,6 +213,7 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
             lastMoveLocation = location
         default:
             flushPending()
+            endAiming(after: Self.aimFor)
         }
     }
 
@@ -155,6 +223,9 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
         let location = recognizer.location(in: canvas)
         switch recognizer.state {
         case .began:
+            pointUnderFinger(location)
+            aiming = true
+            endAiming(after: Self.aimFor)
             flushPending()
             holdHaptic.impactOccurred()
             buttonDown = true
@@ -228,6 +299,8 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
                 applyZoom(scale: scale, centroid: centroid)
             } else if hypot(centroid.x - startCentroid.x, centroid.y - startCentroid.y) > scrollThreshold {
                 mode = .scroll
+                pointUnderFinger(centroid)
+                flushPending()
                 send(.scroll(at: cursor, dx: 0, dy: 0, phase: .began))
                 scroll(from: startCentroid, to: centroid)
                 lastCentroid = centroid
@@ -275,7 +348,10 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
                 }
             }
         }
-        if mode == .zoom { settleZoom(animated: true) }
+        if mode == .zoom {
+            pinched = true
+            settleZoom(animated: true)
+        }
         mode = .idle
     }
 
@@ -309,8 +385,17 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
     // MARK: - Zoom state
 
     func resetZoom(animated: Bool) {
-        zoom = 1
+        pinched = false
+        zoom = fitZoom
         offset = .zero
+        if zoom > 1.001, let canvas, let video {
+            // The field a little above the middle: the buttons that follow it stay visible.
+            let content = video.contentRect, bounds = canvas.bounds
+            let place = fieldPlace ?? cursor
+            offset = clampedOffset(CGPoint(
+                x: -zoom * (content.minX + place.x * content.width - bounds.midX),
+                y: -zoom * (content.minY + place.y * content.height - bounds.midY) - bounds.height * 0.1), zoom: zoom)
+        }
         applyTransform(animated: animated)
     }
 
@@ -321,7 +406,7 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
     }
 
     private func settleZoom(animated: Bool) {
-        if zoom < 1.02 {
+        if !pinched || zoom < 1.02 || abs(zoom / fitZoom - 1) < 0.02 {
             resetZoom(animated: animated)
         } else {
             offset = clampedOffset(offset, zoom: zoom)
@@ -379,7 +464,7 @@ final class InputController: NSObject, UIGestureRecognizerDelegate, DisplayLinkT
         }
         // The cursor lives inside the zoomed view; counter-scale it to keep its on-screen size.
         video.cursorScale = 1 / zoom
-        let zoomed = zoom > 1.001
+        let zoomed = pinched && abs(zoom - fitZoom) > 0.001
         if zoomed != reportedZoomed {
             reportedZoomed = zoomed
             onZoomChange(zoomed)

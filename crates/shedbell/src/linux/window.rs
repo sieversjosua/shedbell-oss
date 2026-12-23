@@ -626,12 +626,14 @@ pub fn is_front(id: u32) -> bool {
     active_client().is_some_and(|c| window_id(&c.address) == Some(id))
 }
 
-pub fn front_pid() -> Option<i32> {
-    active_client().map(|c| c.pid)
+/// The process and title of the window in front.
+pub fn front() -> Option<(i32, String)> {
+    active_client().map(|c| (c.pid, c.title))
 }
 
-pub fn front_title() -> Option<String> {
-    active_client().map(|c| c.title)
+/// The current title of window `id`: pages change it as they go.
+pub fn title_of(id: u32) -> Option<String> {
+    clients().ok()?.into_iter().find(|c| window_id(&c.address) == Some(id)).map(|c| c.title)
 }
 
 pub fn front_is_terminal() -> bool {

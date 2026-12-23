@@ -45,6 +45,8 @@ struct SessionView: View {
         SessionCanvas(
             playout: session.playout,
             loginOffer: session.loginOffer,
+            fieldPlace: session.loginFill.fieldPlace,
+            hasField: session.loginFill.hasField,
             onLogin: startLogin,
             keyboardActive: $keyboardActive,
             resetZoomToken: resetZoomToken,
@@ -61,6 +63,9 @@ struct SessionView: View {
             diagnostics: session.diagnostics
         )
         .allowsHitTesting(session.loginFill.picker == nil)
+        // An old picture must not pass for a live one.
+        .opacity(session.isStale ? 0.4 : 1)
+        .animation(.easeOut(duration: 0.2), value: session.isStale)
         .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
             guard size.width > 0, size.height > 0 else { return }
             session.start(viewport: size)
@@ -71,11 +76,15 @@ struct SessionView: View {
         .overlay(alignment: .bottom) { fitButton.padding(.bottom, keyboardOverlap) }
         .ignoresSafeArea(.container, edges: bleedEdges)
         .safeAreaInset(edge: .top, spacing: 0) {
-            if !barsFloat && session.loginFill.picker == nil { topBar }
+            if session.loginFill.picker != nil {
+                Color.clear.frame(height: 0).background { barBackground(edge: .top) }
+            } else if !barsFloat {
+                topBar
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let picker = session.loginFill.picker {
-                inlineLogin(picker)
+                inlineLogin(picker).ignoresSafeArea(.container, edges: bleedEdges)
             } else if !barsFloat {
                 bottomBar.ignoresSafeArea(.container, edges: bleedEdges)
             }
@@ -109,6 +118,10 @@ struct SessionView: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             session.stop()
+        }
+        .onChange(of: session.loginFill.picker?.id) { _, id in
+            // Its fields take the keyboard, also when it opens by itself.
+            if id != nil { keyboardActive = false }
         }
         .onChange(of: scenePhase) { _, phase in session.scenePhaseChanged(phase) }
         .onChange(of: session.isFinished) { _, finished in
@@ -174,20 +187,55 @@ struct SessionView: View {
 
     // MARK: - Bars
 
-    /// Landscape: a bar floats over the video as a dark panel, no wider than it needs to be.
+    /// Landscape: a bar floats over the video, no wider than it needs to be.
+    @ViewBuilder
     private func floating(_ bar: some View, maxWidth: CGFloat) -> some View {
-        let panel = RoundedRectangle(cornerRadius: 28, style: .continuous)
-        return bar
-            .padding(.vertical, 2)
-            .frame(maxWidth: maxWidth)
-            .background(Theme.card.opacity(0.94), in: panel)
-            .overlay(panel.strokeBorder(Theme.line, lineWidth: 1))
-            .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+        if #available(iOS 26, *) {
+            // The buttons are glass themselves; a panel would only hide more of the window.
+            bar.frame(maxWidth: maxWidth)
+        } else {
+            let panel = RoundedRectangle(cornerRadius: 28, style: .continuous)
+            bar
+                .padding(.vertical, 2)
+                .frame(maxWidth: maxWidth)
+                .background(Theme.card.opacity(0.94), in: panel)
+                .overlay(panel.strokeBorder(Theme.line, lineWidth: 1))
+                .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+        }
     }
 
     private var topBar: some View {
+        GlassGroup { topBarContent }
+            .padding(.horizontal, barsFloat ? 10 : 16)
+            .padding(.vertical, 8)
+            .background { barBackground(edge: .top) }
+    }
+
+    /// Glass needs none in portrait either, except behind the clock while the window runs on
+    /// under it: zoomed, or moved up by a keyboard.
+    @ViewBuilder
+    private func barBackground(edge: VerticalEdge) -> some View {
+        if #available(iOS 26, *) {
+            if edge == .top, isZoomed || keyboardOverlap > 0 || session.loginFill.picker != nil, !barsFloat {
+                LinearGradient(
+                    stops: [
+                        .init(color: Theme.background, location: 0),
+                        .init(color: Theme.background.opacity(0.9), location: 0.5),
+                        .init(color: Theme.background.opacity(0), location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea(edges: bleedEdges.union(.top))
+                    .allowsHitTesting(false)
+            }
+        } else if !barsFloat, session.loginFill.picker == nil {
+            Theme.card.ignoresSafeArea(edges: edge == .top ? .top : .bottom)
+                .overlay(alignment: edge == .top ? .bottom : .top) { Theme.line.frame(height: 1) }
+        }
+    }
+
+    private var topBarContent: some View {
         HStack(spacing: 10) {
             Button {
                 if session.isRemote { disconnect() } else { model.closeSession() }
@@ -197,28 +245,17 @@ struct SessionView: View {
             .buttonStyle(RoundChromeButtonStyle())
             .accessibilityLabel(session.isRemote ? "Disconnect" : "Back to inbox")
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(session.isRemote ? session.shed.displayName : session.request?.reason ?? " ")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(barsFloat ? 1 : 2)
-                if session.isRemote {
-                    Text("Remote session")
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                } else if let context = session.request?.context {
-                    Text(context)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
+            HStack(spacing: 10) {
+                heading
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if isDemo, session.phase == .live {
+                    DemoPill(style: .onDark)
+                } else {
+                    ConnectionBadge(phase: session.phase, isStale: session.isStale)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            if isDemo, session.phase == .live {
-                DemoPill(style: .onDark)
-            } else {
-                ConnectionBadge(phase: session.phase)
-            }
+            .modifier(TitlePill())
 
             Button {
                 showWindows = true
@@ -228,14 +265,31 @@ struct SessionView: View {
             .buttonStyle(RoundChromeButtonStyle())
             .accessibilityLabel("Show another window")
         }
-        .padding(.horizontal, barsFloat ? 10 : 16)
-        .padding(.vertical, 8)
-        .background {
-            if !barsFloat {
-                Theme.card.ignoresSafeArea(edges: .top)
-                    .overlay(alignment: .bottom) { Theme.line.frame(height: 1) }
+    }
+
+    /// Two lines at most: the reason and who asks, or a long reason alone.
+    private var heading: some View {
+        ViewThatFits(in: .horizontal) {
+            VStack(alignment: .leading, spacing: 1) {
+                title.lineLimit(1)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                }
             }
+            title.lineLimit(barsFloat ? 1 : 2)
         }
+    }
+
+    private var title: Text {
+        Text(session.isRemote ? session.shed.displayName : session.request?.reason ?? " ")
+            .font(.subheadline.weight(.semibold))
+    }
+
+    private var subtitle: String? {
+        session.isRemote ? "Remote session" : session.request?.context
     }
 
     private var bottomBar: some View {
@@ -253,25 +307,24 @@ struct SessionView: View {
         }
         .animation(.spring(duration: 0.3), value: session.copiedTextLength)
         .sensoryFeedback(.impact(weight: .light), trigger: session.copiedTextLength) { _, length in length != nil }
-        .background {
-            if !barsFloat {
-                Theme.card.ignoresSafeArea(edges: .bottom)
-                    .overlay(alignment: .top) { Theme.line.frame(height: 1) }
-            }
-        }
+        .background { barBackground(edge: .bottom) }
+        // The keyboard and the sheets are glass too: the black button would show through as a smear.
+        .opacity(keyboardOverlap > 0 || finish != nil || showWindows ? 0 : 1)
+        .animation(.easeInOut(duration: 0.2), value: finish != nil || showWindows)
         .accessibilityHidden(keyboardActive)
     }
 
     @ViewBuilder
     private var loginOptions: some View {
         if canInteract, session.hasVideo, session.loginOffer != nil || session.loginFill.browserSite != nil {
-            HStack(spacing: 10) {
+            GlassGroup { HStack(spacing: 10) {
                 if let offer = session.loginOffer {
                     loginButton(offer)
                 } else if session.loginFill.browserSite != nil {
                     Label("Select the login field on the Mac screen", systemImage: "cursorarrow.click")
                         .font(.subheadline)
                         .frame(maxWidth: .infinity, minHeight: 44)
+                        .glass(in: Capsule(), fallback: .clear)
                 }
                 if let target = session.loginFill.macTarget, canOfferMac {
                     Menu {
@@ -281,16 +334,17 @@ struct SessionView: View {
                         Text("May require unlocking 1Password on the Mac.")
                     } label: {
                         Image(systemName: "ellipsis")
-                            .frame(width: 50, height: 50)
-                            .background(Theme.soft, in: Circle())
                     }
+                    .buttonStyle(BarButtonStyle(iconOnly: true))
                     .accessibilityLabel("More login options")
                 }
-            }
+            } }
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
             .background {
-                Theme.card.overlay(alignment: .top) { Theme.line.frame(height: 1) }
+                if #unavailable(iOS 26) {
+                    Theme.card.overlay(alignment: .top) { Theme.line.frame(height: 1) }
+                }
             }
         }
     }
@@ -324,7 +378,7 @@ struct SessionView: View {
             }
             .foregroundStyle(.black)
             .padding(10)
-            .background(Theme.background, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .glass(interactive: true, in: RoundedRectangle(cornerRadius: 22, style: .continuous), fallback: Theme.background)
         }
         .buttonStyle(PressableStyle())
         .accessibilityElement(children: .ignore)
@@ -349,32 +403,31 @@ struct SessionView: View {
     private func inlineLogin(_ picker: LoginFill.Picker) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Image(systemName: "key.fill")
+                Image(systemName: picker.code ? "number" : "key.fill")
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: picker.site)
+                    Text(verbatim: picker.code ? (picker.site.isEmpty ? "One-time code" : "Code for \(KeyboardAccessoryBar.shortSite(picker.site))") : picker.site)
                         .font(.subheadline.weight(.semibold))
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("Choose a saved login above the keyboard to fill on \(session.shed.displayName).")
+                    Text(picker.code
+                        ? "Codes from Messages and Mail show up above the keyboard."
+                        : "Choose a saved login above the keyboard to fill on \(session.shed.displayName).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button { session.loginFill.cancelPicker() } label: {
+                Button { session.loginFill.dismissPicker() } label: {
                     Image(systemName: "xmark")
                 }
                 .buttonStyle(RoundChromeButtonStyle())
-                .accessibilityLabel("Cancel AutoFill")
+                .accessibilityLabel(picker.code ? "Cancel code" : "Cancel AutoFill")
             }
             .padding(.horizontal, 16)
             InlineLoginFields(selection: picker, fill: session.loginFill)
                 .id(picker.id)
                 .frame(height: 60)
         }
-        .padding(.top, 10)
-        .background {
-            Theme.card.ignoresSafeArea(edges: .bottom)
-                .overlay(alignment: .top) { Theme.line.frame(height: 1) }
-        }
+        .padding(.top, 12)
+        .modifier(LoginPanel())
     }
 
     private func useOnePassword(_ target: AutofillTarget) {
@@ -418,7 +471,7 @@ struct SessionView: View {
 
     /// A remote session has no agent waiting: the bar is for driving the shed and leaving it.
     private var remoteActionRow: some View {
-        HStack(spacing: 10) {
+        GlassGroup { HStack(spacing: 10) {
             Button {
                 keyboardActive = true
             } label: {
@@ -443,7 +496,7 @@ struct SessionView: View {
                 Text("Disconnect").frame(maxWidth: .infinity)
             }
             .buttonStyle(BarButtonStyle(prominent: true))
-        }
+        } }
         .disabled(isEnded)
         .padding(.horizontal, 16)
         .padding(.top, 10)
@@ -463,7 +516,7 @@ struct SessionView: View {
     }
 
     private var requestActionRow: some View {
-        HStack(spacing: 10) {
+        GlassGroup { HStack(spacing: 10) {
             Button {
                 keyboardActive = true
             } label: {
@@ -498,7 +551,7 @@ struct SessionView: View {
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(BarButtonStyle(prominent: true))
-        }
+        } }
         .disabled(session.isFinishing || isEnded)
         .padding(.horizontal, 16)
         .padding(.top, 10)
@@ -568,10 +621,10 @@ struct SessionView: View {
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.black)
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Theme.card, in: Capsule())
-                    .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+                    .frame(minHeight: 40)
+                    .glass(interactive: true, in: Capsule(), raised: true)
             }
+            .buttonStyle(.plain)
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(.trailing, 16)
             .padding(.bottom, barsFloat && !keyboardActive ? 84 : 14)
@@ -612,8 +665,7 @@ struct SessionView: View {
                 .foregroundStyle(.black)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .background(Theme.card, in: Capsule())
-                .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+                .glass(interactive: true, in: Capsule(), raised: true)
             }
             .buttonStyle(.plain)
             .padding(.top, 72)
@@ -628,25 +680,58 @@ private enum FinishMode: String, Identifiable {
     var id: String { rawValue }
 }
 
-/// The round buttons in the session's top bar: one size, the bottom bar's quiet fill.
-struct RoundChromeButtonStyle: ButtonStyle {
-    @ScaledMetric(relativeTo: .body) private var side: CGFloat = 36
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        let side = min(self.side, 48)
-        configuration.label
-            .font(.system(size: side * 0.4, weight: .semibold))
-            .foregroundStyle(.black)
-            .frame(width: side, height: side)
-            .background(configuration.isPressed ? Theme.line : Theme.soft, in: Circle())
-            .contentShape(Circle())
-            .opacity(isEnabled ? 1 : 0.4)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+/// The window's name and state between the round buttons, like the address in Safari's bar.
+private struct TitlePill: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content
+                .padding(.leading, 18)
+                .padding(.trailing, 8)
+                .padding(.vertical, 4)
+                .frame(minHeight: 44)
+                .glass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        } else {
+            content
+        }
     }
 }
 
-/// The bottom bar's buttons: one height, the same quiet fill as the round buttons up top.
+/// The AutoFill fields, as a glass panel above the keyboard. The glass is a layer behind them: a
+/// paste control inside a clipped view is drawn blank and ignores taps.
+private struct LoginPanel: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content
+                .background { Color.clear.glass(in: RoundedRectangle(cornerRadius: 28, style: .continuous)) }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+        } else {
+            content.background {
+                Theme.card.ignoresSafeArea(edges: .bottom)
+                    .overlay(alignment: .top) { Theme.line.frame(height: 1) }
+            }
+        }
+    }
+}
+
+/// The round glass buttons in the session's top bar.
+struct RoundChromeButtonStyle: ButtonStyle {
+    @ScaledMetric(relativeTo: .body) private var side: CGFloat = 44
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let side = min(self.side, 52)
+        configuration.label
+            .font(.system(size: side * 0.38, weight: .semibold))
+            .foregroundStyle(.black)
+            .opacity(isEnabled ? 1 : 0.4)
+            .frame(width: side, height: side)
+            .contentShape(Circle())
+            .glass(interactive: isEnabled, in: Circle(), fallback: Theme.soft, pressed: configuration.isPressed)
+    }
+}
+
+/// The bottom bar's buttons: one height, glass like the round buttons up top; Done is black.
 private struct BarButtonStyle: ButtonStyle {
     var prominent = false
     var iconOnly = false
@@ -658,23 +743,26 @@ private struct BarButtonStyle: ButtonStyle {
         configuration.label
             .font(.body.weight(prominent ? .semibold : .medium))
             .foregroundStyle(prominent ? Color.white : Color.black)
+            .opacity(isEnabled ? 1 : 0.4)
             .padding(.horizontal, iconOnly ? 0 : 22)
             .frame(width: iconOnly ? Self.height : nil)
             .frame(minHeight: Self.height)
-            .background(prominent ? Color.black : Theme.soft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.4)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .contentShape(Capsule())
+            .glass(
+                tint: prominent ? .black : Theme.lightGlass, interactive: isEnabled, in: Capsule(),
+                fallback: prominent ? Color.black : Theme.soft, pressed: configuration.isPressed)
     }
 }
 
 /// Small status pill: a dot, plus a word when not live.
 private struct ConnectionBadge: View {
     let phase: SessionController.Phase
+    /// The picture is old: say so instead of "Live".
+    let isStale: Bool
 
     var body: some View {
         HStack(spacing: 6) {
-            if phase == .connecting {
+            if phase == .connecting || isStale {
                 dot.phaseAnimator([1.0, 0.35]) { dot, opacity in
                     dot.opacity(opacity)
                 } animation: { _ in .easeInOut(duration: 0.8) }
@@ -697,6 +785,7 @@ private struct ConnectionBadge: View {
 
     private var color: Color {
         switch phase {
+        case .live where isStale: Theme.waiting
         case .live: Theme.done
         case .connecting: Theme.waiting
         case .disconnected: Theme.decline
@@ -707,8 +796,9 @@ private struct ConnectionBadge: View {
 
     private var label: String {
         switch phase {
+        case .live where isStale: "No signal"
         case .live: "Live"
-        case .connecting: "Connecting"
+        case .connecting: isStale ? "Reconnecting" : "Connecting"
         case .disconnected: "Offline"
         case .shedNeedsAttention: "Needs a Hand"
         case .ended, .closed: "Ended"
@@ -724,7 +814,7 @@ struct StatusCard<Action: View>: View {
 
     var body: some View {
         ZStack {
-            Theme.background.opacity(0.85)
+            Theme.background.opacity(0.7)
             VStack(spacing: 10) {
                 Image(systemName: symbol)
                     .font(.system(size: 26, weight: .semibold))
@@ -750,8 +840,7 @@ struct StatusCard<Action: View>: View {
             .padding(.horizontal, 24)
             .padding(.vertical, 28)
             .frame(maxWidth: 340)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
-            .shadow(color: .black.opacity(0.08), radius: 20, y: 8)
+            .glass(in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous), raised: true)
             .padding(24)
         }
         .transition(.opacity)

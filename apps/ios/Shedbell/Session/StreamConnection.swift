@@ -3,6 +3,8 @@ import Foundation
 enum StreamEvent: Sendable {
     /// Media path is up.
     case connected
+    /// Nothing arrives from the shed at the moment (true), or it is back (false).
+    case quiet(Bool)
     /// The `input` data channel is open.
     case inputReady
     /// The session is over; the string is the receive core's reason.
@@ -36,6 +38,10 @@ struct ShedFocus: Equatable, Sendable {
     var field: Field?
     /// Host of the web page (`account.mirakl.net`); nil outside a browser.
     var site: String?
+    /// The text field asks for a one-time code.
+    var code = false
+    /// The middle of the field, as fractions of the window.
+    var place: CGPoint?
     var loginTarget: AutofillTarget?
     var onePassword: AutofillTarget?
     /// A browser that doesn't show the shed its fields: no tap can make `field` appear.
@@ -48,6 +54,8 @@ private struct ShedMessage: Decodable {
     let len: Int?
     let field: String?
     let site: String?
+    let code: Bool?
+    let at: [Double]?
     let loginTarget: AutofillTarget?
     let onePassword: AutofillTarget?
     let unreadable: Bool?
@@ -168,6 +176,8 @@ private final class StreamSink {
         switch state {
         case SB_STATE_CONNECTED: onEvent(.connected)
         case SB_STATE_INPUT_READY: onEvent(.inputReady)
+        case SB_STATE_QUIET: onEvent(.quiet(true))
+        case SB_STATE_HEARD: onEvent(.quiet(false))
         case SB_STATE_DISCONNECTED:
             lastDetail = detail
             onEvent(.disconnected(detail))
@@ -180,6 +190,8 @@ private final class StreamSink {
             case "focus":
                 onEvent(.focus(ShedFocus(
                     field: message.field.flatMap(ShedFocus.Field.init), site: message.site,
+                    code: message.code ?? false,
+                    place: message.at.flatMap { $0.count == 2 ? CGPoint(x: $0[0] / 1000, y: $0[1] / 1000) : nil },
                     loginTarget: message.loginTarget, onePassword: message.onePassword,
                     unreadable: message.unreadable ?? false)))
             case "notice":

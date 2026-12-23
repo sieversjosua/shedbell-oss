@@ -69,7 +69,7 @@ struct ApprovalView: View {
                     Button("Close", systemImage: "xmark") { model.closeSession() }.disabled(busy)
                 }
             }
-            .safeAreaInset(edge: .bottom) {
+            .bottomActions(fallback: .background) {
                 VStack(spacing: 8) {
                     if ended {
                         Button("Back to Inbox") { model.closeSession() }
@@ -78,10 +78,9 @@ struct ApprovalView: View {
                             Label(isDemo ? "Try sample login" : "Continue with 1Password", systemImage: "key.fill")
                                 .fontWeight(.semibold).frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .prominentButton()
                         .foregroundStyle(Color(.systemBackground))
                         .controlSize(.large)
-                        .buttonBorderShape(.capsule)
                         Button("Decline", role: .destructive) { finish(request, approved: false) }
                             .frame(minHeight: 44)
                     } else if message != nil {
@@ -91,7 +90,6 @@ struct ApprovalView: View {
                 .padding(.horizontal, 22)
                 .frame(maxWidth: 520)
                 .frame(maxWidth: .infinity)
-                .background(.background)
                 .disabled(busy)
             }
         }

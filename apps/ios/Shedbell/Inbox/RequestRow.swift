@@ -45,7 +45,7 @@ struct FocusCard: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, minHeight: 56)
-                    .background(Color.black, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .glass(tint: .black, in: Capsule(), fallback: Color.black)
             }
             .padding(20)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))

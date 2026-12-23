@@ -13,6 +13,8 @@ typedef struct SbClient SbClient;
 #define SB_STATE_INPUT_READY 2   // `input` data channel open
 #define SB_STATE_DISCONNECTED 3  // session over; `detail` says why
 #define SB_STATE_MESSAGE 4       // JSON message from the shed on `input`; `detail` is the JSON, e.g. {"t":"clipboard","len":46}
+#define SB_STATE_QUIET 5         // nothing from the shed for a moment: the picture is old
+#define SB_STATE_HEARD 6         // the shed is back after SB_STATE_QUIET
 
 // rtp_ms: sender capture clock (ms, arbitrary origin). received_ms: local wall clock (ms since epoch)
 // when the frame's first packet arrived. `data` is one Annex B H.264 access unit, valid only during the call.

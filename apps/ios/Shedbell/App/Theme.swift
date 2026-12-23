@@ -15,6 +15,65 @@ enum Theme {
     static let decline = Color(red: 1, green: 0.231, blue: 0.188) // #FF3B30
 
     static let cardRadius: CGFloat = 32
+
+    /// Keeps glass light over a dark window, e.g. a terminal, so the black labels stay readable:
+    /// iOS 26 turns it dark there, iOS 27 a mid grey.
+    static let lightGlass: Color = if #available(iOS 27, *) { .white.opacity(0.3) } else { .white.opacity(0.8) }
+}
+
+extension View {
+    /// Apple's Liquid Glass, for what floats above the content: buttons, bars, banners. Cards and
+    /// lists stay plain. Before iOS 26 it's the flat `fallback`, with a shadow where it is `raised`,
+    /// and dims while `pressed`, which glass shows by itself.
+    @ViewBuilder
+    func glass(
+        tint: Color? = Theme.lightGlass, interactive: Bool = false, in shape: some Shape,
+        fallback: some ShapeStyle = Theme.card, raised: Bool = false, pressed: Bool = false
+    ) -> some View {
+        if #available(iOS 26, *) {
+            glassEffect(.regular.tint(tint).interactive(interactive), in: shape)
+        } else {
+            background(fallback, in: shape)
+                .shadow(color: .black.opacity(raised ? 0.12 : 0), radius: 10, y: 3)
+                .opacity(pressed ? 0.7 : 1)
+                .animation(.easeOut(duration: 0.12), value: pressed)
+        }
+    }
+
+    /// The system's prominent button in the app's black.
+    @ViewBuilder
+    func prominentButton() -> some View {
+        if #available(iOS 26, *) {
+            buttonStyle(.glassProminent).buttonBorderShape(.capsule)
+        } else {
+            buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+        }
+    }
+
+    /// Buttons under a scrolling page: on glass the page runs on beneath them.
+    @ViewBuilder
+    func bottomActions(fallback: some ShapeStyle, @ViewBuilder _ actions: () -> some View) -> some View {
+        if #available(iOS 26, *) {
+            safeAreaBar(edge: .bottom, spacing: 0, content: actions)
+                .scrollEdgeEffectStyle(.soft, for: .bottom)
+        } else {
+            safeAreaInset(edge: .bottom, spacing: 0) { actions().background(fallback) }
+        }
+    }
+}
+
+/// Glass buttons side by side: drawn together, so they reflect the same surroundings. An opacity on
+/// the glass itself has no effect in here; disabled buttons dim their label.
+struct GlassGroup<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 4) { content }
+        } else {
+            content
+        }
+    }
 }
 
 /// The one black button per screen: Open the window, Done, Send and finish.
@@ -26,15 +85,14 @@ struct PrimaryButtonStyle: ButtonStyle {
         configuration.label
             .font(.body.weight(.semibold))
             .foregroundStyle(.white)
+            .opacity(isEnabled ? 1 : 0.4)
             .frame(maxWidth: .infinity, minHeight: height)
-            .background(Color.black, in: RoundedRectangle(cornerRadius: height * 0.32, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: height * 0.32, style: .continuous))
-            .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.35)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .contentShape(Capsule())
+            .glass(tint: .black, interactive: isEnabled, in: Capsule(), fallback: Color.black, pressed: configuration.isPressed)
     }
 }
 
-/// Second rank next to the primary button: a soft grey fill, black text.
+/// Second rank next to the primary button: clear glass, black text.
 struct SoftButtonStyle: ButtonStyle {
     var height: CGFloat = 56
     @Environment(\.isEnabled) private var isEnabled
@@ -43,11 +101,10 @@ struct SoftButtonStyle: ButtonStyle {
         configuration.label
             .font(.body.weight(.semibold))
             .foregroundStyle(.black)
+            .opacity(isEnabled ? 1 : 0.4)
             .frame(maxWidth: .infinity, minHeight: height)
-            .background(Theme.soft, in: RoundedRectangle(cornerRadius: height * 0.32, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: height * 0.32, style: .continuous))
-            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.35)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .contentShape(Capsule())
+            .glass(interactive: isEnabled, in: Capsule(), fallback: Theme.soft, pressed: configuration.isPressed)
     }
 }
 

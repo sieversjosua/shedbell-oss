@@ -322,6 +322,12 @@ fn spawn_injector(
     let (tx, rx) = std::sync::mpsc::channel::<(InputMessage, Target)>();
     std::thread::spawn(move || {
         let mut injector = Injector::default();
+        #[cfg(target_os = "linux")]
+        if let Err(e) = injector.prepare() {
+            println!("[session] input isn't ready: {e}");
+        }
+        #[cfg(target_os = "linux")]
+        crate::focus::session_started();
         let mut focus = FocusGuard::default();
         for (message, target) in rx {
             // Never raise a different window to satisfy an approval made against an earlier frame.
@@ -374,7 +380,7 @@ fn spawn_injector(
             ) {
                 focus.ensure_front(&target);
             }
-            if let InputMessage::Fill { field, .. } = &message {
+            if let InputMessage::Fill { s, field } = &message {
                 // Checked right before typing: the page may have moved on since the phone asked.
                 let focused = focused_field(&target, &shown_focus, &overlays);
                 if focused != Some(*field) {
@@ -382,6 +388,10 @@ fn spawn_injector(
                     let _ = notices.send(Control::Notice(refusal(*field)));
                     continue;
                 }
+                if let Err(e) = replace_field(&mut injector, s, &target) {
+                    println!("[session] input failed: {e}");
+                }
+                continue;
             }
             if let Err(e) = injector.apply(message, target.frame) {
                 println!("[session] input failed: {e}");
@@ -399,11 +409,27 @@ fn focused_field(
     shown: &Mutex<Option<crate::focus::Focus>>,
     overlays: &HashSet<u32>,
 ) -> Option<crate::focus::Field> {
-    let focused = crate::focus::read(target.pid).field;
+    let focused = target_focus(target).field;
     if focused.is_none() && !window::popups(target, overlays).is_empty() {
         return lock(shown).as_ref().and_then(|f| f.field);
     }
     focused
+}
+
+/// The focus in the session's window. On Linux a browser's windows share one process, so the field
+/// another of its windows last focused must not count.
+fn target_focus(target: &Target) -> crate::focus::Focus {
+    #[cfg(target_os = "macos")]
+    return crate::focus::read(target.pid);
+    #[cfg(not(target_os = "macos"))]
+    crate::focus::read_window(target.pid, target.window_id, false)
+}
+
+/// Types over what the focused field holds: after a wrong password the last try is still there.
+fn replace_field(injector: &mut Injector, s: &str, target: &Target) -> Result<(), String> {
+    use crate::protocol::{Key, Modifier};
+    injector.apply(InputMessage::Key { k: Key::Char('a'), mods: vec![Modifier::Cmd] }, target.frame)?;
+    injector.apply(InputMessage::Text { s: s.to_string() }, target.frame)
 }
 
 /// Types a saved login into the focused field: the password into a password field; into a username
@@ -420,7 +446,6 @@ fn type_login(
 ) -> Result<bool, String> {
     use crate::focus::Field;
     const NEXT_FIELD_WAIT: Duration = Duration::from_millis(600);
-    let text = |s: &str| InputMessage::Text { s: s.to_string() };
     // A verified browser login may never use the last field underneath a popup.
     let live_field = || {
         #[cfg(target_os = "macos")]
@@ -428,7 +453,7 @@ fn type_login(
             let current = crate::focus::read_window(target.pid, target.window_id, false);
             return current.field.filter(|&field| current.allows_login(approved, field));
         }
-        crate::focus::read(target.pid).field
+        target_focus(target).field
     };
     #[cfg(target_os = "macos")]
     let first = if let Some(approved) = approved {
@@ -444,11 +469,11 @@ fn type_login(
     let first = focused_field(target, shown, overlays);
     match first {
         Some(Field::Password) => {
-            injector.apply(text(password), target.frame)?;
+            replace_field(injector, password, target)?;
             Ok(true)
         }
         Some(Field::Text) => {
-            injector.apply(text(user), target.frame)?;
+            replace_field(injector, user, target)?;
             let tab = InputMessage::Key { k: crate::protocol::Key::Tab, mods: Vec::new() };
             injector.apply(tab, target.frame)?;
             // A two-step login has no password field yet: the phone keeps the password for it.
@@ -456,7 +481,7 @@ fn type_login(
             while started.elapsed() < NEXT_FIELD_WAIT {
                 std::thread::sleep(Duration::from_millis(60));
                 if live_field() == Some(Field::Password) {
-                    injector.apply(text(password), target.frame)?;
+                    replace_field(injector, password, target)?;
                     return Ok(true);
                 }
             }
@@ -726,7 +751,7 @@ impl Peer {
             #[cfg(target_os = "macos")]
             let now = crate::focus::read_window(target.pid, target.window_id, login_requested);
             #[cfg(not(target_os = "macos"))]
-            let now = crate::focus::read(target.pid);
+            let now = target_focus(&target);
             // An open dropdown (Chrome's autofill list, a <select>) takes Accessibility focus from
             // the field it belongs to; the field is still what the human is filling.
             (now.field.is_some() || window::popups(&target, &overlays).is_empty()).then_some(now)
@@ -765,11 +790,15 @@ impl Peer {
         let unreadable = now.unreadable;
         #[cfg(not(target_os = "linux"))]
         let unreadable = false;
+        #[cfg(target_os = "linux")]
+        let at = now.at;
+        #[cfg(not(target_os = "linux"))]
+        let at = ();
         let message = serde_json::json!({
-            "t": "focus", "unreadable": unreadable, "field": now.field, "site": now.site, "loginTarget": login_target, "onePassword": one_password,
+            "t": "focus", "unreadable": unreadable, "field": now.field, "site": now.site, "code": now.code, "at": at, "loginTarget": login_target, "onePassword": one_password,
         });
         if self.send_input(&message.to_string()) {
-            println!("[focus] {:?} on {}", now.field, now.site.as_deref().unwrap_or("-"));
+            println!("[focus] {:?}{} on {}", now.field, if now.code { " for a code" } else { "" }, now.site.as_deref().unwrap_or("-"));
             *lock(&self.focus) = Some(now);
         }
     }

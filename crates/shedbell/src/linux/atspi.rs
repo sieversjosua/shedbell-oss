@@ -33,6 +33,7 @@ const ROLE_PASSWORD_TEXT: u32 = 40;
 const ROLE_TEXT: u32 = 61;
 const ROLE_ENTRY: u32 = 79;
 const ROLE_DOCUMENT_WEB: u32 = 95;
+const STATE_ACTIVE: u32 = 1;
 const STATE_EDITABLE: u32 = 7;
 const STATE_FOCUSED: u32 = 12;
 const STATE_SHOWING: u32 = 25;
@@ -50,6 +51,8 @@ struct Bus {
     apps: Mutex<HashMap<i32, String>>,
     /// The site of the element last asked about: the walk up to its page is many calls.
     site: Mutex<Option<(OwnedObjectPath, Option<String>)>>,
+    /// The window of the element last asked about, for the same reason.
+    frame: Mutex<Option<(OwnedObjectPath, Option<OwnedObjectPath>)>>,
     /// Processes found to show their pages. A process doesn't stop, so this is asked only once.
     readable: Mutex<HashSet<i32>>,
 }
@@ -117,7 +120,7 @@ impl Bus {
             })
             .map_err(|e| zbus::Error::Failure(e.to_string()))?;
         println!("[atspi] connected");
-        Ok(Self { connection, alive, focused, apps: Mutex::default(), site: Mutex::default(), readable: Mutex::default() })
+        Ok(Self { connection, alive, focused, apps: Mutex::default(), site: Mutex::default(), frame: Mutex::default(), readable: Mutex::default() })
     }
 
     fn call<B, R>(&self, app: &str, path: &str, interface: &str, method: &str, body: &B) -> Option<R>
@@ -157,6 +160,24 @@ impl Bus {
 
     fn name(&self, app: &str, path: &str) -> Option<String> {
         String::try_from(self.property(app, path, "Name")?).ok()
+    }
+
+    /// The middle of `path` in thousandths of its window.
+    fn place(&self, app: &str, path: &OwnedObjectPath) -> Option<(u16, u16)> {
+        let extents = |path: &str| -> Option<(i32, i32, i32, i32)> {
+            // 1: relative to the window. Wayland has no other coordinates.
+            self.call::<_, ((i32, i32, i32, i32),)>(app, path, "org.a11y.atspi.Component", "GetExtents", &1_u32).map(|(extents,)| extents)
+        };
+        let window = self.window_of(app, path)?;
+        middle(extents(path)?, extents(&window)?)
+    }
+
+    fn asks_for_code(&self, app: &str, path: &str) -> bool {
+        let known: HashMap<String, String> = self.call(app, path, ACCESSIBLE, "GetAttributes", &()).unwrap_or_default();
+        let name = self.name(app, path).unwrap_or_default();
+        let mut names = vec![name.as_str()];
+        names.extend(["placeholder", "placeholder-text", "id", "html-input-name"].iter().filter_map(|key| known.get(*key)).map(String::as_str));
+        crate::code_field::asks_for_code(&names, known.get("maxlength").and_then(|max| max.parse().ok()))
     }
 
     /// The app of `pid` on the bus, if it joined.
@@ -228,6 +249,45 @@ impl Bus {
         false
     }
 
+    /// The windows of `app` that show `title`. Browsers run all their windows in one process, and
+    /// the bus names each one after its title, sometimes with the profile appended. Empty when
+    /// none matches (apps that name their windows differently): then nothing is ruled out.
+    /// Several can share a title (two agents at the same sign-in): then the active one, which is
+    /// also where the keys go.
+    fn windows_titled(&self, app: &str, title: &str) -> Vec<OwnedObjectPath> {
+        let mut windows: Vec<OwnedObjectPath> = self
+            .children(app, ROOT)
+            .into_iter()
+            .map(|(_, window)| window)
+            .filter(|window| self.name(app, window).is_some_and(|name| shows_title(&name, title)))
+            .collect();
+        if windows.len() > 1
+            && let Some(active) = windows.iter().find(|w| self.has_state(app, w, STATE_ACTIVE) == Some(true)).cloned()
+        {
+            windows = vec![active];
+        }
+        windows
+    }
+
+    /// The window that holds `path`: its ancestor right below the app.
+    fn window_of(&self, app: &str, path: &OwnedObjectPath) -> Option<OwnedObjectPath> {
+        if let Some((_, window)) = lock(&self.frame).as_ref().filter(|(known, _)| known == path) {
+            return window.clone();
+        }
+        let mut node = path.clone();
+        let mut window = None;
+        for _ in 0..MAX_DEPTH {
+            let Some(parent) = self.parent(app, &node) else { break };
+            if parent.as_str() == ROOT {
+                window = Some(node);
+                break;
+            }
+            node = parent;
+        }
+        *lock(&self.frame) = Some((path.clone(), window.clone()));
+        window
+    }
+
     /// Host of the page around `path`: the nearest web document's URI.
     fn site(&self, app: &str, path: &OwnedObjectPath) -> Option<String> {
         if let Some((_, site)) = lock(&self.site).as_ref().filter(|(known, _)| known == path) {
@@ -247,6 +307,13 @@ impl Bus {
         *lock(&self.site) = Some((path.clone(), site.clone()));
         site
     }
+}
+
+fn middle((x, y, width, height): (i32, i32, i32, i32), (left, top, across, down): (i32, i32, i32, i32)) -> Option<(u16, u16)> {
+    let part = |at: i32, of: i32| {
+        (of > 0 && (0..=of).contains(&at)).then(|| u16::try_from(i64::from(at) * 1000 / i64::from(of)).ok())?
+    };
+    Some((part(x - left + width / 2, across)?, part(y - top + height / 2, down)?))
 }
 
 /// Keeps the element a `focused` event names. Losing focus needs no bookkeeping: the live state
@@ -274,41 +341,62 @@ fn field_of(role: u32, editable: bool) -> Option<Field> {
     }
 }
 
-/// The field with keyboard focus in the app `pid`, and its page. Empty if the app isn't on the bus.
-pub fn focus(pid: i32) -> Focus {
+/// A window on the bus shows `title` when its name is the title, or the title and then the
+/// browser profile ("Amazon Sign-In - Google Chrome - Alex").
+fn shows_title(name: &str, title: &str) -> bool {
+    !title.is_empty() && name.strip_prefix(title).is_some_and(|rest| rest.is_empty() || rest.starts_with(" - "))
+}
+
+/// The field with keyboard focus in the app `pid`, and its page, if it is in the window titled
+/// `title`: a field another window of the same browser last focused is not the one the human sees.
+/// Empty if the app isn't on the bus.
+pub fn focus(pid: i32, title: Option<&str>) -> Focus {
     let read = || -> Option<Focus> {
         let bus = bus().ok()?;
         let app = bus.app_of(pid)?;
         let path = bus.focused_in(&app)?;
+        if let Some(title) = title {
+            let windows = bus.windows_titled(&app, title);
+            if !windows.is_empty() && !bus.window_of(&app, &path).is_some_and(|w| windows.contains(&w)) {
+                return None;
+            }
+        }
         let role = bus.role(&app, &path)?;
         let editable = bus.has_state(&app, &path, STATE_EDITABLE)?;
         let field = field_of(role, editable)?;
-        Some(Focus { field: Some(field), site: bus.site(&app, &path), unreadable: false })
+        let code = field == Field::Text && bus.asks_for_code(&app, &path);
+        Some(Focus { field: Some(field), site: bus.site(&app, &path), code, at: bus.place(&app, &path), unreadable: false })
     };
     read().unwrap_or_default()
 }
 
 /// Of a page's visible fields in order: the username before a password field, else the password
-/// field, else a lone field labelled like a login. None on pages that aren't logins.
+/// field, else the first field labelled like a login or a one-time code. None on other pages.
 fn login_field(fields: &[(u32, String)]) -> Option<usize> {
     let password = fields.iter().position(|(role, _)| *role == ROLE_PASSWORD_TEXT);
     match password {
         Some(0) => Some(0),
         Some(at) => Some(at - 1),
         None => fields.iter().position(|(_, name)| {
-            let name = name.to_lowercase();
-            LOGIN_LABELS.iter().any(|label| name.contains(label))
+            let lower = name.to_lowercase();
+            LOGIN_LABELS.iter().any(|label| lower.contains(label)) || crate::code_field::asks_for_code(&[name], None)
         }),
     }
 }
 
-/// Puts focus on the login field of the page in front, so the phone can offer the saved login
-/// without a tap on the shed first. Returns whether it did.
-pub fn focus_login_field(pid: i32) -> bool {
+/// Puts focus on the login field of the page in front in the window titled `title`, so the phone
+/// can offer the saved login without a tap on the shed first. Returns whether it did.
+pub fn focus_login_field(pid: i32, title: Option<&str>) -> bool {
     let run = || -> Option<()> {
         let bus = bus().ok()?;
         let app = bus.app_of(pid)?;
-        let mut stack = vec![(OwnedObjectPath::try_from(ROOT).ok()?, false, 0)];
+        // Never another window's login: grabbing focus there would also raise it.
+        let windows = title.map(|title| bus.windows_titled(&app, title)).unwrap_or_default();
+        let mut stack: Vec<(OwnedObjectPath, bool, usize)> = if windows.is_empty() {
+            vec![(OwnedObjectPath::try_from(ROOT).ok()?, false, 0)]
+        } else {
+            windows.into_iter().map(|window| (window, false, 1)).collect()
+        };
         let mut visited = 0;
         let mut found: Vec<(OwnedObjectPath, u32, String)> = Vec::new();
         while let Some((path, in_page, depth)) = stack.pop() {
@@ -414,7 +502,25 @@ mod tests {
         assert_eq!(login_field(&[entry("Search"), entry("Email"), password.clone()]), Some(1));
         assert_eq!(login_field(&[password.clone(), entry("Code")]), Some(0));
         assert_eq!(login_field(&[entry("Search"), entry("E-Mail-Adresse")]), Some(1));
+        assert_eq!(login_field(&[entry("Search"), entry("Verification code")]), Some(1));
         assert_eq!(login_field(&[entry("Search")]), None);
+    }
+
+    #[test]
+    fn places_are_thousandths_of_the_window() {
+        assert_eq!(middle((100, 40, 200, 20), (0, 0, 400, 1000)), Some((500, 50)));
+        assert_eq!(middle((0, 1200, 200, 20), (0, 0, 400, 1000)), None, "scrolled out of view");
+        assert_eq!(middle((0, 0, 0, 0), (0, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn windows_are_told_apart_by_title() {
+        let title = "Amazon Sign-In - Google Chrome";
+        assert!(shows_title("Amazon Sign-In - Google Chrome", title));
+        assert!(shows_title("Amazon Sign-In - Google Chrome - Alex (work)", title));
+        assert!(!shows_title("Authorize App - Google Chrome - Alex", title));
+        assert!(!shows_title("Amazon Sign-In - Google Chrome2", title));
+        assert!(!shows_title("Basecamp Log In", ""));
     }
 
     #[test]

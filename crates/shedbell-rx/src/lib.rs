@@ -26,6 +26,11 @@ const PLI_INTERVAL: Duration = Duration::from_millis(500);
 const PING_INTERVAL: Duration = Duration::from_millis(250);
 /// How long the shed may stay unreachable before the session is reported as over.
 const ICE_GRACE: Duration = Duration::from_secs(15);
+/// Video or a keep-alive arrives every 30 ms, so silence is news long before ICE notices (which
+/// takes some 20 s): after QUIET_AFTER the app stops claiming to be live, after SILENCE_LIMIT the
+/// session is over and the app connects anew.
+const QUIET_AFTER: Duration = Duration::from_millis(1200);
+const SILENCE_LIMIT: Duration = Duration::from_secs(5);
 /// How long setup may take before the first connect. Without it a path that never opens (UDP
 /// blocked, the shed's stream never started) leaves the phone on "Connecting" forever.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
@@ -42,6 +47,10 @@ pub const SB_STATE_DISCONNECTED: i32 = 3;
 /// A JSON message from the shed on the `input` channel (e.g. `{"t":"clipboard","len":46}`);
 /// `detail` is the JSON text.
 pub const SB_STATE_MESSAGE: i32 = 4;
+/// Nothing has arrived from the shed for a moment; what the app shows is old.
+pub const SB_STATE_QUIET: i32 = 5;
+/// The shed is back after `SB_STATE_QUIET`.
+pub const SB_STATE_HEARD: i32 = 6;
 
 /// `rtp_ms`: sender capture clock in ms (arbitrary origin). `received_ms`: local wall clock when the
 /// frame's first packet arrived.
@@ -260,6 +269,8 @@ fn run(
     let mut disconnected_at: Option<Instant> = None;
     let started = Instant::now();
     let mut connected = false;
+    let mut last_heard = Instant::now();
+    let mut quiet = false;
 
     while !shared.stop.load(Ordering::Relaxed) {
         if !connected && started.elapsed() > CONNECT_DEADLINE {
@@ -353,6 +364,12 @@ fn run(
         let input = match socket.recv_from(&mut buf) {
             Ok((_, source)) if source == waker_addr => continue,
             Ok((n, source)) => {
+                last_heard = Instant::now();
+                if quiet {
+                    quiet = false;
+                    awaiting_keyframe = true;
+                    cb.state(SB_STATE_HEARD, "");
+                }
                 let Ok(contents) = buf[..n].try_into() else { continue };
                 Input::Receive(
                     Instant::now(),
@@ -360,6 +377,17 @@ fn run(
                 )
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                // Only judged when the socket is empty: after a suspension the packets are waiting.
+                if connected && tick_channel.is_some() {
+                    let silence = last_heard.elapsed();
+                    if silence > SILENCE_LIMIT {
+                        return Err("silent".into());
+                    }
+                    if silence > QUIET_AFTER && !quiet {
+                        quiet = true;
+                        cb.state(SB_STATE_QUIET, "");
+                    }
+                }
                 Input::Timeout(Instant::now())
             }
             Err(e) => return Err(e.to_string()),

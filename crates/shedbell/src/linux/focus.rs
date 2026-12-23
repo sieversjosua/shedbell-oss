@@ -21,37 +21,55 @@ pub enum Field {
 pub struct Focus {
     pub field: Option<Field>,
     pub site: Option<String>,
+    /// The text field asks for a one-time code.
+    pub code: bool,
+    /// The middle of the field, in thousandths of its window: the phone keeps it in view.
+    pub at: Option<(u16, u16)>,
     /// A browser that doesn't show its pages' fields: no tap can make `field` appear.
     pub unreadable: bool,
 }
 
-/// Reads the focused element of the app `pid`, or of the app in front when `pid` is 0 (the session
-/// shows the whole screen).
-pub fn read(pid: i32) -> Focus {
-    let pid = if pid == 0 { crate::window::front_pid() } else { Some(pid) };
-    let Some(pid) = pid else { return Focus::default() };
-    let focus = crate::atspi::focus(pid);
+/// Reads the focused field of the app `pid` in `window`: browsers run all their windows in one
+/// process, and the field another one last focused must never name its site here. When `window` is
+/// 0 (the session shows the whole screen), the window in front. `_login_requested` matches the
+/// macOS signature.
+pub fn read_window(pid: i32, window: u32, _login_requested: bool) -> Focus {
+    let (pid, title) = if window == 0 {
+        match crate::window::front() {
+            Some((front, title)) if pid == 0 || pid == front => (front, Some(title)),
+            _ if pid != 0 => (pid, None),
+            _ => return Focus::default(),
+        }
+    } else {
+        (pid, crate::window::title_of(window))
+    };
+    let title = title.as_deref();
+    let focus = crate::atspi::focus(pid, title);
     if focus.field.is_some() {
         return focus;
     }
-    if should_look_for_login() && crate::atspi::focus_login_field(pid) {
-        return crate::atspi::focus(pid);
+    if title.is_some_and(should_look_for_login) && crate::atspi::focus_login_field(pid, title) {
+        return crate::atspi::focus(pid, title);
     }
     let browser = crate::window::browsers().iter().any(|(_, browser)| *browser == pid);
     Focus { unreadable: browser && !crate::atspi::readable(pid), ..focus }
 }
 
+/// A new session looks for its page's login field anew.
+pub fn session_started() {
+    *LOOKED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
 /// A few times per page and never again after: a human who clicked away from a field meant it.
-fn should_look_for_login() -> bool {
-    let Some(title) = crate::window::front_title() else { return false };
+fn should_look_for_login(title: &str) -> bool {
     let mut looked = LOOKED.lock().unwrap_or_else(PoisonError::into_inner);
     match looked.as_mut() {
-        Some((seen, tries)) if *seen == title => {
+        Some((seen, tries)) if seen == title => {
             *tries += 1;
             *tries <= LOGIN_FIELD_TRIES
         }
         _ => {
-            *looked = Some((title, 1));
+            *looked = Some((title.to_string(), 1));
             true
         }
     }

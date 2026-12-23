@@ -21,8 +21,11 @@ final class SessionCanvasView: UIView {
     init() {
         super.init(frame: .zero)
         backgroundColor = UIColor(Theme.background)
-        clipsToBounds = true
-        stage.clipsToBounds = true
+        // From iOS 26 on a zoomed window runs on beneath the glass bars and the keyboard.
+        if #unavailable(iOS 26) {
+            clipsToBounds = true
+            stage.clipsToBounds = true
+        }
         stage.isMultipleTouchEnabled = true
         // VoiceOver passes touches through, so the trackpad keeps working.
         video.isAccessibilityElement = true
@@ -37,6 +40,7 @@ final class SessionCanvasView: UIView {
         _ = input
         let detector = passkeyQR
         video.onFrameShown = { detector.offer($0) }
+        video.onSizeChange = { [weak self] in self?.input.boundsDidChange() }
         NotificationCenter.default.addObserver(
             self, selector: #selector(keyboardWillChangeFrame(_:)),
             name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
@@ -51,7 +55,10 @@ final class SessionCanvasView: UIView {
         stage.frame = CGRect(x: 0, y: 0, width: bounds.width, height: visible)
         // The video carries the zoom transform, so set bounds/center rather than frame.
         let size = stage.bounds.size
-        if video.bounds.size != size {
+        // The login fields take their room from this view, the keyboard only from the stage.
+        let full = CGSize(width: bounds.width, height: bounds.width == input.fullSize.width ? max(bounds.height, input.fullSize.height) : bounds.height)
+        if video.bounds.size != size || input.fullSize != full {
+            input.fullSize = full
             video.bounds = CGRect(origin: .zero, size: size)
             video.center = CGPoint(x: stage.bounds.midX, y: stage.bounds.midY)
             input.boundsDidChange()
@@ -89,6 +96,9 @@ struct SessionCanvas: UIViewRepresentable {
     let playout: PlayoutBuffer?
     /// What the keyboard's login button offers.
     let loginOffer: LoginFill.Offer?
+    /// Where the focused field is, as fractions of the window.
+    let fieldPlace: CGPoint?
+    let hasField: Bool
     let onLogin: @MainActor () -> Void
     @Binding var keyboardActive: Bool
     /// Bump to animate the zoom back to fit.
@@ -142,6 +152,8 @@ struct SessionCanvas: UIViewRepresentable {
             }
         }
         view.input.send = onInput
+        view.input.fieldPlace = fieldPlace
+        view.input.hasField = hasField
         view.input.onZoomChange = { zoomed in
             // Reported from inside gesture/layout callbacks; defer the SwiftUI state change.
             DispatchQueue.main.async { MainActor.assumeIsolated { onZoomChange(zoomed) } }

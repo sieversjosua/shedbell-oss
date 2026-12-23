@@ -201,4 +201,61 @@ final class LoginFillOfferTests: XCTestCase {
         fill.shedFocusChanged(focus(.text))
         XCTAssertEqual(fill.offer, .pickLogin(site: "account.mirakl.net", field: .text))
     }
+
+    private func codeField(_ site: String? = "github.com") -> ShedFocus {
+        var focus = ShedFocus(field: .text, site: site)
+        focus.code = true
+        return focus
+    }
+
+    func testACodeFieldAsksForItsCodeRightAway() throws {
+        var sent = [InputEvent]()
+        let fill = LoginFill { sent.append($0) }
+        fill.shedFocusChanged(codeField())
+        XCTAssertEqual(fill.offer, .enterCode(site: "github.com"))
+        fill.start()
+        let choice = try XCTUnwrap(fill.picker)
+        XCTAssertTrue(choice.code)
+        XCTAssertEqual(choice.address.host, "github.com")
+        // Split fields and redraws move the focus around; the code still goes in, once.
+        fill.shedFocusChanged(focus(nil, nil))
+        fill.shedFocusChanged(codeField())
+        fill.picked(choice, code: "123456")
+        fill.picked(choice, code: "123456")
+        XCTAssertNil(fill.picker)
+        XCTAssertEqual(sent.count, 2)
+        guard case .key(.selectAll)? = sent.first else { return XCTFail("the old code stays") }
+        guard case .paste("123456")? = sent.last else { return XCTFail("not pasted") }
+    }
+
+    func testACodeNeverGoesToAnotherSite() throws {
+        let fill = LoginFill { _ in XCTFail("Sent a code to another site") }
+        for next in [codeField("example.com"), focus(.password, "github.com")] {
+            fill.shedFocusChanged(codeField())
+            fill.start()
+            let choice = try XCTUnwrap(fill.picker)
+            fill.shedFocusChanged(next)
+            XCTAssertNil(fill.picker)
+            fill.picked(choice, code: "123456")
+        }
+    }
+
+    func testComingBackWithACodeOpensItsFieldOnce() {
+        let fill = LoginFill { _ in }
+        fill.shedFocusChanged(codeField())
+        fill.leave()
+        fill.reset()
+        fill.shedFocusChanged(codeField())
+        XCTAssertEqual(fill.picker?.code, true)
+        fill.dismissPicker()
+        fill.reset()
+        fill.shedFocusChanged(codeField())
+        XCTAssertNil(fill.picker)
+
+        fill.shedFocusChanged(focus(.text))
+        fill.leave()
+        fill.reset()
+        fill.shedFocusChanged(codeField())
+        XCTAssertNil(fill.picker, "a login field was left, not a code's")
+    }
 }

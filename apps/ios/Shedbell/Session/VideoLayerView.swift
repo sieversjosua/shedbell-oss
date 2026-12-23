@@ -11,6 +11,8 @@ final class VideoLayerView: UIView, DisplayLinkTarget {
         didSet { if source !== oldValue { hasShownFrame = false } }
     }
     var onFirstFrame: @MainActor () -> Void = {}
+    /// The window on the shed changed its shape.
+    var onSizeChange: @MainActor () -> Void = {}
     /// Every frame put on screen, e.g. for QR detection. Must return quickly.
     var onFrameShown: (CVPixelBuffer) -> Void = { _ in }
     /// Every frame put on screen with the time it appears (phone wall clock); diagnostics only.
@@ -33,6 +35,7 @@ final class VideoLayerView: UIView, DisplayLinkTarget {
     /// A view, so that it follows the video through the keyboard animation.
     private let cursorView = UIView(frame: CGRect(x: 0, y: 0, width: 12, height: 19))
     private let cursorLayer = CAShapeLayer()
+    private let tapMark = UIView(frame: CGRect(x: 0, y: 0, width: 36, height: 36))
 
     /// Where the video is drawn inside `bounds` (aspect fit), in this view's coordinates.
     var contentRect: CGRect {
@@ -83,8 +86,35 @@ final class VideoLayerView: UIView, DisplayLinkTarget {
         cursorLayer.shadowOffset = CGSize(width: 0, height: 1)
         cursorView.layer.anchorPoint = .zero
         cursorView.layer.addSublayer(cursorLayer)
-        cursorView.isHidden = true
+        cursorView.alpha = 0
         addSubview(cursorView)
+        tapMark.backgroundColor = UIColor.black.withAlphaComponent(0.18)
+        tapMark.layer.cornerRadius = 18
+        // Seen on dark pages too.
+        tapMark.layer.borderWidth = 1.5
+        tapMark.layer.borderColor = UIColor.white.withAlphaComponent(0.7).cgColor
+        tapMark.alpha = 0
+        addSubview(tapMark)
+    }
+
+    /// The cursor shows only while the human aims with it.
+    func showCursor(_ shown: Bool) {
+        UIView.animate(withDuration: shown ? 0.1 : 0.3, delay: 0, options: .beginFromCurrentState) {
+            self.cursorView.alpha = shown ? 1 : 0
+        }
+    }
+
+    /// Where a tap clicked, right away: the page answers a round trip later.
+    func showTap() {
+        let content = contentRect
+        tapMark.center = CGPoint(
+            x: content.minX + cursor.x * content.width, y: content.minY + cursor.y * content.height)
+        tapMark.transform = CGAffineTransform(scaleX: cursorScale * 0.6, y: cursorScale * 0.6)
+        tapMark.alpha = 1
+        UIView.animate(withDuration: 0.35, delay: 0, options: .curveEaseOut) {
+            self.tapMark.transform = CGAffineTransform(scaleX: self.cursorScale, y: self.cursorScale)
+            self.tapMark.alpha = 0
+        }
     }
 
     private func layoutCursor() {
@@ -121,7 +151,10 @@ final class VideoLayerView: UIView, DisplayLinkTarget {
 
         let size = CGSize(
             width: CVPixelBufferGetWidth(frame.pixelBuffer), height: CVPixelBufferGetHeight(frame.pixelBuffer))
-        if size != videoSize { videoSize = size }
+        if size != videoSize {
+            videoSize = size
+            onSizeChange()
+        }
         if !hasShownFrame {
             hasShownFrame = true
             onFirstFrame()
