@@ -130,6 +130,36 @@ final class LoginFillOfferTests: XCTestCase {
         }
     }
 
+    /// Away in another app while choosing: the connection ends and comes back.
+    func testAChoiceSurvivesAReconnectButOnlyForItsField() throws {
+        let target = AutofillTarget(site: "login.example.com", window: 42)
+        let original = ShedFocus(field: .password, site: target.site, loginTarget: target)
+        for (now, fills) in [
+            (original, true),
+            (ShedFocus(field: .text, site: target.site, loginTarget: target), false),
+            (ShedFocus(field: .password, site: target.site, loginTarget: AutofillTarget(site: target.site, window: 22)), false),
+            (ShedFocus(field: .password, site: "other.example.com"), false),
+        ] {
+            for choosesFirst in [true, false] {
+                var sent = [InputEvent]()
+                let fill = LoginFill { sent.append($0) }
+                fill.shedFocusChanged(original)
+                fill.start()
+                let choice = try XCTUnwrap(fill.picker)
+                fill.leave()
+                fill.reset(keepingPicker: true)
+                XCTAssertEqual(fill.picker?.id, choice.id)
+                if choosesFirst { fill.picked(choice, username: "alex", password: "example") }
+                XCTAssertTrue(sent.isEmpty)
+                fill.shedFocusChanged(ShedFocus())
+                fill.shedFocusChanged(now)
+                if !choosesFirst { fill.picked(choice, username: "alex", password: "example") }
+                XCTAssertEqual(sent.count, fills ? 1 : 0)
+                XCTAssertNil(fill.picker)
+            }
+        }
+    }
+
     func testAddressKeepsTheFullHost() {
         XCTAssertEqual(
             SiteFormSheet.address(forSite: "Account.Mirakl.net")?.absoluteString, "https://account.mirakl.net/")

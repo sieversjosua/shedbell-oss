@@ -292,6 +292,42 @@ final class RealShedUITests: XCTestCase {
         report("saved login")
     }
 
+    /// Off to another app in the middle of choosing a login, also with the password manager's own
+    /// sheet up, and back: the fields are there again, with the keyboard's way to the saved logins.
+    func testLLoginSurvivesSwitchingApps() throws {
+        try open(page: "Test Sign-In")
+        try click("user")
+        let login = app.buttons.matching(NSPredicate(format: "label CONTAINS 'AutoFill Login'")).firstMatch
+        guard login.waitForExistence(timeout: 3) else { return note("offers a login", false) }
+        tap(login)
+        noteSavedLogins("first")
+        for (name, sheet) in [("switched", false), ("switched with the sheet up", true)] {
+            if sheet {
+                tap(savedLogins)
+                Thread.sleep(forTimeInterval: 2)
+                shot("L-sheet")
+            }
+            XCUIApplication(bundleIdentifier: "com.apple.mobilesafari").activate()
+            Thread.sleep(forTimeInterval: 4)
+            app.activate()
+            let kept = app.webViews.textFields["Username"].waitForExistence(timeout: 5)
+            note("\(name): fields still there", kept)
+            if !kept, login.waitForExistence(timeout: 5) { tap(login) }
+            noteSavedLogins(name)
+        }
+        report("login across apps")
+    }
+
+    private var savedLogins: XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Passw'")).firstMatch
+    }
+
+    private func noteSavedLogins(_ name: String) {
+        note("\(name): fields up", app.webViews.textFields["Username"].waitForExistence(timeout: 5))
+        note("\(name): saved logins on the keyboard", savedLogins.waitForExistence(timeout: 3), savedLogins.exists ? savedLogins.label : nil)
+        shot("L-\(name.replacingOccurrences(of: " ", with: "-"))")
+    }
+
     /// Copy on the shed, then see it on the phone.
     func test6CopyFromShed() throws {
         UIPasteboard.general.string = "old text from the phone"

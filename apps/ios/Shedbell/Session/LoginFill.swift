@@ -101,7 +101,7 @@ final class LoginFill {
         }
         if case .enterCode = offer, let left = fetchingCode {
             fetchingCode = nil
-            if Date().timeIntervalSince(left) < Self.fetchFor { start() }
+            if picker == nil, Date().timeIntervalSince(left) < Self.fetchFor { start() }
         }
     }
 
@@ -119,9 +119,11 @@ final class LoginFill {
         updateOffer()
     }
 
-    func reset() {
+    /// The connection is gone. With `keepingPicker` it comes back by itself: whoever is choosing a
+    /// login goes on choosing, and the choice only goes in if the shed then shows the same field.
+    func reset(keepingPicker: Bool = false) {
         cancelAuthorization()
-        cancelPicker()
+        if !keepingPicker { cancelPicker() }
         stopWatchingAutofill()
         focus = nil
         held = nil

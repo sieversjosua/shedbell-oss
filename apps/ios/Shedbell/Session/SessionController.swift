@@ -103,7 +103,8 @@ final class SessionController: ObservableObject {
         let guess = self.viewport
         // Keep the latest canvas size for reconnects without interrupting live input. A short
         // screen needs room for browser chrome and the actions below the password field.
-        if viewport.width > 0, viewport.height > 0 {
+        // The login fields and their keyboard cover part of it only for a moment.
+        if viewport.width > 0, viewport.height > 0, !started || loginFill.picker == nil {
             let scale = max(1, 640 / viewport.height)
             self.viewport = Viewport(
                 size: CGSize(width: (viewport.width * scale).rounded(), height: (viewport.height * scale).rounded()),
@@ -144,7 +145,7 @@ final class SessionController: ObservableObject {
     /// `keepingVideo`: an automatic reconnect leaves the last frame up instead of a spinner.
     private func open(keepingVideo: Bool) {
         if case .ended = phase { return }
-        teardown()
+        teardown(reconnecting: keepingVideo)
         generation += 1
         let attempt = generation
         if journal == nil { journal = SessionJournal(shed: shed, requestID: requestID) }
@@ -186,7 +187,7 @@ final class SessionController: ObservableObject {
             // iOS suspends us shortly anyway; release the shed's stream cleanly.
             loginFill.leave()
             generation += 1
-            teardown()
+            teardown(reconnecting: true)
             finishJournal()
             phase = .disconnected("Paused while Shedbell was in the background.")
         case .active:
@@ -247,9 +248,10 @@ final class SessionController: ObservableObject {
     /// asking the human.
     private func connectionLost(_ message: String) {
         journal?.lost(message)
-        teardown()
+        teardown(reconnecting: true)
         if case .ended = phase { return }
         guard let delay = retries.nextDelay() else {
+            loginFill.cancelPicker()
             phase = .disconnected(message)
             return
         }
@@ -462,13 +464,14 @@ final class SessionController: ObservableObject {
         Task { await refreshRequest() }
     }
 
-    private func teardown() {
+    /// `reconnecting`: by itself, soon; the human's choice of a login outlives it.
+    private func teardown(reconnecting: Bool = false) {
         isQuiet = false
         if let playout { journal?.answered(playout.takeAnswers()) }
         copyIntent = nil
         copyCheck?.cancel()
         copyCheck = nil
-        loginFill.reset()
+        loginFill.reset(keepingPicker: reconnecting)
         retryTask?.cancel()
         retryTask = nil
         connectTask?.cancel()
