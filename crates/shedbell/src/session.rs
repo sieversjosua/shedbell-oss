@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::ops::RangeInclusive;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -63,11 +64,15 @@ const FOCUS_LOSS_AFTER: Duration = Duration::from_millis(1200);
 
 pub struct Sessions {
     current: Mutex<Option<Active>>,
+    /// How many sessions were asked for so far.
+    asked: AtomicU64,
     watcher: Arc<WindowWatcher>,
 }
 
 struct Active {
     request_id: String,
+    /// Its place in the order sessions were asked for.
+    turn: u64,
     stop: oneshot::Sender<EndReason>,
     control: mpsc::UnboundedSender<Control>,
 }
@@ -109,7 +114,7 @@ enum Control {
 
 impl Sessions {
     pub fn new(watcher: Arc<WindowWatcher>) -> Self {
-        Self { current: Mutex::new(None), watcher }
+        Self { current: Mutex::new(None), asked: AtomicU64::new(0), watcher }
     }
 
     /// Starts streaming the request's window to the phone that sent `offer`, replacing any
@@ -122,6 +127,7 @@ impl Sessions {
         host: IpAddr,
         ports: Option<RangeInclusive<u16>>,
     ) -> Result<SdpAnswer, String> {
+        let turn = self.asked.fetch_add(1, Relaxed);
         let (app, title) = (request.app.clone(), request.title.clone());
         let recent = self.watcher.changed_since(request.created_at.saturating_sub(RECENT_BEFORE_REQUEST_MS));
         let lease = window::SessionLease::new();
@@ -174,11 +180,14 @@ impl Sessions {
                 let _ = announce.send(Control::Clipboard(len));
             },
         );
-        let previous = self.lock().replace(Active {
-            request_id: request.id.clone(),
-            stop: stop_tx,
-            control: control_tx,
-        });
+        let previous = {
+            let mut current = self.lock();
+            // A slow start must not take the stream from a session asked for after it.
+            if current.as_ref().is_some_and(|a| a.turn > turn) {
+                return Err("A newer session took over.".into());
+            }
+            current.replace(Active { request_id: request.id.clone(), turn, stop: stop_tx, control: control_tx })
+        };
         if let Some(previous) = previous {
             let _ = previous.stop.send(EndReason::Replaced);
         }

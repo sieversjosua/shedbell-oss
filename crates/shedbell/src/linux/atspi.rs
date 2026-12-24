@@ -53,6 +53,8 @@ struct Bus {
     site: Mutex<Option<(OwnedObjectPath, Option<String>)>>,
     /// The window of the element last asked about, for the same reason.
     frame: Mutex<Option<(OwnedObjectPath, Option<OwnedObjectPath>)>>,
+    /// Its page and what shows it, likewise.
+    page: Mutex<Option<(OwnedObjectPath, Option<(OwnedObjectPath, OwnedObjectPath)>)>>,
     /// Processes found to show their pages. A process doesn't stop, so this is asked only once.
     readable: Mutex<HashSet<i32>>,
 }
@@ -120,7 +122,7 @@ impl Bus {
             })
             .map_err(|e| zbus::Error::Failure(e.to_string()))?;
         println!("[atspi] connected");
-        Ok(Self { connection, alive, focused, apps: Mutex::default(), site: Mutex::default(), frame: Mutex::default(), readable: Mutex::default() })
+        Ok(Self { connection, alive, focused, apps: Mutex::default(), site: Mutex::default(), frame: Mutex::default(), page: Mutex::default(), readable: Mutex::default() })
     }
 
     fn call<B, R>(&self, app: &str, path: &str, interface: &str, method: &str, body: &B) -> Option<R>
@@ -169,7 +171,11 @@ impl Bus {
             self.call::<_, ((i32, i32, i32, i32),)>(app, path, "org.a11y.atspi.Component", "GetExtents", &1_u32).map(|(extents,)| extents)
         };
         let window = self.window_of(app, path)?;
-        middle(extents(path)?, extents(&window)?)
+        let mut field = extents(path)?;
+        if let Some((page, view)) = self.page_of(app, path) {
+            field = in_view(field, extents(&page)?, extents(&view)?)?;
+        }
+        middle(field, extents(&window)?)
     }
 
     fn asks_for_code(&self, app: &str, path: &str) -> bool {
@@ -288,6 +294,24 @@ impl Bus {
         window
     }
 
+    /// The page around `path`, the outermost document, and the part of the window that shows it.
+    fn page_of(&self, app: &str, path: &OwnedObjectPath) -> Option<(OwnedObjectPath, OwnedObjectPath)> {
+        if let Some((_, page)) = lock(&self.page).as_ref().filter(|(known, _)| known == path) {
+            return page.clone();
+        }
+        let mut node = path.clone();
+        let mut page = None;
+        for _ in 0..MAX_DEPTH {
+            let Some(parent) = self.parent(app, &node).filter(|p| p.as_str() != ROOT) else { break };
+            if self.role(app, &node) == Some(ROLE_DOCUMENT_WEB) {
+                page = Some((node, parent.clone()));
+            }
+            node = parent;
+        }
+        *lock(&self.page) = Some((path.clone(), page.clone()));
+        page
+    }
+
     /// Host of the page around `path`: the nearest web document's URI.
     fn site(&self, app: &str, path: &OwnedObjectPath) -> Option<String> {
         if let Some((_, site)) = lock(&self.site).as_ref().filter(|(known, _)| known == path) {
@@ -307,6 +331,22 @@ impl Bus {
         *lock(&self.site) = Some((path.clone(), site.clone()));
         site
     }
+}
+
+type Extents = (i32, i32, i32, i32);
+
+/// `field` in the window's own units. Chrome counts what is on a page in pixels and everything
+/// around it in points, so on a scaled screen a field seems to lie further down than it does.
+fn in_view(field: Extents, page: Extents, view: Extents) -> Option<Extents> {
+    let along = |at: i32, page_start: i32, page_size: i32, view_start: i32, view_size: i32| {
+        (page_size > 0).then(|| (f64::from(at - page_start) * f64::from(view_size) / f64::from(page_size)).round() as i32 + view_start)
+    };
+    let (left, top) = (along(field.0, page.0, page.2, view.0, view.2)?, along(field.1, page.1, page.3, view.1, view.3)?);
+    let (right, bottom) = (
+        along(field.0 + field.2, page.0, page.2, view.0, view.2)?,
+        along(field.1 + field.3, page.1, page.3, view.1, view.3)?,
+    );
+    Some((left, top, right - left, bottom - top))
 }
 
 fn middle((x, y, width, height): (i32, i32, i32, i32), (left, top, across, down): (i32, i32, i32, i32)) -> Option<(u16, u16)> {
@@ -511,6 +551,19 @@ mod tests {
         assert_eq!(middle((100, 40, 200, 20), (0, 0, 400, 1000)), Some((500, 50)));
         assert_eq!(middle((0, 1200, 200, 20), (0, 0, 400, 1000)), None, "scrolled out of view");
         assert_eq!(middle((0, 0, 0, 0), (0, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn a_field_on_a_scaled_page_keeps_its_place() {
+        // As Chrome reports them at twice the size: the page in pixels, the window in points.
+        let (window, field) = ((0, 0, 1200, 640), (865, 1135, 640, 82));
+        let shown = in_view(field, (0, 0, 2400, 1280), window).unwrap();
+        assert_eq!(shown, (433, 568, 320, 41));
+        assert_eq!(middle(shown, window), Some((494, 918)));
+        // Below a tab strip, and on a screen that isn't scaled.
+        assert_eq!(in_view((200, 260, 200, 40), (0, 160, 2400, 1120), (0, 80, 1200, 560)), Some((100, 130, 100, 20)));
+        assert_eq!(in_view((10, 90, 100, 20), (0, 80, 1200, 560), (0, 80, 1200, 560)), Some((10, 90, 100, 20)));
+        assert_eq!(in_view(field, (0, 0, 0, 0), window), None);
     }
 
     #[test]

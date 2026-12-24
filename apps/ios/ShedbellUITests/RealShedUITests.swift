@@ -318,6 +318,20 @@ final class RealShedUITests: XCTestCase {
         report("login across apps")
     }
 
+    /// A field low on the page has focus before anyone taps: it moves up above the login fields.
+    func testMLowFieldStaysInSight() throws {
+        try open(page: "Test Low")
+        showKeyboard()
+        let offer = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Log in to'")).firstMatch
+        guard offer.waitForExistence(timeout: 3) else { return note("login offered", false) }
+        let frame = offer.frame
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        note("fields up", app.webViews.secureTextFields["Password"].waitForExistence(timeout: 5))
+        Thread.sleep(forTimeInterval: 1.5)
+        shot("M-low-field")
+        report("low field")
+    }
+
     private var savedLogins: XCUIElement {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Passw'")).firstMatch
     }
