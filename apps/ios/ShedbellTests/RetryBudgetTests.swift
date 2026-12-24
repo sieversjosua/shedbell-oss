@@ -59,6 +59,28 @@ final class SessionEndTests: XCTestCase {
         XCTAssertEqual(shed.viewports.last, Viewport(size: taller, density: 3))
     }
 
+    /// Away in another app while choosing a login: back at the same window, in the same shape.
+    func testLeavingWhileChoosingALoginKeepsTheChoiceAndTheWindow() async throws {
+        let shed = FakeShed("a", requests: [pending("r_1", at: 1)])
+        shed.stream([.connected, .focus(ShedFocus(field: .text, site: "login.example.com"))])
+        let session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed)
+        defer { session.stop() }
+        let canvas = CGSize(width: 402, height: 705)
+        session.start(viewport: canvas)
+        try await waitUntil { session.loginOffer != nil }
+        session.loginFill.start()
+        let choice = try XCTUnwrap(session.loginFill.picker?.id)
+        session.start(viewport: CGSize(width: 402, height: 340)) // the keyboard is up
+        session.scenePhaseChanged(.background)
+        XCTAssertEqual(session.loginFill.picker?.id, choice)
+        session.scenePhaseChanged(.active)
+        try await waitUntil { shed.opens == 2 && session.loginOffer != nil }
+        XCTAssertEqual(session.loginFill.picker?.id, choice)
+        XCTAssertEqual(shed.viewports.map(\.size), [canvas, canvas])
+        session.stop()
+        XCTAssertNil(session.loginFill.picker)
+    }
+
     /// Connecting before the screen is laid out uses the last canvas; a different one starts over.
     func testConnectsEarlyWithTheLastCanvas() {
         let shed = FakeShed("a", requests: [pending("r_1", at: 1)])
