@@ -277,10 +277,12 @@ impl WindowWatcher {
         let watcher = Arc::new(Self { seen: Mutex::new(HashMap::new()) });
         let polling = watcher.clone();
         std::thread::spawn(move || {
-            let mut first = true;
+            let (mut first, mut granted) = (true, false);
             loop {
                 // Without the grant there are no titles, and every window would seem renamed once it comes.
-                if crate::status::permissions().screen_recording {
+                // Asked only until then: the answer takes far longer than the look itself.
+                granted = granted || crate::status::permissions().screen_recording;
+                if granted {
                     polling.update(&watched(shown_windows()), first);
                     first = false;
                 }
