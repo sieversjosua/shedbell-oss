@@ -1,7 +1,7 @@
 //! HTTP APIs: local (agents, via MCP) and the phone's, served on the tailnet (Tailscale identity)
 //! and on the local network (pinned TLS + device token). See docs/protocol.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +28,8 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 const REMOTE_IDLE_MS: u64 = 2 * 60 * 1000;
 const REMOTE_SWEEP: Duration = Duration::from_secs(15);
 const EXPIRY_SWEEP: Duration = Duration::from_secs(20);
+/// Closed requests an inbox gets: as many as the apps show (`historyLimit` in InboxModel.swift).
+const PHONE_HISTORY: usize = 20;
 
 pub struct App {
     pub store: Store,
@@ -411,7 +413,18 @@ async fn changes(State(app): Shared, Query(q): Query<ChangesQuery>) -> Json<serd
 /// doesn't mark it seen: Mac apps poll this around the clock with nobody looking.
 async fn phone_list(State(app): Shared, Query(q): Query<ListQuery>) -> impl IntoResponse {
     let revision = app.store.revision_after(q.since).await;
-    ([("x-shedbell-revision", revision.to_string())], list(State(app), Query(q)).await)
+    let Json(mut requests) = list(State(app), Query(q)).await;
+    drop_old_closed(&mut requests);
+    ([("x-shedbell-revision", revision.to_string())], Json(requests))
+}
+
+/// Keeps every pending request and the `PHONE_HISTORY` closed most recently, in the order given.
+/// Of those closed at the same moment the first ones stay, as in the apps.
+fn drop_old_closed(requests: &mut Vec<Request>) {
+    let mut closed: Vec<&Request> = requests.iter().filter(|r| r.status != Status::Pending).collect();
+    closed.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
+    let old: HashSet<String> = closed.into_iter().skip(PHONE_HISTORY).map(|r| r.id.clone()).collect();
+    requests.retain(|r| !old.contains(&r.id));
 }
 
 /// The apps fetch a single request only once the human opened it, so this marks it seen.
@@ -761,6 +774,67 @@ mod lan_tests {
         let Json(opened) = fetch(State(app.clone()), Path(id)).await.unwrap();
         assert!(opened.seen_at.is_some());
         assert_eq!(lines(), 2, "opening it is journaled");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn the_inbox_gets_every_pending_request_and_the_closed_ones_it_shows() {
+        let home = std::env::temp_dir().join(format!("shedbell-inbox-size-{}-{}", std::process::id(), now_ms()));
+        let app = test_app(Store::default(), Arc::new(Lan::load(home.join("lan"), 0)), &home);
+        let start = now_ms() - 10_000_000;
+        // `closed_at`: minutes after `start`, pending if none.
+        let add = |kind: Kind, created: u64, closed_at: Option<u64>| {
+            let input = serde_json::from_value::<CreateRequest>(serde_json::json!({
+                "reason": "Sign in to the example.com dashboard so the deploy can go on",
+                "app": "Google Chrome", "title": "Sign in to Example", "agent": "Claude Code in example-project",
+            }));
+            let id = app.store.create(input.unwrap(), kind).id;
+            app.store.update(&id, |r| {
+                r.created_at = start + created;
+                r.updated_at = start + closed_at.map_or(created, |m| m * 60_000);
+                r.pushed_at = Some(r.created_at);
+                if closed_at.is_some() {
+                    r.status = Status::Resolved;
+                    r.note = Some("Signed in, the dashboard is open".into());
+                }
+                store::Change::Quiet
+            });
+            id
+        };
+        // Older than every closed one, as a request nobody got to is.
+        let forgotten = add(Kind::Agent, 0, None);
+        // 100 closed in another order than created, up to three at the same moment, as when they
+        // expire. Of the three that compete for the 20th place, number 94 was created last.
+        let closed_at = |n: u64| n * 37 % 100 / 3;
+        let closed: Vec<String> = (0..100).map(|n| add(Kind::Agent, 1 + n, Some(closed_at(n)))).collect();
+        let waiting = [add(Kind::Agent, 200, None), add(Kind::Agent, 201, None)];
+        // Remote sessions aren't listed, so they don't take a place either.
+        for n in 0..5 {
+            add(Kind::Remote, 300 + n, Some(100 + n));
+        }
+
+        let query = |all| Query(ListQuery { all, since: None });
+        let fetched = phone_list(State(app.clone()), query(Some(1))).await.into_response();
+        let body = axum::body::to_bytes(fetched.into_body(), usize::MAX).await.unwrap();
+        let ids = |list: &[Request]| list.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let recent = (0..100).rev().filter(|n| closed_at(*n) > 26 || *n == 94).map(|n| closed[n as usize].clone());
+        let expected: Vec<String> =
+            [waiting[1].clone(), waiting[0].clone()].into_iter().chain(recent).chain([forgotten.clone()]).collect();
+        assert_eq!(expected.len(), 23);
+
+        // The agents' CLI still gets everything, and so does whoever asks for one by id.
+        let Json(complete) = list(State(app.clone()), query(Some(1))).await;
+        assert_eq!(complete.len(), 103);
+        assert!(closed.iter().all(|id| app.store.get(id).is_some()));
+        let before = serde_json::to_vec(&complete).unwrap().len();
+
+        assert_eq!(ids(&serde_json::from_slice::<Vec<Request>>(&body).unwrap()), expected, "newest first");
+        assert!(body.len() * 4 < before, "{} of {before} bytes", body.len());
+
+        let pending = phone_list(State(app.clone()), query(None)).await.into_response();
+        let pending = axum::body::to_bytes(pending.into_body(), usize::MAX).await.unwrap();
+        let pending: Vec<Request> = serde_json::from_slice(&pending).unwrap();
+        assert_eq!(ids(&pending), [waiting[1].clone(), waiting[0].clone(), forgotten]);
         let _ = std::fs::remove_dir_all(home);
     }
 
