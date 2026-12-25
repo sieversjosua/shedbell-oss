@@ -362,8 +362,10 @@ The shed records what it knows about each request reaching the human, so an agen
 silence:
 
 - `Request` gains `pushed_at` (ms, last successful push), `push_error` (text, last failed push, cleared on
-  success), `seen_at` (ms, last time a phone fetched it: `GET /v1/requests/{id}` or a list that included it
-  while pending), `session_at` (ms, last session start). All optional, `null` until they happen.
+  success), `seen_at` (ms, last time the human opened it while pending: `GET /v1/requests/{id}` or a session
+  start), `session_at` (ms, last session start). All optional, `null` until they happen. Lists don't count
+  as seen, because inboxes poll them with nobody looking. So an app fetches a request by id only once the
+  human opened it.
 - `/v1/status` gains `phone: {last_contact_at, via: "tailnet" | "lan" | null, last_trouble?}`: the last
   authenticated request from any phone (since the daemon started), `lan: {enabled, port, addresses,
   devices, last_contact_at, error?}` (`lan.last_contact_at`: newest `last_seen_at` of the enrolled devices,
