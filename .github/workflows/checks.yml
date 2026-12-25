@@ -24,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install --yes libva-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked --workspace
 
   mac:
@@ -32,6 +33,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: command -v xcodegen || brew install xcodegen
       # The skipped test expects frames from the video encoder within half a second, and this virtual
       # Mac delivered none. It still runs on a real one.
@@ -50,16 +52,29 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A new simulator needs minutes to start and settle. It does that while the app builds.
+      - name: Start the simulator in the background
+        run: |
+          device=$(xcrun simctl list devices available --json |
+            jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
+          echo "DEVICE=$device" >> "$GITHUB_ENV"
+          nohup xcrun simctl bootstatus "$device" -b > "$RUNNER_TEMP/simulator.log" 2>&1 &
       - run: rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: command -v xcodegen || brew install xcodegen
-      - name: Unit tests
+      - name: Build
         working-directory: apps/ios
         run: |
           xcodegen generate
-          device=$(xcrun simctl list devices available --json |
-            jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
-          xcodebuild -project Shedbell.xcodeproj -scheme Shedbell -destination "id=$device" \
-            -derivedDataPath build -only-testing:ShedbellTests test
+          xcodebuild -project Shedbell.xcodeproj -scheme Shedbell -destination "id=$DEVICE" \
+            -derivedDataPath build -only-testing:ShedbellTests COMPILER_INDEX_STORE_ENABLE=NO build-for-testing
+      - name: Wait for the simulator
+        run: xcrun simctl bootstatus "$DEVICE" -b; cat "$RUNNER_TEMP/simulator.log"
+      - name: Unit tests
+        working-directory: apps/ios
+        run: |
+          xcodebuild -project Shedbell.xcodeproj -scheme Shedbell -destination "id=$DEVICE" \
+            -derivedDataPath build -only-testing:ShedbellTests -collect-test-diagnostics never test-without-building
 
   relay:
     name: Push relay
