@@ -55,6 +55,19 @@ pub fn read_window(pid: i32, window: u32, _login_requested: bool) -> Focus {
     Focus { unreadable: browser && !crate::atspi::readable(pid), ..focus }
 }
 
+/// Whether the window shown asks for a passkey of `site`: its dialog names it, or its page belongs to
+/// it. True if the window can't be read, since the phone names the site too.
+pub fn window_asks_for(target: &crate::window::Target, site: &str) -> bool {
+    let (pid, title) = match target.window_id {
+        0 => match crate::window::front() {
+            Some((pid, title)) => (pid, Some(title)),
+            None => return true,
+        },
+        window => (target.pid, crate::window::title_of(window)),
+    };
+    title.and_then(|title| crate::atspi::asks_for(pid, &title, site)).unwrap_or(true)
+}
+
 /// A new session looks for its page's login field anew.
 pub fn session_started() {
     *LOOKED.lock().unwrap_or_else(PoisonError::into_inner) = None;

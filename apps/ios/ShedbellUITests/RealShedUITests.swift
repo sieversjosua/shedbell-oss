@@ -1,3 +1,4 @@
+import notify
 import XCTest
 
 /// Drives the app against a real shed, the way a person would, and
@@ -318,6 +319,20 @@ final class RealShedUITests: XCTestCase {
         report("login across apps")
     }
 
+    /// A field low on the page has focus before anyone taps: it moves up above the login fields.
+    func testMLowFieldStaysInSight() throws {
+        try open(page: "Test Low")
+        showKeyboard()
+        let offer = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Log in to'")).firstMatch
+        guard offer.waitForExistence(timeout: 3) else { return note("login offered", false) }
+        let frame = offer.frame
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+        note("fields up", app.webViews.secureTextFields["Password"].waitForExistence(timeout: 5))
+        Thread.sleep(forTimeInterval: 1.5)
+        shot("M-low-field")
+        report("low field")
+    }
+
     private var savedLogins: XCUIElement {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Passw'")).firstMatch
     }
@@ -399,6 +414,81 @@ final class RealShedUITests: XCTestCase {
         type(text)
         note("all characters", eventually(timeout: 15) { self.last("input", id: "note")?.hasSuffix(text) == true }, last("input", id: "note"))
         report("type fast")
+    }
+
+    /// The iPhone as the browser's security key: no passkey yet, save one, sign in twice, delete it.
+    /// Needs a Linux shed and Face ID enrolled in the simulator.
+    func testNPasskeys() throws {
+        deletePasskey()
+        try open(page: "Test Passkey")
+        try click("get")
+        let otherWay = app.buttons["Another way"]
+        note("says there is none", otherWay.waitForExistence(timeout: 6))
+        Thread.sleep(forTimeInterval: 1.8) // The code's link has been read by now.
+        note("offers the code's own way when near", app.buttons["I’m nearby"].exists)
+        shot("N-none")
+        guard otherWay.exists else { return report("passkeys") }
+        tap(otherWay)
+        note("the browser's dialog closed", eventually(timeout: 6) { !self.events("failed").isEmpty })
+        note("card gone", eventually { !otherWay.exists })
+
+        try click("make")
+        try confirmPasskey("Save with Face ID", shot: "N-save", cancelFirst: true)
+        note("saved", eventually(timeout: 8) { !self.events("made").isEmpty }, "\(events("made").last?["ms"] ?? "")")
+        shot("N-saved")
+
+        for (button, name) in [("get", "N-sign-in"), ("getid", "N-second-step")] {
+            began = Date()
+            try click(button)
+            try confirmPasskey("Sign in with Face ID", shot: name)
+            note("signed in", eventually(timeout: 8) { self.events("signed").last?["valid"] as? Bool == true },
+                 "\(events("signed").last?["ms"] ?? "")")
+        }
+        Thread.sleep(forTimeInterval: 2)
+        shot("N-done")
+        note("nothing left on screen", !otherWay.exists && !app.buttons["Sign in with Face ID"].exists)
+        report("passkeys")
+
+        note("listed in Settings, then deleted", deletePasskey(shot: "N-settings"))
+    }
+
+    /// False if Settings lists none.
+    @discardableResult
+    private func deletePasskey(shot name: String? = nil) -> Bool {
+        app.launchArguments = ["-demoMode", "NO", "-shedAddress", shed, "-shedPort", "\(port)"]
+        app.launch()
+        tap(app.buttons["Settings"].firstMatch)
+        let row = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'localhost' AND label CONTAINS 'alex@example.com'")).firstMatch
+        for _ in 0..<3 where !row.exists || !row.isHittable { app.swipeUp() }
+        if let name { shot(name) }
+        guard row.exists, row.isHittable else { return false }
+        row.swipeLeft()
+        tap(app.buttons["Delete"].firstMatch)
+        return eventually { !row.exists }
+    }
+
+    private func confirmPasskey(_ label: String, shot name: String, cancelFirst: Bool = false) throws {
+        let confirm = app.buttons[label]
+        note("sheet up", confirm.waitForExistence(timeout: 6))
+        Thread.sleep(forTimeInterval: 0.6)
+        shot(name)
+        guard confirm.exists else { return }
+        if cancelFirst {
+            tap(app.buttons["Close"])
+            let banner = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Save passkey for'")).firstMatch
+            note("banner brings it back", banner.waitForExistence(timeout: 3))
+            Thread.sleep(forTimeInterval: 0.5)
+            shot("\(name)-banner")
+            tap(banner)
+            _ = confirm.waitForExistence(timeout: 3)
+            Thread.sleep(forTimeInterval: 0.6)
+        }
+        tap(confirm)
+        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons
+            .matching(NSPredicate(format: "label IN {'OK', 'Allow', 'Erlauben'}")).firstMatch
+        if allow.waitForExistence(timeout: 1.5) { allow.tap() }
+        Thread.sleep(forTimeInterval: 1)
+        notify_post("com.apple.BiometricKit_Sim.pearl.match")
     }
 
     // MARK: What a person does
