@@ -291,25 +291,34 @@ struct SessionView: View {
         }
     }
 
-    /// Two lines at most: the reason and who asks, or a long reason alone.
+    /// Two lines at most: the reason and who asks, or a long reason alone. Always as tall as two
+    /// lines: a push opens before the reason is known, and another canvas would connect again.
     private var heading: some View {
-        ViewThatFits(in: .horizontal) {
-            VStack(alignment: .leading, spacing: 1) {
-                title.lineLimit(1)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
+        ZStack(alignment: .leading) {
+            Text(" ")
+                .font(Self.titleFont)
+                .lineLimit(barsFloat ? 1 : 2, reservesSpace: true)
+                .hidden()
+            ViewThatFits(in: .horizontal) {
+                VStack(alignment: .leading, spacing: 1) {
+                    title.lineLimit(1)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
                 }
+                title.lineLimit(barsFloat ? 1 : 2)
             }
-            title.lineLimit(barsFloat ? 1 : 2)
         }
     }
 
+    private static let titleFont = Font.subheadline.weight(.semibold)
+
     private var title: Text {
         Text(session.isRemote ? session.shed.displayName : session.request?.reason ?? " ")
-            .font(.subheadline.weight(.semibold))
+            .font(Self.titleFont)
     }
 
     private var subtitle: String? {
