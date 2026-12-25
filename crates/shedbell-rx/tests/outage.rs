@@ -219,6 +219,22 @@ fn a_change_lost_in_an_outage_shows_on_a_still_page() {
     assert_eq!(shed.keyframes_asked, asked);
 }
 
+/// On a lossy link the next change usually gets the lost one repaired. A keyframe is many more packets,
+/// so the phone only asks for one when the page stays still.
+#[test]
+fn a_change_lost_without_a_dropout_waits_for_the_next() {
+    let mut shed = Shed::start();
+    shed.still(Duration::from_millis(500));
+    shed.offline = true;
+    shed.change();
+    shed.still(Duration::from_millis(60));
+    shed.offline = false;
+    shed.still(Duration::from_millis(1200));
+    assert_eq!(shed.keyframes_asked, 0);
+    shed.until_current(Duration::from_secs(3)).expect("the lost change never showed");
+    assert_eq!(shed.keyframes_asked, 1);
+}
+
 /// Little enough gets lost to be repaired, without a keyframe.
 #[test]
 fn a_short_gap_is_repaired() {

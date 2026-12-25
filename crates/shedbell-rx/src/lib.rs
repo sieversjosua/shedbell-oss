@@ -25,8 +25,13 @@ use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig}
 use echo::Echo;
 
 const PLI_INTERVAL: Duration = Duration::from_millis(500);
-/// A frame the shed sent is lost, not late, once no video arrived for this long.
+/// A frame the shed sent is lost, not late, once no video arrived for this long after a dropout.
 const VIDEO_PAUSE: Duration = Duration::from_millis(500);
+/// The same without a dropout. The next change usually gets a single lost packet repaired, while a
+/// keyframe is many packets that all have to make it through the same bad link.
+const LONG_VIDEO_PAUSE: Duration = Duration::from_secs(2);
+/// Hearing nothing for this long is a dropout: the shed sends something every 30 ms.
+const DROPOUT: Duration = Duration::from_millis(200);
 /// Uplink keep-alive on the `tick` channel; the shed sends its own every 30 ms when no video flows.
 /// Together they stop both Wi-Fi radios from dozing between frames on static pages.
 const PING_INTERVAL: Duration = Duration::from_millis(250);
@@ -275,6 +280,8 @@ fn run(
     let mut in_vain = 0;
     // RTP time of the last frame shown, and when the last video packet arrived.
     let (mut shown, mut video_arrived) = (None::<u32>, None::<Instant>);
+    // Whether the network dropped out since the last frame shown.
+    let mut dropped_out = false;
     let video_types: Vec<u8> = rtc.codec_config().params().iter().map(|format| *format.pt()).collect();
     let mut channel_open = false;
     let mut tick_channel: Option<ChannelId> = None;
@@ -335,8 +342,9 @@ fn run(
                         let Ok(newest) = <[u8; 4]>::try_from(data.data.as_slice()) else { continue };
                         let newest = u32::from_be_bytes(newest);
                         let behind = shown.is_none_or(|shown| newest.wrapping_sub(shown) as i32 > 0);
+                        let pause = if dropped_out || shown.is_none() { VIDEO_PAUSE } else { LONG_VIDEO_PAUSE };
                         if behind
-                            && video_arrived.is_none_or(|at| at.elapsed() >= VIDEO_PAUSE)
+                            && video_arrived.is_none_or(|at| at.elapsed() >= pause)
                             && ask_keyframe(&mut rtc, mid, &mut last_pli, patience(in_vain))
                         {
                             in_vain += 1;
@@ -380,6 +388,7 @@ fn run(
                         awaiting_keyframe = false;
                         shown = Some(media.time.numer() as u32);
                         in_vain = 0;
+                        dropped_out = false;
                         (cb.on_frame)(
                             cb.ctx,
                             media.data.as_ptr(),
@@ -408,6 +417,7 @@ fn run(
         let input = match socket.recv_from(&mut buf) {
             Ok((_, source)) if source == waker_addr => continue,
             Ok((n, source)) => {
+                dropped_out |= last_heard.elapsed() >= DROPOUT;
                 last_heard = Instant::now();
                 if quiet {
                     quiet = false;
