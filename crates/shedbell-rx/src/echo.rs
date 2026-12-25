@@ -21,29 +21,35 @@ const OPENING_LIMIT: Duration = Duration::from_secs(10);
 
 pub struct Echo {
     after: &'static [Duration],
-    opening_until: Instant,
+    /// Until then what opens the connection is repeated; None once it is open.
+    opening_until: Option<Instant>,
     waiting: VecDeque<(Instant, SocketAddr, Vec<u8>)>,
 }
 
 impl Echo {
     /// Repeats each packet at these times after the first. Losses come in bursts, so not at once.
     pub fn new(after: &'static [Duration]) -> Self {
-        Self { after, opening_until: Instant::now() + OPENING_LIMIT, waiting: VecDeque::new() }
+        Self { after, opening_until: Some(Instant::now() + OPENING_LIMIT), waiting: VecDeque::new() }
     }
 
     pub fn add(&mut self, now: Instant, to: SocketAddr, packet: &[u8]) {
         self.repeat(self.after, now, to, packet);
     }
 
-    /// For every packet that leaves before the data channel is open. Repeats those that open it
-    /// (STUN requests, DTLS and the SCTP inside it), not the video that may already flow: a doubled
-    /// keyframe would choke a weak link. The first byte tells them apart (RFC 7983). STUN answers (1)
-    /// multiply by themselves, one for each repeated request.
+    /// For every packet that leaves. Until `opened`, repeats those that open the connection (STUN
+    /// requests, DTLS and the SCTP inside it), not the video that may already flow: a doubled keyframe
+    /// would choke a weak link. The first byte tells them apart (RFC 7983). STUN answers (1) multiply by
+    /// themselves, one for each repeated request.
     pub fn add_opening(&mut self, now: Instant, to: SocketAddr, packet: &[u8]) {
         let opens = packet.first().is_some_and(|kind| matches!(kind, 0 | 20..64));
-        if opens && now < self.opening_until {
+        if opens && self.opening_until.is_some_and(|until| now < until) {
             self.repeat(OPENING_AGAIN, now, to, packet);
         }
+    }
+
+    /// The other end takes input. What already left still goes out again: the second channel may need it.
+    pub fn opened(&mut self) {
+        self.opening_until = None;
     }
 
     fn repeat(&mut self, after: &[Duration], now: Instant, to: SocketAddr, packet: &[u8]) {
@@ -95,6 +101,15 @@ mod tests {
         let sent: Vec<_> = std::iter::from_fn(|| echo.take(late)).map(|(_, p)| p).collect();
         assert_eq!(sent, [stun, dtls, stun, dtls, stun, dtls]);
         echo.add_opening(late, to, &dtls);
+        assert_eq!(echo.next(), None);
+    }
+
+    #[test]
+    fn repeats_nothing_more_of_the_opening_once_it_is_open() {
+        let (mut echo, start) = (Echo::new(&[]), Instant::now());
+        let to = "127.0.0.1:9".parse().unwrap();
+        echo.opened();
+        echo.add_opening(start, to, &[23]);
         assert_eq!(echo.next(), None);
     }
 }

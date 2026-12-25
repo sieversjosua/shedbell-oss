@@ -306,9 +306,8 @@ fn run(
                 let _ = socket.send_to(&t.contents, t.destination);
                 if input_leaving {
                     echo.add(Instant::now(), t.destination, &t.contents);
-                } else if !channel_open {
-                    echo.add_opening(Instant::now(), t.destination, &t.contents);
                 }
+                echo.add_opening(Instant::now(), t.destination, &t.contents);
                 continue;
             }
             Output::Event(event) => {
@@ -319,6 +318,7 @@ fn run(
                     }
                     Event::ChannelOpen(id, _) if id == channel => {
                         channel_open = true;
+                        echo.opened();
                         cb.state(SB_STATE_INPUT_READY, "");
                     }
                     Event::ChannelOpen(id, label) if label == "tick" => tick_channel = Some(id),

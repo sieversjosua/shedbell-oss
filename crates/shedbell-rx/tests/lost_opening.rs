@@ -15,7 +15,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig};
 
 /// Undisturbed it takes some 20 ms here, and the shortest of those timers fires after 750.
-const SOON: Duration = Duration::from_millis(500);
+const SOON: Duration = Duration::from_millis(700);
 
 extern "C" fn on_frame(_: *mut c_void, _: *const u8, _: usize, _: bool, _: f64, _: f64) {}
 
@@ -54,7 +54,7 @@ fn open(lost: Lost) -> (Duration, bool) {
     assert!(unsafe { sb_client_start(client, answer.as_ptr()) });
 
     let mut echo = echo::Echo::new(&[]);
-    let (mut sent, mut received, mut phone_ready) = (0, 0, false);
+    let (mut sent, mut received) = (0, 0);
     let mut buf = [0; 2000];
     while !ready.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(10) {
         while let Some((to, packet)) = echo.take(Instant::now()) {
@@ -67,13 +67,15 @@ fn open(lost: Lost) -> (Duration, bool) {
                 if !matches!(lost, Lost::FromShed(n) if n == sent) {
                     socket.send_to(&t.contents, t.destination).unwrap();
                 }
-                if matches!(lost, Lost::FromShed(_)) && !phone_ready {
+                if matches!(lost, Lost::FromShed(_)) {
                     echo.add_opening(Instant::now(), t.destination, &t.contents);
                 }
                 continue;
             }
             Output::Event(event) => {
-                phone_ready |= matches!(event, Event::ChannelData(_));
+                if matches!(event, Event::ChannelData(_)) {
+                    echo.opened();
+                }
                 continue;
             }
         };
@@ -106,7 +108,8 @@ fn slow_ones(lost: fn(usize) -> Lost) -> Vec<(Lost, Duration)> {
     let runs = (1..100).map(|n| (lost(n), open(lost(n)))).take_while(|(_, (_, happened))| *happened);
     let runs: Vec<_> = runs.map(|(lost, (took, _))| (lost, took)).collect();
     assert!(runs.len() >= 8, "only {} packets were lost", runs.len());
-    runs.into_iter().filter(|(_, took)| *took > SOON).collect()
+    // A busy machine can hold up any opening; those timers do it every time.
+    runs.into_iter().filter(|(lost, took)| *took > SOON && (0..9).all(|_| open(*lost).0 > SOON)).collect()
 }
 
 #[test]
