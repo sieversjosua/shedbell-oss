@@ -12,16 +12,20 @@ BUILD=${SHEDBELL_BUILD:-$(date +%Y%m%d%H%M)}
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 APP=dist/Shedbell.app
 
-PATH="$PWD/scripts/swiftpm:$PATH" cargo build --locked --release -p shedbell
-
+# Xcode builds the Rust core too (apps/mac/project.yml) and embeds it. Don't run cargo here as well: Xcode sets
+# other variables (SDKROOT, MACOSX_DEPLOYMENT_TARGET), so each of the two rebuilds what the other just built.
 # The Xcode build signs ad hoc; the real signature is applied below, deterministically.
-(cd apps/mac && xcodegen generate -q && rm -rf build/Release &&
+LOG=apps/mac/build/package.log
+rm -rf apps/mac/build/Build/Products/Release/Shedbell.app
+mkdir -p apps/mac/build
+(cd apps/mac && xcodegen generate -q &&
   xcodebuild -project Shedbell.xcodeproj -scheme Shedbell -configuration Release -derivedDataPath build \
     MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" \
     CODE_SIGN_IDENTITY="-" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" \
-    build 2>&1 | grep -E "error:|warning: .*\.swift|BUILD (SUCCEEDED|FAILED)" || true)
+    build) > "$LOG" 2>&1 && built=1 || built=0
+grep -E "^error|error:|warning: .*\.swift|BUILD (SUCCEEDED|FAILED)" "$LOG" || true
 BUILT=apps/mac/build/Build/Products/Release/Shedbell.app
-[ -d "$BUILT" ] || { echo "Xcode build failed (see apps/mac/build)"; exit 1; }
+[ "$built" = 1 ] && [ -d "$BUILT" ] || { echo "Xcode build failed (see $LOG)" >&2; exit 1; }
 
 rm -rf "$APP" && mkdir -p dist && ditto "$BUILT" "$APP"
 # A second, ad-hoc signed copy with the same bundle id confuses macOS privacy grants on this Mac.
