@@ -161,6 +161,7 @@ impl Net {
                     Event::RepairWanted(all) => all.into_iter().for_each(|seq| self.send(seq)),
                     Event::KeyframeWanted => self.keyframe = true,
                     Event::Tick(newest) => {
+                        self.frames.heard(self.at(self.now));
                         if self.frames.missed(newest, self.at(self.now)) {
                             self.ask();
                         }
@@ -178,6 +179,7 @@ impl Net {
     }
 
     fn arrives(&mut self, seq: u64) {
+        self.frames.heard(self.at(self.now));
         // str0m drops what is older than the first packet it saw, and what it already has.
         let first = *self.first_got.get_or_insert(seq);
         if seq < first || !self.got.insert(seq) {
@@ -263,11 +265,12 @@ fn whatever_the_network_does_the_picture_is_right_and_comes_back() {
         net.clean = true;
         let (clean, before) = (net.now, net.sent.len());
         let every = net.dice.pick(&[17, 5000]);
-        net.stream(clean + 3000, every);
+        net.stream(clean + 4500, every);
         net.run_until(net.now + net.trip);
         let back = net.shown.iter().find(|(_, at)| *at + 1 >= before).map(|(ms, _)| ms.saturating_sub(clean));
         let back = back.unwrap_or_else(|| panic!("seed {seed}: the picture never came back"));
-        assert!(back <= 1700 + 2 * net.trip, "seed {seed}: back only after {back} ms");
+        // Up to 2 s until it asks, if nothing but the last change got lost.
+        assert!(back <= 3200 + 2 * net.trip, "seed {seed}: back only after {back} ms");
         assert_eq!(net.shown.last().unwrap().1, net.sent.len() - 1, "seed {seed}: not the current picture");
         slowest = slowest.max(back);
         shown += net.shown.len();

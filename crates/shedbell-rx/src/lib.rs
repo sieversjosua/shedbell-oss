@@ -397,6 +397,7 @@ fn run(
             Ok((_, source)) if source == waker_addr => continue,
             Ok((n, source)) => {
                 last_heard = Instant::now();
+                frames.heard(last_heard);
                 if quiet {
                     quiet = false;
                     ask_keyframe(&mut rtc, mid, &mut last_pli, PLI_INTERVAL);

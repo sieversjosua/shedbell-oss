@@ -15,8 +15,13 @@ const REPAIRABLE: i64 = 100;
 const REPAIR_TIME: Duration = Duration::from_secs(1);
 /// What the shed happens to repeat while it measures a new connection arrives within this.
 const REPEAT_TIME: Duration = Duration::from_millis(40);
-/// The last packets of a frame arrive well within this after the ones before them.
-const LAST_WORD: Duration = Duration::from_millis(500);
+/// A frame the shed sent is lost, not late, once no video arrived for this long after a dropout.
+const VIDEO_PAUSE: Duration = Duration::from_millis(500);
+/// The same without a dropout. The next change usually gets a single lost packet repaired, while a
+/// keyframe is many packets that all have to make it through the same bad link.
+const LONG_VIDEO_PAUSE: Duration = Duration::from_secs(2);
+/// Hearing nothing for this long is a dropout: the shed sends something every 30 ms.
+const DROPOUT: Duration = Duration::from_millis(200);
 const MAX_WAITING: usize = 4096;
 
 /// A packet as sent, whether it arrived as such or as a repair.
@@ -48,9 +53,18 @@ pub struct Frames {
     /// RTP time of the last frame shown, and when the last packet arrived.
     shown: Option<u32>,
     arrived: Option<Instant>,
+    /// When anything last arrived, and whether the network dropped out since the last frame shown.
+    heard: Option<Instant>,
+    dropped_out: bool,
 }
 
 impl Frames {
+    /// Anything arrived from the shed, video or not.
+    pub fn heard(&mut self, now: Instant) {
+        self.dropped_out |= self.heard.is_some_and(|at| now.saturating_duration_since(at) >= DROPOUT);
+        self.heard = Some(now);
+    }
+
     pub fn push(&mut self, packet: Packet) {
         let (last_seq, last_time) = self.newest.unwrap_or((packet.seq.into(), packet.time.into()));
         let seq = last_seq + i64::from(packet.seq.wrapping_sub(last_seq as u16) as i16);
@@ -82,6 +96,7 @@ impl Frames {
         self.skip_to(end + 1);
         if frame.is_some() {
             self.shown = time;
+            self.dropped_out = false;
         } else {
             self.next = None;
         }
@@ -120,8 +135,9 @@ impl Frames {
     /// Whether `newest`, the RTP time of the last frame the shed sent, got lost completely. On a page
     /// that is still again no later packet gives that away.
     pub fn missed(&self, newest: u32, now: Instant) -> bool {
+        let pause = if self.dropped_out || self.shown.is_none() { VIDEO_PAUSE } else { LONG_VIDEO_PAUSE };
         self.shown.is_none_or(|shown| newest.wrapping_sub(shown) as i32 > 0)
-            && self.arrived.is_none_or(|at| now.saturating_duration_since(at) >= LAST_WORD)
+            && self.arrived.is_none_or(|at| now.saturating_duration_since(at) >= pause)
     }
 
     fn skip_to(&mut self, seq: i64) {
@@ -315,10 +331,16 @@ mod tests {
 
     #[test]
     fn notices_a_lost_last_change() {
-        let line = line();
+        let mut line = line();
         assert!(!line.frames.missed(0, line.at(5000)));
         assert!(!line.frames.missed(u32::MAX, line.at(5000)), "a late tick, from before that frame");
         assert!(!line.frames.missed(900, line.at(100)), "may still be arriving");
-        assert!(line.frames.missed(900, line.at(600)));
+        assert!(!line.frames.missed(900, line.at(1900)), "the next change may get it repaired");
+        assert!(line.frames.missed(900, line.at(2100)));
+        line.frames.heard(line.at(100));
+        line.frames.heard(line.at(550));
+        assert!(!line.frames.missed(900, line.at(450)) && line.frames.missed(900, line.at(600)), "the network was gone");
+        assert_eq!(line.arrive(610, 3, 10, DELTA, true), [10]);
+        assert!(!line.frames.missed(20 * 90, line.at(1200)), "and is back");
     }
 }
