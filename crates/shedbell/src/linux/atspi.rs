@@ -28,6 +28,7 @@ const MAX_NODES: usize = 3000;
 
 // AtspiRole and AtspiStateType values.
 const ROLE_COMBO_BOX: u32 = 11;
+const ROLE_DIALOG: u32 = 16;
 const ROLE_PAGE_TAB: u32 = 37;
 const ROLE_PASSWORD_TEXT: u32 = 40;
 const ROLE_TEXT: u32 = 61;
@@ -321,8 +322,7 @@ impl Bus {
         let mut site = None;
         for _ in 0..MAX_DEPTH {
             if self.role(app, &node) == Some(ROLE_DOCUMENT_WEB) {
-                let uri: Option<String> = self.call(app, &node, "org.a11y.atspi.Document", "GetAttributeValue", &"URI");
-                site = uri.and_then(|uri| crate::net::web_host(&uri));
+                site = self.host(app, &node);
                 break;
             }
             let Some(parent) = self.parent(app, &node) else { break };
@@ -330,6 +330,27 @@ impl Bus {
         }
         *lock(&self.site) = Some((path.clone(), site.clone()));
         site
+    }
+
+    fn host(&self, app: &str, document: &str) -> Option<String> {
+        let uri: String = self.call(app, document, "org.a11y.atspi.Document", "GetAttributeValue", &"URI")?;
+        crate::net::web_host(&uri)
+    }
+
+    /// Whether `is` holds for `path` or anything in it. Doesn't look into web pages.
+    fn any_in(&self, app: &str, path: OwnedObjectPath, is: impl Fn(&str, bool) -> bool) -> bool {
+        let mut stack = vec![path];
+        for _ in 0..MAX_NODES {
+            let Some(path) = stack.pop() else { break };
+            let page = self.role(app, &path) == Some(ROLE_DOCUMENT_WEB);
+            if is(&path, page) {
+                return true;
+            }
+            if !page {
+                stack.extend(self.children(app, &path).into_iter().map(|(_, child)| child));
+            }
+        }
+        false
     }
 }
 
@@ -422,6 +443,43 @@ fn login_field(fields: &[(u32, String)]) -> Option<usize> {
             LOGIN_LABELS.iter().any(|label| lower.contains(label)) || crate::code_field::asks_for_code(&[name], None)
         }),
     }
+}
+
+/// Whether the window titled `title` asks for a passkey of `site`: its dialog names the site ("…your
+/// passkey for github.com", in any language), or without a dialog, its page belongs to it. None if the window
+/// or its pages can't be read.
+pub fn asks_for(pid: i32, title: &str, site: &str) -> Option<bool> {
+    let bus = bus().ok()?;
+    let app = bus.app_of(pid)?;
+    let windows = bus.windows_titled(&app, title);
+    let names_it = |path: &str, _| bus.name(&app, path).is_some_and(|name| names_site(&name, site));
+    let mut dialogs: Vec<OwnedObjectPath> =
+        windows.iter().flat_map(|window| bus.children(&app, window)).map(|(_, child)| child).collect();
+    dialogs.retain(|child| bus.role(&app, child) == Some(ROLE_DIALOG));
+    if !dialogs.is_empty() {
+        // The browser hides the page behind an open dialog.
+        return Some(dialogs.into_iter().any(|dialog| bus.any_in(&app, dialog, names_it)));
+    }
+    let hosts = Mutex::new(Vec::new());
+    for window in windows {
+        bus.any_in(&app, window, |path, page| {
+            if page { lock(&hosts).extend(bus.host(&app, path)); }
+            false
+        });
+    }
+    let hosts = hosts.into_inner().unwrap_or_else(PoisonError::into_inner);
+    (!hosts.is_empty()).then(|| hosts.iter().any(|host| belongs_to(host, site)))
+}
+
+/// Whether `host` is `site` or below it: "gist.github.com" may use passkeys of "github.com".
+fn belongs_to(host: &str, site: &str) -> bool {
+    !site.is_empty() && host.strip_suffix(site).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// Whether `text` has `site` as a whole name in it, not as part of another one.
+fn names_site(text: &str, site: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-')))
+        .any(|word| !site.is_empty() && word.trim_end_matches('.') == site)
 }
 
 /// Puts focus on the login field of the page in front in the window titled `title`, so the phone
@@ -564,6 +622,21 @@ mod tests {
         assert_eq!(in_view((200, 260, 200, 40), (0, 160, 2400, 1120), (0, 80, 1200, 560)), Some((100, 130, 100, 20)));
         assert_eq!(in_view((10, 90, 100, 20), (0, 80, 1200, 560), (0, 80, 1200, 560)), Some((10, 90, 100, 20)));
         assert_eq!(in_view(field, (0, 0, 0, 0), window), None);
+    }
+
+    #[test]
+    fn a_dialog_names_its_site_whole() {
+        assert!(names_site("Scan this QR code with the camera on the device that has your passkey for github.com", "github.com"));
+        assert!(names_site("Verwende „github.com“.", "github.com"));
+        for other in ["Your passkey for notgithub.com", "Your passkey for github.com.evil.example", "Your passkey for gist.github.com", ""] {
+            assert!(!names_site(other, "github.com"), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_page_belongs_to_its_sites_passkeys() {
+        assert!(belongs_to("github.com", "github.com") && belongs_to("gist.github.com", "github.com"));
+        assert!(!belongs_to("notgithub.com", "github.com") && !belongs_to("github.com", "gist.github.com") && !belongs_to("github.com", ""));
     }
 
     #[test]

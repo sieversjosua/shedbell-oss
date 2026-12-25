@@ -81,6 +81,23 @@ Command–Backslash shortcut and a running Mac app. The iPhone confirms the requ
 and sends only the window and host. You may still need to unlock 1Password on the Mac.
 The shortcut may submit the form automatically and returns no sign-in result.
 
+## Sign in with a passkey
+
+A browser's passkey QR code needs the iPhone within Bluetooth range. On a Linux shed Shedbell
+works from anywhere: the browser sees your iPhone as a USB security key.
+
+1. Once per site, open its security settings in the session and choose to add a passkey.
+   Shedbell asks **Save a passkey for …?** Confirm with Face ID.
+2. From then on, choose passkey sign-in on that site and confirm on the iPhone.
+
+The private key is made in the iPhone's Secure Enclave and can't leave it: not to the shed, iCloud
+or a backup. Keep another way to sign in. **Settings → Passkeys** in the app lists and deletes them.
+Passkeys already in Apple Passwords or 1Password can't be used this way. The 1Password extension in
+the shed's browser can answer with its own.
+
+The shed needs write access to `/dev/uhid`. `scripts/install-linux.sh` prints the command, and
+`shedbell doctor` checks it. Macs don't support this yet.
+
 ## What leaves the host
 
 The Rust daemon checks the Tailscale login of incoming devices. A paired phone can view and
