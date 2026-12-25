@@ -291,6 +291,7 @@ fn target(c: &Client, monitors: &[Monitor]) -> Result<Target, String> {
 }
 
 pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
+    let _shaping = locked(&SHAPING);
     if matches!(choice, Choice::Screen)
         || matches!(&choice, Choice::Hints { app: Some(app), .. } if app.eq_ignore_ascii_case(SCREEN))
     {
@@ -341,25 +342,24 @@ pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
         }
         Choice::Screen => unreachable!("handled above"),
     };
-    let monitors = monitors()?;
-    let by_address = |windows: Vec<Client>| windows.into_iter().find(|c| c.address == address).ok_or("window is gone");
-    let mut selected = by_address(windows)?;
+    let selected = || clients()?.into_iter().find(|c| c.address == address).ok_or_else(|| "window is gone".to_string());
+    let shown = || target(&selected()?, &monitors()?);
     let shaping = crate::net::flag("phone_shape", true);
-    let staged = shaping && crate::net::flag("own_screen", true) && {
-        shape(&selected, None).inspect_err(|e| println!("[window] no screen of its own for the window: {e}")).is_ok()
-    };
-    if !staged {
-        restore_shape();
-        if adopt_orphan(&by_address(clients()?)?, &monitors)? {
-            selected = by_address(clients()?)?;
-        }
-        if shaping {
-            if let Err(e) = shape(&selected, Some(&monitors)) {
-                println!("[window] could not shape the window: {e}");
-            }
+    if shaping && crate::net::flag("own_screen", true) {
+        // Not only shaped but also there to be seen, else it goes back to its own monitor.
+        match shape(&selected()?, None).and_then(|()| shown()) {
+            Ok(target) => return Ok((Source::Window(target.window_id), target)),
+            Err(e) => println!("[window] no screen of its own for the window: {e}"),
         }
     }
-    let target = target(&by_address(clients()?)?, &self::monitors()?)?;
+    restore_shape();
+    adopt_orphan(&selected()?, &monitors()?)?;
+    if shaping {
+        if let Err(e) = shape(&selected()?, Some(&monitors()?)) {
+            println!("[window] could not shape the window: {e}");
+        }
+    }
+    let target = shown()?;
     Ok((Source::Window(target.window_id), target))
 }
 
@@ -425,6 +425,14 @@ struct Shaped {
     home: Option<String>,
 }
 
+impl Shaped {
+    /// Whether this window is already shaped where it is wanted: a window shaped on its own monitor
+    /// still has to move to the stage, and the other way round.
+    fn keeps_shape(&self, c: &Client, on_stage: bool) -> bool {
+        self.address == c.address && self.home.is_some() == on_stage
+    }
+}
+
 /// The window currently in a phone's shape, and what it looked like before.
 static SHAPED: Mutex<Option<Shaped>> = Mutex::new(None);
 /// The same on disk, for a daemon that starts after one that crashed.
@@ -432,6 +440,9 @@ const SHAPED_FILE: &str = "shaped-window.json";
 /// Live sessions (and sessions starting): a window goes back when the last one ends.
 static SESSIONS: AtomicUsize = AtomicUsize::new(0);
 static VIEWPORT: Mutex<Option<Viewport>> = Mutex::new(None);
+/// Held while a window goes to a viewer's shape or back. A phone that turns while it connects opens
+/// two sessions at once: one would remove the stage the other just made.
+static SHAPING: Mutex<()> = Mutex::new(());
 
 /// The viewer's free area for video.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -500,7 +511,11 @@ impl SessionLease {
 impl Drop for SessionLease {
     fn drop(&mut self) {
         if SESSIONS.fetch_sub(1, Ordering::SeqCst) == 1 {
-            restore_shape();
+            let _shaping = locked(&SHAPING);
+            // Unless the next session began meanwhile: it may have shaped the window already.
+            if SESSIONS.load(Ordering::SeqCst) == 0 {
+                restore_shape();
+            }
         }
     }
 }
@@ -663,10 +678,17 @@ fn shape(c: &Client, monitors: Option<&[Monitor]>) -> Result<(), String> {
     if locked(&SHAPED).as_ref().is_some_and(|s| s.address == c.address && s.stable_id != c.stable_id) {
         set_shaped(None);
     }
-    let shaped = locked(&SHAPED).as_ref().is_some_and(|s| s.address == c.address);
-    if !shaped {
+    let on_stage = monitors.is_none();
+    let shaped = locked(&SHAPED).as_ref().is_some_and(|s| s.keeps_shape(c, on_stage));
+    let fresh;
+    let c = if shaped {
+        c
+    } else {
         put_back();
-    }
+        // As it was before, if this is the window that just went back.
+        fresh = clients()?.into_iter().find(|n| n.address == c.address).ok_or("window is gone")?;
+        &fresh
+    };
     let (area, width, height) = match monitors {
         None => {
             let (width, height, scale) = viewport.on_stage();
@@ -1056,6 +1078,19 @@ mod tests {
         assert_eq!(left_over(&json, "run-1"), Some(shaped));
         assert_eq!(left_over(&json, "run-2"), None);
         assert_eq!(left_over(b"{", "run-1"), None);
+    }
+
+    #[test]
+    fn a_window_shaped_on_its_own_monitor_still_has_to_move_to_the_stage() {
+        let window = client("0x1", "google-chrome", "Sign in");
+        let shaped = |home: Option<&str>| Shaped {
+            address: "0x1".into(), stable_id: String::new(), floating: false, fullscreen: 0, fullscreen_client: 0,
+            bars_hidden: true, at: [0.0, 26.0], size: [933.0, 1038.0], home: home.map(Into::into),
+        };
+        assert!(shaped(Some("2")).keeps_shape(&window, true));
+        assert!(!shaped(None).keeps_shape(&window, true));
+        assert!(shaped(None).keeps_shape(&window, false));
+        assert!(!shaped(Some("2")).keeps_shape(&client("0x2", "google-chrome", "Sign in"), true));
     }
 
     fn viewport(width: f64, height: f64) -> Viewport {
