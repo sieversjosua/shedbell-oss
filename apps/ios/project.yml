@@ -58,7 +58,7 @@ targets:
         CADisableMinimumFrameDurationOnPhone: true
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-        NSFaceIDUsageDescription: Confirm that 1Password may fill and submit a login on your Mac.
+        NSFaceIDUsageDescription: Confirm that it is you before Shedbell signs in with a passkey or lets 1Password fill a login on your Mac.
         NSCameraUsageDescription: Shedbell uses the camera to scan the pairing code your Mac shows.
         CFBundleURLTypes:
           - CFBundleURLName: com.shedbell.app.pairing
