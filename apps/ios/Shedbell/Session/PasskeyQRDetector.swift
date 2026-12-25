@@ -11,8 +11,10 @@ final class PasskeyQRDetector: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.shedbell.qr", qos: .utility)
     private let lock = NSLock()
+    /// Under `lock`: a scan is running or due, and the frame for it.
     private var busy = false
-    private var lastScan = Date.distantPast
+    private var waiting: CVPixelBuffer?
+    /// Only on `queue`.
     private var current: URL?
     private var lastSeen = Date.distantPast
 
@@ -21,39 +23,45 @@ final class PasskeyQRDetector: @unchecked Sendable {
     /// Keep offering the link briefly after a missed scan (compression, a cursor over the code).
     private let linger: TimeInterval = 3
 
-    /// Cheap to call per displayed frame; scans at most every `interval`, never concurrently.
+    /// Cheap to call per displayed frame; scans at most every `interval`, never concurrently. A window
+    /// at rest sends no more frames, so the latest one always gets its scan.
     func offer(_ pixelBuffer: CVPixelBuffer) {
-        let now = Date()
-        let shouldScan = lock.withLock {
-            guard !busy, now.timeIntervalSince(lastScan) >= interval else { return false }
-            busy = true
-            lastScan = now
-            return true
+        let start = lock.withLock {
+            waiting = pixelBuffer
+            defer { busy = true }
+            return !busy
         }
-        guard shouldScan else { return }
+        if start { scan() }
+    }
+
+    /// Scans what waits, then looks again after `interval` until nothing does.
+    private func scan() {
         queue.async { [self] in
-            let link = Self.fidoLink(in: pixelBuffer)
-            let changed: (Bool, URL?) = lock.withLock {
-                busy = false
-                if let link {
-                    lastSeen = now
-                    guard link != current else { return (false, nil) }
-                    current = link
-                    return (true, link)
-                }
-                guard current != nil, now.timeIntervalSince(lastSeen) > linger else { return (false, nil) }
-                current = nil
-                return (true, nil)
+            let next: CVPixelBuffer? = lock.withLock {
+                defer { waiting = nil }
+                busy = waiting != nil
+                return waiting
             }
-            guard changed.0 else { return }
-            let url = changed.1
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.onChange(url) } }
+            guard let frame = next else { return }
+            let link = Self.fidoLink(in: frame)
+            if link != nil { lastSeen = Date() }
+            if link == nil, current != nil, Date().timeIntervalSince(lastSeen) <= linger {
+                // A missed scan or the code's end? Decided by the same frame, a little later.
+                lock.withLock { waiting = waiting ?? frame }
+            } else if link != current {
+                current = link
+                DispatchQueue.main.async { MainActor.assumeIsolated { self.onChange(link) } }
+            }
+            queue.asyncAfter(deadline: .now() + interval) { [self] in scan() }
         }
     }
 
     private static func fidoLink(in pixelBuffer: CVPixelBuffer) -> URL? {
         let request = VNDetectBarcodesRequest()
         request.symbologies = [.qr]
+        #if targetEnvironment(simulator)
+        request.revision = 1 // The later ones find nothing there.
+        #endif
         try? VNImageRequestHandler(cvPixelBuffer: pixelBuffer).perform([request])
         return (request.results ?? [])
             .compactMap(\.payloadStringValue)

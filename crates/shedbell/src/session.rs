@@ -106,6 +106,9 @@ enum Control {
     Notice(String),
     /// A login was typed; whether its password went in too (else the phone keeps it ready).
     Filled { password: bool },
+    /// A message for the phone about a passkey prompt.
+    #[cfg(target_os = "linux")]
+    Passkey(String),
     /// The popups found over this window.
     Popups(u32, Vec<window::Popup>),
     /// What has focus in this window; None while a popup hides it.
@@ -223,6 +226,8 @@ impl Sessions {
             focus_lost_at: None,
             seeking_popups: false,
             seeking_focus: false,
+            #[cfg(target_os = "linux")]
+            security_key: None,
             ticks: crate::net::flag("tick", true),
             trust: Trust::default(),
             last_media: Instant::now(),
@@ -687,6 +692,9 @@ struct Peer {
     /// in the media loop would hold back every frame and touch meanwhile.
     seeking_popups: bool,
     seeking_focus: bool,
+    /// The iPhone as a security key, for as long as this session lives.
+    #[cfg(target_os = "linux")]
+    security_key: Option<crate::security_key::Plugged>,
 }
 
 impl Peer {
@@ -730,6 +738,10 @@ impl Peer {
                     }
                     Control::Filled { password } => {
                         self.send_input(&serde_json::json!({ "t": "filled", "password": password }).to_string());
+                    }
+                    #[cfg(target_os = "linux")]
+                    Control::Passkey(message) => {
+                        self.send_input(&message);
                     }
                     Control::Popups(window, popups) => {
                         self.seeking_popups = false;
@@ -958,6 +970,22 @@ impl Peer {
         }
     }
 
+    /// The phone can answer passkey prompts: from now on browsers find it as a security key.
+    #[cfg(target_os = "linux")]
+    fn plug_in_key(&mut self) {
+        if self.security_key.is_some() {
+            return;
+        }
+        let notices = self.notices.clone();
+        let ask = move |message| {
+            let _ = notices.send(Control::Passkey(message));
+        };
+        match crate::security_key::Plugged::new(self.target.clone(), ask) {
+            Ok(key) => self.security_key = Some(key),
+            Err(e) => println!("[passkeys] unavailable ({e}), see `shedbell doctor`"),
+        }
+    }
+
     /// A message to the phone on the `input` channel; false if it isn't open.
     fn send_input(&mut self, message: &str) -> bool {
         let Some(id) = self.input.filter(|_| self.connected) else { return false };
@@ -1017,6 +1045,10 @@ impl Peer {
         *self.frame.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = target.frame;
         *lock(&self.focus) = None;
         self.target = target;
+        #[cfg(target_os = "linux")]
+        if let Some(key) = &self.security_key {
+            key.show(self.target.clone());
+        }
         self.begin_video();
         Ok(())
     }
@@ -1117,6 +1149,17 @@ impl Peer {
             Event::ChannelData(data) if Some(data.id) == self.input => {
                 match serde_json::from_slice::<InputMessage>(&data.data) {
                     Ok(InputMessage::Bye) => return Err("the phone left".into()),
+                    #[cfg(target_os = "linux")]
+                    Ok(InputMessage::Passkeys) => self.plug_in_key(),
+                    #[cfg(target_os = "linux")]
+                    Ok(InputMessage::Passkey(answer)) => {
+                        println!("[passkeys] the iPhone {}", if answer.signature.is_some() { "signed" } else { "has none" });
+                        if let Some(key) = &self.security_key {
+                            key.answer(answer);
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Ok(InputMessage::Passkeys | InputMessage::Passkey(_)) => {}
                     Ok(message) => {
                         stats.inputs.fetch_add(1, Relaxed);
                         // Never log typed or pasted content: it is often a password or code.
@@ -1131,7 +1174,7 @@ impl Peer {
                             #[cfg(target_os = "macos")]
                             InputMessage::OnePassword { .. } => println!("[input] Universal Autofill requested"),
                             InputMessage::Key { k, .. } => println!("[input] key {k:?}"),
-                            InputMessage::Bye => {}
+                            InputMessage::Bye | InputMessage::Passkeys | InputMessage::Passkey(_) => {}
                         }
                         // Coordinates are fractions of what the phone sees: a widened region or the window.
                         let mut target = self.target.clone();

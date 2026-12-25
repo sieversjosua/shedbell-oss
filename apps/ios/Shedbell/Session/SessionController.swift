@@ -46,6 +46,10 @@ final class SessionController: ObservableObject {
     /// What the login button offers (a login field has focus on the shed), if anything.
     var loginOffer: LoginFill.Offer? { loginFill.offer }
     private(set) lazy var loginFill = LoginFill(shedName: shed.displayName) { [weak self] in self?.send($0) }
+    /// The passkey prompt open in the browser on the shed.
+    private(set) lazy var passkeys = PasskeyPrompt(
+        store: .shared, send: { [weak self] in self?.send(.passkey($0)) },
+        onSaved: { [weak self] in self?.show(CopyNotice(text: "Passkey for \($0) saved", succeeded: true)) })
 
     let requestID: String
     /// The shed the request is on: the session, its clipboard and windows, and the outcome go there.
@@ -429,7 +433,9 @@ final class SessionController: ObservableObject {
             isQuiet = quiet
             journal?.quiet(quiet)
         case .inputReady:
-            break
+            transport?.send(.passkeys)
+        case .passkey(let question):
+            passkeys.shedAsks(question)
         case .clipboard(let length):
             copiedTextLength = length
             shedCopied(tooLong: false)
@@ -472,6 +478,7 @@ final class SessionController: ObservableObject {
         copyCheck?.cancel()
         copyCheck = nil
         loginFill.reset(keepingPicker: reconnecting)
+        passkeys.reset()
         retryTask?.cancel()
         retryTask = nil
         connectTask?.cancel()

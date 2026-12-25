@@ -19,6 +19,8 @@ enum StreamEvent: Sendable {
     case notice(String)
     /// A login was typed; `password` false: its password field comes on the next page.
     case filled(password: Bool)
+    /// A browser on the shed wants a passkey, or no longer does.
+    case passkey(PasskeyQuestion)
     /// The shed ended the session on purpose (`{"t":"ended","reason":…}`): `replaced` when another
     /// device opened one, `closed` when the request was closed. Never reconnected on its own.
     case ended(reason: String)
@@ -65,6 +67,11 @@ private struct ShedMessage: Decodable {
     let text: String?
     let password: Bool?
     let reason: String?
+    let id: Int?
+    let op: String?
+    let hash: Data?
+    let credentials: [Data]?
+    let user: PasskeyQuestion.User?
 }
 
 struct StreamSetupError: LocalizedError {
@@ -205,6 +212,11 @@ private final class StreamSink {
                 if let text = message.text { onEvent(.notice(text)) }
             case "filled":
                 onEvent(.filled(password: message.password ?? false))
+            case "passkey":
+                guard let id = message.id, let kind = message.op.flatMap(PasskeyQuestion.Kind.init) else { return }
+                onEvent(.passkey(PasskeyQuestion(
+                    id: id, kind: kind, site: message.site ?? "", hash: message.hash ?? Data(),
+                    credentials: message.credentials ?? [], user: message.user)))
             case "ended":
                 onEvent(.ended(reason: message.reason ?? "closed"))
             default: break
