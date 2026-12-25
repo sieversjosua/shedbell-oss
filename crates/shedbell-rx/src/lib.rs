@@ -6,6 +6,7 @@
 
 mod echo;
 mod frames;
+mod h264;
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};

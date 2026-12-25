@@ -6,8 +6,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use str0m::format::CodecExtra;
-use str0m::unversioned::{Depacketizer, H264Depacketizer};
+use crate::h264::{self, Unpacked};
 
 /// str0m asks again only for what is missing among the last 100 packets.
 const REPAIRABLE: i64 = 100;
@@ -18,9 +17,6 @@ const REPAIR_TIME: Duration = Duration::from_secs(1);
 const REPEAT_TIME: Duration = Duration::from_millis(40);
 /// The last packets of a frame arrive well within this after the ones before them.
 const LAST_WORD: Duration = Duration::from_millis(500);
-/// A keyframe that began to arrive less than this ago is worth waiting for: on a slow link another one
-/// would only queue up behind it.
-const KEYFRAME_TIME: Duration = Duration::from_secs(2);
 const MAX_WAITING: usize = 4096;
 
 /// A packet as sent, whether it arrived as such or as a repair.
@@ -49,8 +45,6 @@ pub struct Frames {
     newest: Option<(i64, i64)>,
     /// The packet the next frame starts with; None until a keyframe begins.
     next: Option<i64>,
-    /// Since when a missing packet holds up the picture.
-    held_since: Option<Instant>,
     /// RTP time of the last frame shown, and when the last packet arrived.
     shown: Option<u32>,
     arrived: Option<Instant>,
@@ -72,19 +66,17 @@ impl Frames {
             self.waiting.clear();
             self.next = None;
         }
-        if self.next.is_none() && begins_keyframe(&packet) {
+        let begins = self.begins_keyframe(seq, &packet);
+        self.waiting.insert(seq, packet);
+        if self.next.is_none() && begins {
             self.skip_to(seq);
         }
-        self.waiting.insert(seq, packet);
     }
 
     /// The next frame that can be shown: the one after the last, or a keyframe further on.
     pub fn take(&mut self) -> Option<Frame> {
-        let next = self.next?;
-        let (start, end) = self.end_of(next).map(|end| (next, end)).or_else(|| {
-            let mut starts = self.waiting.iter().rev().filter(|(_, packet)| begins_keyframe(packet));
-            starts.find_map(|(start, _)| Some((*start, self.end_of(*start)?)))
-        })?;
+        let (start, end) =
+            self.next.and_then(|next| Some((next, self.end_of(next)?))).or_else(|| self.keyframe())?;
         let frame = self.assemble(start, end);
         let time = self.waiting.get(&end).map(|packet| packet.time);
         self.skip_to(end + 1);
@@ -98,25 +90,31 @@ impl Frames {
 
     /// Whether only a new keyframe brings the picture back.
     pub fn stuck(&mut self, now: Instant) -> bool {
-        let Some((last, _)) = self.waiting.last_key_value() else { return false };
-        let Some(next) = self.next else {
+        let (Some((_, first)), Some((last, _))) = (self.waiting.first_key_value(), self.waiting.last_key_value())
+        else {
+            return false;
+        };
+        let older = |packet: &Packet, than| now.saturating_duration_since(packet.arrived) >= than;
+        let hopeless = if let Some(next) = self.next {
+            let missing = last + 1 - next - self.waiting.len() as i64;
+            // The packet after the gap: the gap shows since it is here.
+            let after = self.waiting.iter().zip(next..).find(|((seq, _), expected)| *seq != expected);
+            missing > REPAIRABLE || after.is_some_and(|((_, packet), _)| older(packet, REPAIR_TIME))
+        } else {
             // Without the start of a keyframe nothing can be shown, and str0m neither asks for it again
             // nor takes it late: for all it knows, the first packet it got was the first one sent.
-            let since = *self.held_since.get_or_insert(now);
-            return now.saturating_duration_since(since) >= REPEAT_TIME;
+            older(first, REPEAT_TIME)
         };
-        let missing_from = |start: i64| last + 1 - start - self.waiting.range(start..).count() as i64;
-        let missing = missing_from(next);
-        let keyframe = self.waiting.iter().rfind(|(_, packet)| begins_keyframe(packet));
-        let coming = keyframe.is_some_and(|(start, packet)| {
-            missing_from(*start) <= REPAIRABLE && now.saturating_duration_since(packet.arrived) < KEYFRAME_TIME
-        });
-        if missing == 0 {
-            self.held_since = None;
+        if !hopeless {
             return false;
         }
-        let since = *self.held_since.get_or_insert(now);
-        !coming && (missing > REPAIRABLE || now.saturating_duration_since(since) >= REPAIR_TIME)
+        // A newer keyframe may be on its way. On a slow link another one would only queue up behind it.
+        let keyframe = self.waiting.iter().rfind(|(seq, packet)| self.begins_keyframe(**seq, packet));
+        let Some(start) = keyframe.map(|(start, _)| *start).filter(|start| self.next != Some(*start)) else {
+            return true;
+        };
+        self.skip_to(start);
+        self.stuck(now)
     }
 
     /// Whether `newest`, the RTP time of the last frame the shed sent, got lost completely. On a page
@@ -129,7 +127,6 @@ impl Frames {
     fn skip_to(&mut self, seq: i64) {
         self.waiting = self.waiting.split_off(&seq);
         self.next = Some(seq);
-        self.held_since = None;
     }
 
     /// The last packet of the frame starting at `start`, if all of it is here.
@@ -138,28 +135,50 @@ impl Frames {
         run.find(|((_, packet), _)| packet.last).map(|(_, seq)| seq)
     }
 
+    /// The newest keyframe that is here completely.
+    fn keyframe(&self) -> Option<(i64, i64)> {
+        let (mut found, mut start, mut expected) = (None, None, None);
+        for (&seq, packet) in &self.waiting {
+            if expected != Some(seq) {
+                start = None;
+            }
+            if start.is_none() && self.begins_keyframe(seq, packet) {
+                start = Some(seq);
+            }
+            if packet.last {
+                found = start.take().map(|start| (start, seq)).or(found);
+            }
+            expected = Some(seq + 1);
+        }
+        found
+    }
+
+    /// Keyframes start with their parameter sets. An encoder that sends those only once starts with the
+    /// picture itself, but then the end of the frame before must be here: otherwise they got lost.
+    fn begins_keyframe(&self, seq: i64, packet: &Packet) -> bool {
+        h264::begins_parameters(&packet.payload)
+            || h264::begins_picture(&packet.payload) && self.waiting.get(&(seq - 1)).is_some_and(|before| before.last)
+    }
+
     fn assemble(&self, start: i64, end: i64) -> Option<Frame> {
-        let (mut data, mut extra) = (Vec::new(), CodecExtra::None);
-        let mut depacketizer = H264Depacketizer::default();
+        let mut unpacked = Unpacked::default();
         // Empty packets are padding.
         for packet in self.waiting.range(start..=end).map(|(_, packet)| packet).filter(|p| !p.payload.is_empty()) {
-            depacketizer.depacketize(&packet.payload, &mut data, &mut extra).ok()?;
+            unpacked.add(&packet.payload)?;
         }
         let ((_, time), last) = (self.newest?, self.waiting.get(&end)?);
         Some(Frame {
-            data,
-            keyframe: matches!(extra, CodecExtra::H264(e) if e.is_keyframe),
+            data: unpacked.data,
+            keyframe: unpacked.keyframe,
             rtp_ms: (time + i64::from(last.time.wrapping_sub(time as u32) as i32)) as f64 / 90.0,
             received: self.waiting.range(start..=end).map(|(_, packet)| packet.arrived).min()?,
         })
     }
 }
 
-/// Keyframes start with their parameter sets, alone (type 7) or bundled (24).
-fn begins_keyframe(packet: &Packet) -> bool {
-    let kind = |at: usize| packet.payload.get(at).map(|byte| byte & 0x1f);
-    kind(0) == Some(7) || kind(0) == Some(24) && kind(3) == Some(7)
-}
+#[cfg(test)]
+#[path = "frames_network_test.rs"]
+mod network_test;
 
 #[cfg(test)]
 mod tests {
@@ -222,10 +241,23 @@ mod tests {
         // Half a frame, repaired: it used to hold up everything after it for two seconds.
         line.arrive(1030, 250, 900, DELTA, true);
         line.arrive(1040, 301, 1040, KEY, false);
-        assert!(!line.stuck(2900) && line.stuck(3100), "the keyframe is coming");
-        assert_eq!(line.arrive(3200, 302, 1040, IDR, true), [1040]);
-        assert_eq!(line.arrive(3210, 303, 1050, DELTA, true), [1050]);
-        assert!(!line.stuck(5000));
+        assert!(!line.stuck(1040) && !line.stuck(5000), "the keyframe is coming");
+        line.arrive(5000, 303, 1040, IDR, true);
+        assert!(!line.stuck(5000) && !line.stuck(5900), "its middle is being repaired");
+        assert!(line.stuck(6100), "or not");
+        assert_eq!(line.arrive(6200, 302, 1040, IDR, false), [1040]);
+        assert_eq!(line.arrive(6210, 304, 1050, DELTA, true), [1050]);
+        assert!(!line.stuck(9000));
+    }
+
+    #[test]
+    fn a_keyframe_without_parameter_sets_counts_if_none_got_lost() {
+        let mut line = line();
+        // Packet 3 is lost for good.
+        line.arrive(20, 4, 20, DELTA, true);
+        assert_eq!(line.arrive(40, 5, 40, IDR, true), [40], "right after the end of another frame");
+        line.arrive(60, 7, 60, DELTA, true);
+        assert_eq!(line.arrive(80, 9, 80, IDR, true), NONE, "8 may have been the parameter sets");
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! The picture after the network was gone for a moment. A minimal str0m "shed" on loopback streams a
 //! page, then neither sends nor hears anything for a while.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,10 @@ struct Shed {
     newest: u32,
     offline: bool,
     lose_next_video: bool,
+    /// How long packets take to the phone, and those on their way.
+    travel: Duration,
+    travelling: VecDeque<(Instant, Vec<u8>, SocketAddr)>,
+    changes: usize,
 }
 
 impl Shed {
@@ -74,7 +79,7 @@ impl Shed {
         let mut shed = Self {
             rtc, socket, client, shown, mid: None, tick: None, connected: None, keyframe: true,
             keyframes_asked: 0, sent: now, ticked: now, newest: 0, offline: false,
-            lose_next_video: false,
+            lose_next_video: false, travel: Duration::ZERO, travelling: VecDeque::new(), changes: 0,
         };
         while shed.connected.is_none() || shed.mid.is_none() || shed.tick.is_none() {
             assert!(now.elapsed() < Duration::from_secs(10), "never connected");
@@ -99,6 +104,7 @@ impl Shed {
         drop(formats);
         writer.write(pt, Instant::now(), MediaTime::from_90khz(time), frame).unwrap();
         (self.sent, self.newest) = (Instant::now(), time as u32);
+        self.changes += 1;
     }
 
     /// Like the daemon: ticks while no video flows, and a keyframe of the still page when asked.
@@ -112,6 +118,9 @@ impl Shed {
         if self.keyframe && self.newest > 0 && self.sent.elapsed() >= Duration::from_millis(80) {
             self.change();
         }
+        while let Some((_, packet, to)) = self.travelling.pop_front_if(|(at, ..)| *at <= Instant::now()) {
+            self.socket.send_to(&packet, to).unwrap();
+        }
         let timeout = match self.rtc.poll_output().unwrap() {
             Output::Timeout(at) => at,
             Output::Transmit(packet) => {
@@ -119,7 +128,7 @@ impl Shed {
                 let video = packet.contents[0] >> 6 == 2 && !(200..208).contains(&packet.contents[1]);
                 let lost = video && std::mem::take(&mut self.lose_next_video);
                 if !self.offline && !lost {
-                    self.socket.send_to(&packet.contents, packet.destination).unwrap();
+                    self.travelling.push_back((Instant::now() + self.travel, packet.contents.to_vec(), packet.destination));
                 }
                 return;
             }
@@ -255,4 +264,20 @@ fn a_lost_first_packet_hardly_delays_the_first_picture() {
     println!("first packet lost: first picture after {took:?}");
     assert!(took < Duration::from_millis(400), "first picture only after {took:?}");
     assert_eq!(shed.keyframes_asked, 1);
+}
+
+/// On a slow round trip more than 100 newer packets arrive before the repairs do. str0m only hands those
+/// out raw, so this also tells when an update of it changes that.
+#[test]
+fn late_repairs_still_count() {
+    let mut shed = Shed::start();
+    shed.travel = Duration::from_millis(300);
+    shed.moving(Duration::from_millis(500));
+    shed.offline = true;
+    shed.moving(Duration::from_millis(250));
+    shed.offline = false;
+    shed.moving(Duration::from_millis(700));
+    shed.until_current(Duration::from_secs(1)).expect("the repaired picture");
+    assert_eq!(shed.keyframes_asked, 0);
+    assert_eq!(shed.shown.lock().unwrap().len(), shed.changes, "every single frame");
 }

@@ -10,6 +10,10 @@ name = "shedbell_rx"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-str0m = { workspace = true, features = ["unversioned"] }
+str0m.workspace = true
 serde_json.workspace = true
 libc = "0.2.190"
+
+[dev-dependencies]
+# Its H.264 packetizer and depacketizer, to compare ours with.
+str0m = { workspace = true, features = ["unversioned"] }
