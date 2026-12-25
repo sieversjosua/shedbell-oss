@@ -33,9 +33,13 @@ Unit tests (pairing link parser, paired-shed list and migration, multi-shed inbo
 demo page state machine, demo request flow):
 
 ```sh
-xcodebuild -project Shedbell.xcodeproj -scheme Shedbell \
-  -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -only-testing:ShedbellTests test
+scripts/test-ios.sh                                        # from the repository root
+scripts/test-ios.sh ShedbellUITests/DemoFlowUITests        # any other test target, class or test
 ```
+
+The script runs on one simulator of its own, waits while another worktree's run is going on, prints
+the failures (full log in `apps/ios/build/test.log`) and shuts the simulator down. `SHEDBELL_SIM`
+picks another one by name.
 
 The UI test drives the demo like a reviewer (trackpad drags, keyboard, copy, Done/Undo). It also writes
 `design/ios-screens/demo-*.png` (set `TEST_RUNNER_DEMO_SCREENSHOTS`). To show that the demo needs no
