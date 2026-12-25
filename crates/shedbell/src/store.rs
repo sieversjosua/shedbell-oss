@@ -40,6 +40,8 @@ pub fn mark_pushed(request: &mut Request, outcome: &Result<(), String>, now: u64
         Ok(()) => {
             request.pushed_at = Some(now);
             request.push_error = None;
+            // A phone that rang after the take-back needs one of its own.
+            request.taken_back = false;
         }
         Err(e) => request.push_error = Some(e.clone()),
     }
@@ -423,6 +425,10 @@ mod tests {
         assert_eq!(named.len(), 2);
         assert!(named.contains(&first) && named.contains(&second));
         assert!(store.take_back(now_ms() + TAKE_BACK_WITHIN_MS).is_empty());
+
+        // Another phone's retry was under way when the first take-back went out.
+        pushed(&second);
+        assert_eq!(store.take_back(now_ms()).len(), 2);
     }
 
     fn input() -> CreateRequest {

@@ -22,7 +22,23 @@ use crate::protocol::{ApnsEnvironment, Device, Request, now_ms};
 /// APNs rejects provider tokens older than an hour; refresh well before.
 const TOKEN_LIFETIME: Duration = Duration::from_secs(45 * 60);
 pub const DEFAULT_RELAY: &str = "https://push.shedbell.com";
-const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
+/// For the whole push, whose last part leaves open whether it went out.
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Shorter, so that a network that swallows everything shows while nothing has been sent yet.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Long enough for the phones of one request to share a connection. A connection that sat idle may
+/// have died unnoticed (sleep, another Wi-Fi), and a push written into it is lost without a trace.
+const REUSE_WITHIN: Duration = Duration::from_secs(5);
+/// The pauses before a push that did not go out is sent again.
+const RETRY_AFTER: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+];
+/// Whoever asks for more patience than this (`Retry-After`) isn't asked again.
+const LONGEST_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
 struct ApnsConfig {
@@ -48,7 +64,11 @@ pub struct Push {
     client: reqwest::Client,
     devices: Mutex<Vec<Device>>,
     devices_path: PathBuf,
+    pub(crate) retry_after: [Duration; 5],
 }
+
+/// A phone whose push did not go out, and how long to wait at least before the next attempt.
+pub type Missed = (Device, Duration);
 
 #[derive(Serialize)]
 struct Claims {
@@ -61,8 +81,11 @@ enum Delivery {
     Sent,
     /// The token is gone for good (APNs 410, or the relay's 410): forget the device.
     Gone,
-    /// Why, in a few words an agent can repeat to the human.
+    /// Why, in a few words an agent can repeat to the human. Not worth another attempt, or it may
+    /// have gone out after all: ringing twice is worse.
     Failed(String),
+    /// Why, as above. It did not go out, but may after a pause of at least this long.
+    NotYet(String, Duration),
 }
 
 /// What a push says. Neither carries request details (see protocol.md).
@@ -90,12 +113,7 @@ impl Push {
 
     pub(crate) fn load_from(dir: &Path) -> Self {
         let mode = mode_from(dir);
-        let client = match &mode {
-            // APNs speaks HTTP/2 only.
-            Mode::Direct { .. } => reqwest::Client::builder().http2_prior_knowledge().build(),
-            _ => reqwest::Client::builder().timeout(RELAY_TIMEOUT).build(),
-        }
-        .unwrap_or_default();
+        let client = client(matches!(mode, Mode::Direct { .. }), CONNECT_TIMEOUT, TIMEOUT);
         match &mode {
             Mode::Direct { config, .. } => println!("[push] direct to APNs (key {})", config.key_id),
             Mode::Relay { url } => println!("[push] via relay {url}"),
@@ -112,7 +130,7 @@ impl Push {
                 }
             })
             .unwrap_or_default();
-        Self { mode, client, devices: Mutex::new(devices), devices_path }
+        Self { mode, client, devices: Mutex::new(devices), devices_path, retry_after: RETRY_AFTER }
     }
 
     /// `("relay" | "direct" | "off", registered devices)` for `/v1/status`.
@@ -154,18 +172,27 @@ impl Push {
     }
 
     /// Alerts every registered phone. The payload carries no request details (see protocol.md).
-    /// `Ok` if at least one phone's push went out, else why none did (for `Request.push_error`).
-    pub async fn notify(&self, request: &Request) -> Result<(), String> {
-        self.send(Message::Call(&request.id)).await
+    /// `Ok` if at least one phone's push went out, else why none did (for `Request.push_error`),
+    /// and the phones to try `again`.
+    pub async fn notify(&self, request: &Request) -> (Result<(), String>, Vec<Missed>) {
+        let mut missed = Vec::new();
+        let devices = self.lock().clone();
+        (self.send(devices, Message::Call(&request.id), &mut missed).await, missed)
+    }
+
+    /// Alerts one phone that `notify` missed.
+    pub async fn again(&self, request: &Request, phone: Device) -> (Result<(), String>, Option<Missed>) {
+        let mut missed = Vec::new();
+        (self.send(vec![phone], Message::Call(&request.id), &mut missed).await, missed.pop())
     }
 
     /// Has every phone remove its notifications for these requests, without a sound.
     pub async fn take_back(&self, requests: &[String]) -> Result<(), String> {
-        self.send(Message::TakeBack(requests)).await
+        let devices = self.lock().clone();
+        self.send(devices, Message::TakeBack(requests), &mut Vec::new()).await
     }
 
-    async fn send(&self, message: Message<'_>) -> Result<(), String> {
-        let devices = self.lock().clone();
+    async fn send(&self, devices: Vec<Device>, message: Message<'_>, missed: &mut Vec<Missed>) -> Result<(), String> {
         if matches!(self.mode, Mode::Off) {
             return Err("pushes are turned off on this machine".into());
         }
@@ -200,6 +227,10 @@ impl Push {
                     gone.push(device);
                 }
                 Delivery::Failed(why) => failure = Some(why),
+                Delivery::NotYet(why, after) => {
+                    failure = Some(why);
+                    missed.push((device, after));
+                }
             }
         }
         if !gone.is_empty() {
@@ -233,19 +264,20 @@ impl Push {
             }
             Ok(r) if r.status() == StatusCode::GONE => Delivery::Gone,
             Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => {
-                let retry = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).unwrap_or("?").to_string();
+                let retry = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).unwrap_or("?");
                 println!("[push] relay rate limit for …{} (retry after {retry} s)", tail(handle));
-                Delivery::Failed("the push relay's rate limit was hit".into())
+                turned_down(&r, "the push relay's rate limit was hit".into())
             }
             Ok(r) => {
                 let status = r.status();
+                let delivery = turned_down(&r, format!("the push relay answered {status}"));
                 let body = r.text().await.unwrap_or_default();
                 println!("[push] relay {status} for …{}: {}", tail(handle), body.chars().take(200).collect::<String>());
-                Delivery::Failed(format!("the push relay answered {status}"))
+                delivery
             }
             Err(e) => {
                 println!("[push] relay unreachable: {e}");
-                Delivery::Failed("the push relay is unreachable from this machine".into())
+                no_answer(&e, "the push relay is unreachable from this machine".into())
             }
         }
     }
@@ -290,12 +322,13 @@ impl Push {
             }
             Ok(r) => {
                 let status = r.status();
+                let delivery = turned_down(&r, format!("APNs answered {status}"));
                 println!("[push] APNs {status} for …{}: {}", tail(device), r.text().await.unwrap_or_default());
-                if status == StatusCode::GONE { Delivery::Gone } else { Delivery::Failed(format!("APNs answered {status}")) }
+                if status == StatusCode::GONE { Delivery::Gone } else { delivery }
             }
             Err(e) => {
                 println!("[push] send failed: {e}");
-                Delivery::Failed("APNs is unreachable from this machine".into())
+                no_answer(&e, "APNs is unreachable from this machine".into())
             }
         }
     }
@@ -335,6 +368,29 @@ impl Push {
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Device>> {
         self.devices.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+fn client(direct: bool, connect: Duration, whole: Duration) -> reqwest::Client {
+    let builder = reqwest::Client::builder().connect_timeout(connect).timeout(whole).pool_idle_timeout(REUSE_WITHIN);
+    // APNs speaks HTTP/2 only.
+    if direct { builder.http2_prior_knowledge() } else { builder }.build().unwrap_or_default()
+}
+
+/// The answer was neither success nor "gone". The relay and APNs give these four only for a push
+/// they didn't deliver; a gateway's timeout (504) says nothing about that.
+fn turned_down(answer: &reqwest::Response, why: String) -> Delivery {
+    let after = answer.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
+    let after = Duration::from_secs(after.unwrap_or(0));
+    match answer.status().as_u16() {
+        429 | 500 | 502 | 503 if after <= LONGEST_RETRY_AFTER => Delivery::NotYet(why, after),
+        _ => Delivery::Failed(why),
+    }
+}
+
+/// Without a connection (no network, DNS, TCP or TLS) the push never left. Later errors, a timeout
+/// above all, leave that open.
+fn no_answer(error: &reqwest::Error, why: String) -> Delivery {
+    if error.is_connect() { Delivery::NotYet(why, Duration::ZERO) } else { Delivery::Failed(why) }
 }
 
 fn mode_from(dir: &Path) -> Mode {
@@ -514,10 +570,10 @@ mod tests {
     async fn notify_says_why_nobody_was_reached() {
         let dir = temp_dir("why");
         let push = Push::load_from(&dir);
-        assert_eq!(push.notify(&request("r_1")).await, Err("no iPhone is paired with this machine".into()));
+        assert_eq!(push.notify(&request("r_1")).await.0, Err("no iPhone is paired with this machine".into()));
         std::fs::write(dir.join("push.json"), r#"{"relay": ""}"#).unwrap();
         let off = Push::load_from(&dir);
-        assert!(off.notify(&request("r_1")).await.unwrap_err().contains("turned off"));
+        assert!(off.notify(&request("r_1")).await.0.unwrap_err().contains("turned off"));
     }
 
     #[test]
@@ -545,7 +601,7 @@ mod tests {
         push.register(device("Gone", Some("gone-handle"), Some("token-b")));
         push.register(device("Old app", None, Some("token-c")));
 
-        assert_eq!(push.notify(&request("r_abc123")).await, Ok(()), "one phone got it");
+        assert_eq!(push.notify(&request("r_abc123")).await.0, Ok(()), "one phone got it");
 
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 2, "devices without a handle are skipped in relay mode");
@@ -573,6 +629,46 @@ mod tests {
         assert!(push.take_back(&["r_1".into()]).await.is_err());
         assert!(!rang.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(push.mode().1, 1, "the phone stays registered");
+    }
+
+    /// What a relay's behavior means for the ring: whether, and after what pause, to try again.
+    async fn missed(answer: axum::Router, patience: Duration) -> Option<Duration> {
+        let addr = serve(answer).await;
+        let dir = temp_dir("missed");
+        std::fs::write(dir.join("push.json"), format!(r#"{{"relay": "http://{addr}"}}"#)).unwrap();
+        let mut push = Push::load_from(&dir);
+        push.client = client(false, patience, patience);
+        push.register(device("iPhone", Some("handle"), None));
+        let (outcome, missed) = push.notify(&request("r_1")).await;
+        assert!(outcome.is_err(), "the agent hears about it at once");
+        missed.first().map(|(_, after)| *after)
+    }
+
+    #[tokio::test]
+    async fn only_a_push_that_did_not_go_out_is_tried_again() {
+        let answers = |status: u16, retry_after: &'static str| {
+            let answer = (HttpStatus::from_u16(status).unwrap(), [("retry-after", retry_after)]);
+            missed(axum::Router::new().route("/v1/push", post(move || async move { answer })), TIMEOUT)
+        };
+        for status in [429, 500, 502, 503] {
+            assert_eq!(answers(status, "").await, Some(Duration::ZERO), "{status}");
+        }
+        assert_eq!(answers(429, "60").await, Some(Duration::from_secs(60)), "as long as the relay asks for");
+        assert_eq!(answers(429, "61").await, None, "too long");
+        for status in [400, 403, 404, 410, 504] {
+            assert_eq!(answers(status, "").await, None, "{status}");
+        }
+        let silent = axum::Router::new().route("/v1/push", post(std::future::pending::<HttpStatus>));
+        assert_eq!(missed(silent, Duration::from_millis(200)).await, None, "sent but unanswered: it may ring");
+    }
+
+    #[tokio::test]
+    async fn a_silent_apns_does_not_hold_a_push_forever() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let push = client(true, Duration::from_millis(200), Duration::from_millis(200)).post(url).send();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), push).await.expect("gives up by itself");
+        assert!(outcome.unwrap_err().is_timeout());
     }
 
     /// End to end against a running relay (`wrangler dev`) whose APNs endpoint points at a mock
@@ -632,7 +728,7 @@ mod tests {
         assert_eq!(push.mode().0, "relay");
         push.register(device("Live", Some(&live), None));
         push.register(device("Dead", Some(&dead), None));
-        assert_eq!(push.notify(&request("r_e2e1")).await, Ok(()), "the live phone was reached");
+        assert_eq!(push.notify(&request("r_e2e1")).await.0, Ok(()), "the live phone was reached");
         assert_eq!(push.take_back(&["r_e2e1".into(), "r_e2e0".into()]).await, Ok(()));
 
         let seen = seen.lock().unwrap().clone();

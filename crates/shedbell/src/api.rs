@@ -242,16 +242,44 @@ async fn create(State(app): Shared, Json(input): Json<CreateRequest>) -> Json<Re
     app.awake.set(true);
     println!("[api] new request {}: {}{}", request.id, request.reason, if silent { " (silent)" } else { "" });
     if !silent {
-        let (app, pushed) = (app.clone(), request.clone());
-        tokio::spawn(async move {
-            let outcome = app.push.notify(&pushed).await;
-            if let Err(e) = &outcome {
-                println!("[push] {}: nobody notified: {e}", pushed.id);
-            }
-            app.store.update(&pushed.id, |r| store::mark_pushed(r, &outcome, now_ms()));
-        });
+        tokio::spawn(ring(app.clone(), request.clone()));
     }
     Json(request)
+}
+
+/// Rings every phone for this request. One whose push did not go out is tried again on its own: a
+/// machine that just woke up or changes networks is offline for a few seconds.
+async fn ring(app: Arc<App>, request: Request) {
+    let (outcome, missed) = app.push.notify(&request).await;
+    if let Err(e) = &outcome {
+        println!("[push] {}: nobody notified: {e}", request.id);
+    }
+    app.store.update(&request.id, |r| store::mark_pushed(r, &outcome, now_ms()));
+    for (phone, after) in missed {
+        tokio::spawn(ring_again(app.clone(), request.clone(), phone, after));
+    }
+}
+
+/// Until the push goes out, the attempts are used up, or nobody needs to come any more.
+async fn ring_again(app: Arc<App>, request: Request, mut phone: Device, mut after: Duration) {
+    let Some(mut current) = app.store.subscribe(&request.id) else { return };
+    let settled = |r: &Request| r.status != Status::Pending || r.session_at.is_some();
+    for pause in app.push.retry_after {
+        let _ = tokio::time::timeout(pause.max(after), current.wait_for(settled)).await;
+        // The machine may have slept through the pause: don't count on `sweep_expired` being first.
+        let over = |r: &Request| settled(r) || now_ms() >= r.expires_at();
+        if over(&current.borrow()) {
+            return;
+        }
+        let (outcome, missed) = app.push.again(&request, phone).await;
+        app.store.update(&request.id, |r| match &outcome {
+            // Another phone rang, or nothing new.
+            Err(e) if r.pushed_at.is_some() || r.push_error.as_ref() == Some(e) => store::Change::None,
+            _ => store::mark_pushed(r, &outcome, now_ms()),
+        });
+        let Some(next) = missed else { return };
+        (phone, after) = next;
+    }
 }
 
 #[derive(Deserialize)]
@@ -629,10 +657,7 @@ async fn request_approval(
         return StatusCode::GONE.into_response();
     };
     app.awake.set(true);
-    tokio::spawn(async move {
-        let outcome = app.push.notify(&request).await;
-        app.store.update(&request.id, |r| store::mark_pushed(r, &outcome, now_ms()));
-    });
+    tokio::spawn(ring(app, request));
     let outcome = tokio::time::timeout(
         Duration::from_secs(180),
         rx.wait_for(|r| r.status != Status::Pending),
@@ -821,5 +846,143 @@ mod lan_tests {
 
         tasks.abort_all();
         let _ = std::fs::remove_dir_all(home);
+    }
+}
+
+/// Ringing against a fake relay that is down or refuses at first, with pauses of milliseconds.
+#[cfg(test)]
+mod ring_tests {
+    use std::net::SocketAddr;
+
+    use super::*;
+
+    /// The phones whose pushes arrived.
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// Refuses each phone's first pushes as often as `refusals` says for its handle.
+    async fn relay(addr: SocketAddr, refusals: &[(&str, usize)]) -> Seen {
+        let seen = Seen::default();
+        let left: HashMap<String, usize> = refusals.iter().map(|(h, n)| (h.to_string(), *n)).collect();
+        let (log, left) = (seen.clone(), Arc::new(Mutex::new(left)));
+        let answer = move |Json(body): Json<serde_json::Value>| {
+            let handle = body["push_handle"].as_str().unwrap().to_string();
+            let mut left = left.lock().unwrap();
+            let refuse = left.get(&handle).is_some_and(|n| *n > 0);
+            left.entry(handle.clone()).and_modify(|n| *n = n.saturating_sub(1));
+            log.lock().unwrap().push(handle);
+            async move { if refuse { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::NO_CONTENT } }
+        };
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        tokio::spawn(async move { axum::serve(listener, Router::new().route("/v1/push", post(answer))).await.unwrap() });
+        seen
+    }
+
+    /// Nothing listens there yet.
+    fn address() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+    }
+
+    fn app(name: &str, relay: SocketAddr, phones: &[&str], pauses_ms: [u64; 5]) -> Arc<App> {
+        let home = std::env::temp_dir().join(format!("shedbell-ring-{name}-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("push.json"), format!(r#"{{"relay": "http://{relay}"}}"#)).unwrap();
+        let mut push = Push::load_from(&home);
+        push.retry_after = pauses_ms.map(Duration::from_millis);
+        for phone in phones {
+            let device = serde_json::json!({"push_handle": phone, "environment": "production", "name": phone});
+            push.register(serde_json::from_value(device).unwrap());
+        }
+        Arc::new(App {
+            store: Store::default(),
+            sessions: Sessions::new(crate::window::WindowWatcher::idle()),
+            push,
+            awake: crate::power::StayAwake::default(),
+            tailscale: Tailscale::new(),
+            lan: Arc::new(Lan::load(home.join("lan"), 0)),
+            phone: Mutex::default(),
+        })
+    }
+
+    fn request(app: &App) -> Request {
+        app.store.create(serde_json::from_value(serde_json::json!({"reason": "Sign in"})).unwrap(), Kind::Agent)
+    }
+
+    async fn until(app: &App, id: &str, is: impl FnMut(&Request) -> bool) -> Request {
+        let mut current = app.store.subscribe(id).unwrap();
+        let reached = tokio::time::timeout(Duration::from_secs(10), current.wait_for(is)).await;
+        reached.expect("in time").unwrap().clone()
+    }
+
+    /// Longer than the pauses in these tests: a push too many would have come.
+    const QUIET: Duration = Duration::from_millis(300);
+
+    /// The phones of all pushes, sorted, once there were `n` and then nothing more for a while.
+    async fn pushes(seen: &Seen, n: usize) -> Vec<String> {
+        for _ in 0..1000 {
+            if seen.lock().unwrap().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(QUIET).await;
+        let mut all = seen.lock().unwrap().clone();
+        all.sort();
+        all
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_comes_back_still_rings_once() {
+        let addr = address();
+        let app = app("back", addr, &["phone"], [50, 50, 100, 200, 3000]);
+        let request = request(&app);
+        tokio::spawn(ring(app.clone(), request.clone()));
+
+        let failed = until(&app, &request.id, |r| r.push_error.is_some()).await;
+        assert_eq!(failed.pushed_at, None, "agents hear at once that nobody was notified");
+        let seen = relay(addr, &[]).await;
+        let rang = until(&app, &request.id, |r| r.pushed_at.is_some()).await;
+        assert_eq!(rang.push_error, None);
+        assert_eq!(pushes(&seen, 1).await, ["phone"]);
+    }
+
+    #[tokio::test]
+    async fn only_the_phone_that_was_missed_rings_again() {
+        let addr = address();
+        let seen = relay(addr, &[("missed", 2)]).await;
+        let app = app("missed", addr, &["reached", "missed"], [20; 5]);
+        ring(app.clone(), request(&app)).await;
+        assert_eq!(pushes(&seen, 4).await, ["missed", "missed", "missed", "reached"], "refused twice, then through");
+    }
+
+    #[tokio::test]
+    async fn nothing_rings_once_the_request_is_settled() {
+        let addr = address();
+        let app = app("settled", addr, &["phone"], [100; 5]);
+        let (closed, opened, expired) = (request(&app), request(&app), request(&app));
+        for request in [&closed, &opened, &expired] {
+            ring(app.clone(), request.clone()).await;
+        }
+        app.store.close(&closed.id, Status::Declined, None, None);
+        app.store.update(&opened.id, |r| store::mark_session(r, now_ms()));
+        // Ran out, but not swept yet.
+        app.store.update(&expired.id, |r| {
+            r.expires_in_s = Some(0);
+            store::Change::Quiet
+        });
+        let seen = relay(addr, &[]).await;
+        tokio::time::sleep(QUIET).await;
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_never_works_is_left_alone_in_the_end() {
+        let addr = address();
+        let seen = relay(addr, &[("phone", usize::MAX)]).await;
+        let app = app("never", addr, &["phone"], [10; 5]);
+        let request = request(&app);
+        ring(app.clone(), request.clone()).await;
+        assert_eq!(pushes(&seen, 6).await.len(), 6, "the first attempt and five more");
+        let failed = app.store.get(&request.id).unwrap();
+        assert_eq!((failed.pushed_at, failed.push_error.is_some()), (None, true));
     }
 }
