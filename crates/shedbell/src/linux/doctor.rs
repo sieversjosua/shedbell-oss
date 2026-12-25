@@ -47,6 +47,8 @@ pub fn checks() -> Vec<Check> {
         check("Typing (virtual keyboard)", crate::keyboard::Keyboard::connect().is_ok(), "The compositor must support zwp_virtual_keyboard_v1"),
         check("Clipboard (wl-clipboard)", on_path("wl-copy") && on_path("wl-paste"), "Install wl-clipboard"),
         check("Accessibility bus (AT-SPI)", crate::atspi::connected(), "Install at-spi2-core"),
+        check("Passkeys from the iPhone", crate::security_key::available(),
+            "Run scripts/install-linux.sh: it prints the one command that needs root"),
         check("Saved logins in Chrome", flag_is_set(), "Run scripts/install-linux.sh, then restart Chrome"),
     ];
     for (class, pid) in crate::window::browsers() {
