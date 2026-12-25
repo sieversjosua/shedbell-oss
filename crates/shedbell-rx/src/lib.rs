@@ -179,7 +179,9 @@ fn try_create(
     let local = socket.local_addr().map_err(|e| e.to_string())?;
     let waker = UdpSocket::bind((local_ip, 0)).map_err(|e| e.to_string())?;
 
-    let mut rtc = RtcConfig::new().clear_codecs().enable_h264(true).build(Instant::now());
+    // SNAP skips SCTP's own handshake, so input works two round trips sooner. Sheds answer it by
+    // themselves; one that doesn't gets the usual handshake.
+    let mut rtc = RtcConfig::new().clear_codecs().enable_h264(true).set_snap_enabled(true).build(Instant::now());
     rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
     let mut change = rtc.sdp_api();
     let mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);

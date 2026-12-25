@@ -122,6 +122,8 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
 
 - The app creates the offer: one **recvonly H.264 video** m-line and one **data channel labelled `input`**
   (reliable, ordered). Codec: H.264 packetization-mode 1 only.
+- The offer carries `a=sctp-init` (SNAP). A shed that answers with its own skips SCTP's handshake, so input
+  works two round trips sooner. Without it in the answer, both do the usual handshake.
 - On `/session`, shedbelld finds the target window, brings it to the front, starts capture and
   answers. On macOS, the encoder holds the latest surface until WebRTC can send video. The first
   frame is a keyframe even if the window stays still. A new session replaces the previous one.
