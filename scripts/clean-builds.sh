@@ -4,15 +4,16 @@
 #        scripts/clean-builds.sh --delete   remove the output marked "old"
 #
 # Every worktree builds its own `target/`, which grows to 10 GB. "Old" means nothing in it was built
-# for SHEDBELL_KEEP_HOURS (default: 24) and no program runs from it. Only directories git ignores are considered, so sources and
-# uncommitted work are safe; what is removed comes back with the next build.
+# for SHEDBELL_KEEP_HOURS (default: 24) and no program runs from it. Only directories git ignores
+# are considered, so sources and uncommitted work are safe; what is removed comes back with the next
+# build.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 KEEP_HOURS=${SHEDBELL_KEEP_HOURS:-24}
 case ${1:-} in
   "") delete=0 ;;
   --delete) delete=1 ;;
-  *) sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,9s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac
 
 running=$(ps -Ao args)
