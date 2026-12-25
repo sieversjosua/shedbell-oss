@@ -52,8 +52,6 @@ struct PairingView: View {
         }
         .padding(28)
         .frame(width: 340)
-        .onAppear { model.windowAppeared() }
-        .onDisappear { model.windowDisappeared() }
     }
 
     @ViewBuilder

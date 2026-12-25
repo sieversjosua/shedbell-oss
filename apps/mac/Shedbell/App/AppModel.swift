@@ -2,36 +2,41 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-/// Everything the menu and the setup window show, refreshed by polling the daemon.
+/// Everything the menu and the setup window show, refreshed by polling the daemon. Every published
+/// change makes SwiftUI work through the menu-bar item and both windows again, open or not, so a poll
+/// publishes only what changed. Views must not look things up themselves: they'd miss changes.
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var status: ShedStatus?
     @Published private(set) var daemonReachable = false
     @Published private(set) var pending: [LocalRequest] = []
     @Published private(set) var pairing: Pairing?
+    @Published private(set) var tailscale = TailscaleState.current(from: nil)
+    @Published private(set) var screenRecording = Permissions.screenRecording
+    @Published private(set) var accessibility = Permissions.accessibility
     @Published private(set) var agents: [AgentKind: AgentStatus] = [:]
+    @Published private(set) var t3Installed = AgentConnector.t3Installed()
     @Published private(set) var agentBusy: AgentKind?
     @Published var agentError: String?
     @Published private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
+    /// For request ages; advances only while a request waits.
     @Published private(set) var now = Date()
     /// Faster polling while a window is open so permission flips show up within a second.
-    var attentive: Bool { openWindows > 0 }
-    @Published private var openWindows = 0
-
-    func windowAppeared() { openWindows += 1 }
-    func windowDisappeared() { openWindows = max(0, openWindows - 1) }
+    var attentive: Bool { Windows.shared.isAnyOpen }
 
     let supervisor = DaemonSupervisor()
     let connector = AgentConnector()
-    private let api = LocalAPI()
+    private let api: LocalAPI
     private var poller: Task<Void, Never>?
+    /// The poller's wait until its next poll.
+    private var pause: Task<Void, Never>?
     private var checkingPermissions = false
     /// When the daemon last answered; a running daemon that stays silent gets restarted.
     private var lastAnswer = Date()
 
-    var tailscale: TailscaleState { TailscaleState.current(from: status?.tailscale) }
-    var screenRecording: Bool { status?.permissions.screenRecording ?? Permissions.screenRecording }
-    var accessibility: Bool { status?.permissions.accessibility ?? Permissions.accessibility }
+    init(api: LocalAPI = LocalAPI()) {
+        self.api = api
+    }
 
     /// Setup is complete when the Mac is reachable, allowed to capture and type, and paired.
     var isReady: Bool {
@@ -49,40 +54,57 @@ final class AppModel: ObservableObject {
             while !Task.isCancelled {
                 await self?.poll()
                 let interval: Duration = self?.attentive == true ? .seconds(1) : .seconds(2)
-                try? await Task.sleep(for: interval)
+                let pause = Task { _ = try? await Task.sleep(for: interval) }
+                self?.pause = pause
+                await pause.value
             }
         }
     }
 
+    /// A window is about to show: bring it up to date now instead of at the next idle poll.
+    func windowWillOpen() {
+        refreshAgents()
+        pause?.cancel()
+    }
+
     func stop() {
         poller?.cancel()
+        pause?.cancel()
         supervisor.stop()
     }
 
     private static let unresponsiveLimit: TimeInterval = 30
 
     func poll() async {
-        now = Date()
-        if let fresh = try? await api.status() {
-            daemonReachable = true
+        let answer = try? await api.status()
+        if let answer { update(\.status, answer) }
+        update(\.daemonReachable, answer != nil)
+        update(\.tailscale, TailscaleState.current(from: status?.tailscale))
+        update(\.screenRecording, status?.permissions.screenRecording ?? Permissions.screenRecording)
+        update(\.accessibility, status?.permissions.accessibility ?? Permissions.accessibility)
+        if let fresh = answer {
             lastAnswer = Date()
-            if fresh != status { status = fresh }
-            pending = fresh.pending == 0 ? [] : ((try? await api.pendingRequests()) ?? pending)
+            update(\.pending, fresh.pending == 0 ? [] : ((try? await api.pendingRequests()) ?? pending))
             if fresh.tailscale.ok {
-                if pairing == nil || attentive { pairing = try? await api.pairing() }
+                if pairing == nil || attentive { update(\.pairing, try? await api.pairing()) }
             } else {
-                pairing = nil
+                update(\.pairing, nil)
             }
             restartDaemonIfNewlyGranted(daemonSees: fresh.permissions)
         } else {
-            daemonReachable = false
             // Up but not answering (it once hung on a stuck `tailscale` call): start it over.
             if Date().timeIntervalSince(lastAnswer) > Self.unresponsiveLimit {
                 lastAnswer = Date()
                 supervisor.restart()
             }
         }
+        if !pending.isEmpty || !AppDelegate.machines.waiting.isEmpty { now = Date() }
         if attentive { refreshAgents() }
+    }
+
+    /// Assigning a published property announces a change even if the value is the same.
+    private func update<Value: Equatable>(_ property: ReferenceWritableKeyPath<AppModel, Value>, _ value: Value) {
+        if self[keyPath: property] != value { self[keyPath: property] = value }
     }
 
     /// A process keeps the Screen Recording and Accessibility answers it got at launch, so neither
@@ -117,7 +139,8 @@ final class AppModel: ObservableObject {
     }
 
     func refreshAgents() {
-        agents = Dictionary(uniqueKeysWithValues: AgentKind.allCases.map { ($0, connector.status(of: $0)) })
+        update(\.agents, Dictionary(uniqueKeysWithValues: AgentKind.allCases.map { ($0, connector.status(of: $0)) }))
+        update(\.t3Installed, AgentConnector.t3Installed())
     }
 
     func connect(_ kind: AgentKind) {
@@ -146,6 +169,7 @@ final class AppModel: ObservableObject {
     var stayAwakeWhileAgents: Bool { status?.stayAwake?.whileAgents ?? Flags.read("stay_awake_while_agents") }
 
     func setStayAwakeWhileAgents(_ enabled: Bool) {
+        objectWillChange.send() // Until the daemon first answers, the flag itself is shown.
         Flags.write("stay_awake_while_agents", enabled)
         Task { await poll() }
     }
