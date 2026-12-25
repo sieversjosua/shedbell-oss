@@ -14,6 +14,8 @@ const REPAIRABLE: i64 = 100;
 /// Repairs take a round trip, another 33 ms for each request that gets lost on the way, and on a full
 /// link the wait in its queue. A keyframe asked for too early only makes that queue longer.
 const REPAIR_TIME: Duration = Duration::from_secs(1);
+/// What the shed happens to repeat while it measures a new connection arrives within this.
+const REPEAT_TIME: Duration = Duration::from_millis(40);
 /// The last packets of a frame arrive well within this after the ones before them.
 const LAST_WORD: Duration = Duration::from_millis(500);
 /// A keyframe that began to arrive less than this ago is worth waiting for: on a slow link another one
@@ -84,9 +86,11 @@ impl Frames {
             starts.find_map(|(start, _)| Some((*start, self.end_of(*start)?)))
         })?;
         let frame = self.assemble(start, end);
-        self.shown = self.waiting.get(&end).map(|packet| packet.time);
+        let time = self.waiting.get(&end).map(|packet| packet.time);
         self.skip_to(end + 1);
-        if frame.is_none() {
+        if frame.is_some() {
+            self.shown = time;
+        } else {
             self.next = None;
         }
         frame
@@ -95,8 +99,14 @@ impl Frames {
     /// Whether only a new keyframe brings the picture back.
     pub fn stuck(&mut self, now: Instant) -> bool {
         let Some((last, _)) = self.waiting.last_key_value() else { return false };
+        let Some(next) = self.next else {
+            // Without the start of a keyframe nothing can be shown, and str0m neither asks for it again
+            // nor takes it late: for all it knows, the first packet it got was the first one sent.
+            let since = *self.held_since.get_or_insert(now);
+            return now.saturating_duration_since(since) >= REPEAT_TIME;
+        };
         let missing_from = |start: i64| last + 1 - start - self.waiting.range(start..).count() as i64;
-        let missing = self.next.map_or(1, missing_from);
+        let missing = missing_from(next);
         let keyframe = self.waiting.iter().rfind(|(_, packet)| begins_keyframe(packet));
         let coming = keyframe.is_some_and(|(start, packet)| {
             missing_from(*start) <= REPAIRABLE && now.saturating_duration_since(packet.arrived) < KEYFRAME_TIME
@@ -228,6 +238,35 @@ mod tests {
             assert!(!line.stuck(u64::from(n) * 10));
         }
         assert_eq!(line.arrive(5000, 510, 5, IDR, true), [5]);
+    }
+
+    #[test]
+    fn asks_soon_without_the_start_of_a_keyframe() {
+        let mut line = Line { frames: Frames::default(), start: Instant::now() };
+        assert!(!line.stuck(0), "nothing sent yet");
+        line.arrive(0, 2, 0, IDR, false);
+        assert!(!line.stuck(0) && !line.stuck(30), "it may come again by itself");
+        line.arrive(30, 1, 0, KEY, false);
+        assert!(!line.stuck(100), "and here it is");
+        assert_eq!(line.arrive(100, 3, 0, IDR, true), [0]);
+
+        let mut line = Line { frames: Frames::default(), start: Instant::now() };
+        line.arrive(0, 2, 0, IDR, true);
+        assert!(!line.stuck(0) && line.stuck(50), "lost, and nobody asks for it again");
+        line.arrive(90, 3, 90, KEY, false);
+        assert!(!line.stuck(200), "the next one is coming");
+        assert_eq!(line.arrive(200, 4, 90, IDR, true), [90]);
+    }
+
+    #[test]
+    fn starts_over_after_a_broken_frame() {
+        let mut line = line();
+        // The end of a fragment type that nobody sends.
+        assert_eq!(line.arrive(20, 3, 20, &[29, 0], true), NONE);
+        assert!(line.frames.missed(20 * 90, line.at(600)), "it never showed");
+        assert_eq!(line.arrive(30, 4, 30, DELTA, true), NONE, "nothing to build on");
+        assert!(!line.stuck(30) && line.stuck(80));
+        assert_eq!(line.arrive(100, 5, 100, KEY, true), [100]);
     }
 
     #[test]

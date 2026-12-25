@@ -20,8 +20,12 @@ const TICK_EVERY: Duration = Duration::from_millis(30);
 /// RTP times of the frames the app got.
 type Shown = Mutex<Vec<u32>>;
 
-extern "C" fn on_frame(ctx: *mut c_void, _: *const u8, _: usize, _: bool, rtp_ms: f64, _: f64) {
-    unsafe { &*ctx.cast::<Shown>() }.lock().unwrap().push((rtp_ms * 90.0).round() as u32);
+extern "C" fn on_frame(ctx: *mut c_void, data: *const u8, len: usize, _: bool, rtp_ms: f64, _: f64) {
+    let mut shown = unsafe { &*ctx.cast::<Shown>() }.lock().unwrap();
+    // A decoder can't start without the parameter sets.
+    if !shown.is_empty() || unsafe { std::slice::from_raw_parts(data, len) }.starts_with(&[0, 0, 0, 1, 0x67]) {
+        shown.push((rtp_ms * 90.0).round() as u32);
+    }
 }
 
 extern "C" fn on_state(_: *mut c_void, _: i32, _: *const c_char) {}
@@ -41,11 +45,19 @@ struct Shed {
     ticked: Instant,
     newest: u32,
     offline: bool,
+    lose_next_video: bool,
 }
 
 impl Shed {
     /// Connects a phone and shows it a first picture.
     fn start() -> Self {
+        let mut shed = Self::connect();
+        shed.change();
+        shed.until_current(Duration::from_secs(5)).expect("a first picture");
+        shed
+    }
+
+    fn connect() -> Self {
         let shown = Box::new(Shown::default());
         let (host, mut offer) = (CString::new("127.0.0.1").unwrap(), std::ptr::null_mut());
         let ctx = (&raw const *shown).cast_mut().cast();
@@ -62,13 +74,12 @@ impl Shed {
         let mut shed = Self {
             rtc, socket, client, shown, mid: None, tick: None, connected: None, keyframe: true,
             keyframes_asked: 0, sent: now, ticked: now, newest: 0, offline: false,
+            lose_next_video: false,
         };
         while shed.connected.is_none() || shed.mid.is_none() || shed.tick.is_none() {
             assert!(now.elapsed() < Duration::from_secs(10), "never connected");
             shed.step();
         }
-        shed.change();
-        shed.until_current(Duration::from_secs(5)).expect("a first picture");
         shed
     }
 
@@ -104,7 +115,10 @@ impl Shed {
         let timeout = match self.rtc.poll_output().unwrap() {
             Output::Timeout(at) => at,
             Output::Transmit(packet) => {
-                if !self.offline {
+                // RTP, not RTCP (types 200 to 207).
+                let video = packet.contents[0] >> 6 == 2 && !(200..208).contains(&packet.contents[1]);
+                let lost = video && std::mem::take(&mut self.lose_next_video);
+                if !self.offline && !lost {
                     self.socket.send_to(&packet.contents, packet.destination).unwrap();
                 }
                 return;
@@ -228,4 +242,17 @@ fn a_short_gap_is_repaired() {
     let shown = shed.shown.lock().unwrap().len();
     assert_eq!(shed.keyframes_asked, 0);
     assert!(shown >= 30, "only {shown} frames");
+}
+
+/// The very first packet names the picture's format. Nothing asks for it again: for all str0m knows,
+/// the first packet that arrived was the first one sent.
+#[test]
+fn a_lost_first_packet_hardly_delays_the_first_picture() {
+    let mut shed = Shed::connect();
+    shed.lose_next_video = true;
+    shed.change();
+    let took = shed.until_current(Duration::from_secs(5)).expect("a first picture");
+    println!("first packet lost: first picture after {took:?}");
+    assert!(took < Duration::from_millis(400), "first picture only after {took:?}");
+    assert_eq!(shed.keyframes_asked, 1);
 }
