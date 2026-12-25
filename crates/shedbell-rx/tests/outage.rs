@@ -17,6 +17,7 @@ use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig};
 const FRAME_EVERY: Duration = Duration::from_micros(16_667);
 const FRAME_BYTES: usize = 4000;
 const TICK_EVERY: Duration = Duration::from_millis(30);
+const KEYFRAME_TRAVEL: Duration = Duration::from_millis(300);
 
 /// RTP times of the frames the app got.
 type Shown = Mutex<Vec<u32>>;
@@ -51,6 +52,12 @@ struct Shed {
     travel: Duration,
     travelling: VecDeque<(Instant, Vec<u8>, SocketAddr)>,
     changes: usize,
+    /// When the first frame went out.
+    begun: Option<Instant>,
+    /// Ignores requests for a keyframe.
+    deaf: bool,
+    /// Ticks like a shed from before the ticks named the last frame.
+    old: bool,
 }
 
 impl Shed {
@@ -80,6 +87,7 @@ impl Shed {
             rtc, socket, client, shown, mid: None, tick: None, connected: None, keyframe: true,
             keyframes_asked: 0, sent: now, ticked: now, newest: 0, offline: false,
             lose_next_video: false, travel: Duration::ZERO, travelling: VecDeque::new(), changes: 0,
+            begun: None, deaf: false, old: false,
         };
         while shed.connected.is_none() || shed.mid.is_none() || shed.tick.is_none() {
             assert!(now.elapsed() < Duration::from_secs(10), "never connected");
@@ -105,6 +113,7 @@ impl Shed {
         writer.write(pt, Instant::now(), MediaTime::from_90khz(time), frame).unwrap();
         (self.sent, self.newest) = (Instant::now(), time as u32);
         self.changes += 1;
+        self.begun.get_or_insert(self.sent);
     }
 
     /// Like the daemon: ticks while no video flows, and a keyframe of the still page when asked.
@@ -112,7 +121,7 @@ impl Shed {
         if self.sent.elapsed() >= TICK_EVERY && self.ticked.elapsed() >= TICK_EVERY {
             self.ticked = Instant::now();
             if let Some(mut tick) = self.tick.and_then(|id| self.rtc.channel(id)) {
-                let _ = tick.write(true, &self.newest.to_be_bytes());
+                let _ = if self.old { tick.write(true, &[0]) } else { tick.write(true, &self.newest.to_be_bytes()) };
             }
         }
         if self.keyframe && self.newest > 0 && self.sent.elapsed() >= Duration::from_millis(80) {
@@ -138,7 +147,8 @@ impl Shed {
                     Event::Connected => self.connected = Some(Instant::now()),
                     Event::ChannelOpen(id, label) if label == "tick" => self.tick = Some(id),
                     Event::KeyframeRequest(_) => {
-                        self.keyframe = true;
+                        // The daemon takes the first keyframe for still on its way that long.
+                        self.keyframe = !self.deaf && self.begun.is_none_or(|at| at.elapsed() >= KEYFRAME_TRAVEL);
                         self.keyframes_asked += 1;
                     }
                     _ => {}
@@ -238,7 +248,7 @@ fn a_change_lost_in_an_outage_shows_on_a_still_page() {
     assert_eq!(shed.keyframes_asked, asked);
 }
 
-/// A single lost packet is repaired without a keyframe.
+/// Little enough gets lost to be repaired, without a keyframe.
 #[test]
 fn a_short_gap_is_repaired() {
     let mut shed = Shed::start();
@@ -253,7 +263,7 @@ fn a_short_gap_is_repaired() {
     assert!(shown >= 30, "only {shown} frames");
 }
 
-/// The very first packet names the picture's format. Nothing asks for it again: for all str0m knows,
+/// The very first packet names the picture's format. str0m doesn't ask for it again: for all it knows,
 /// the first packet that arrived was the first one sent.
 #[test]
 fn a_lost_first_packet_hardly_delays_the_first_picture() {
@@ -262,8 +272,39 @@ fn a_lost_first_packet_hardly_delays_the_first_picture() {
     shed.change();
     let took = shed.until_current(Duration::from_secs(5)).expect("a first picture");
     println!("first packet lost: first picture after {took:?}");
-    assert!(took < Duration::from_millis(400), "first picture only after {took:?}");
+    assert!(took < Duration::from_secs(1), "first picture only after {took:?}");
     assert_eq!(shed.keyframes_asked, 1);
+}
+
+/// Requests that bring nothing must not add up on a link that is bad already.
+#[test]
+fn asks_less_and_less_often_in_vain() {
+    let mut shed = Shed::start();
+    shed.still(Duration::from_millis(500));
+    shed.deaf = true;
+    shed.offline = true;
+    shed.change();
+    shed.still(Duration::from_millis(300));
+    shed.offline = false;
+    // At once, then after 1 and 2 more seconds.
+    shed.still(Duration::from_millis(3700));
+    assert_eq!(shed.keyframes_asked, 3);
+    shed.deaf = false;
+    // The next one, plus str0m's 2 s for a gap that is too old to be repaired.
+    shed.until_current(Duration::from_secs(8)).expect("the lost change");
+}
+
+/// Older sheds send ticks that say nothing.
+#[test]
+fn an_older_shed_is_not_asked_for_anything() {
+    let mut shed = Shed::start();
+    shed.old = true;
+    for _ in 0..3 {
+        shed.still(Duration::from_millis(600));
+        shed.change();
+        shed.until_current(Duration::from_millis(500)).expect("the change");
+    }
+    assert_eq!(shed.keyframes_asked, 0);
 }
 
 /// On a slow round trip more than 100 newer packets arrive before the repairs do. str0m only hands those

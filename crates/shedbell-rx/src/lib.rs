@@ -278,6 +278,8 @@ fn run(
     let mut buf = vec![0u8; 2000];
     let mut frames = Frames::default();
     let mut last_pli: Option<Instant> = None;
+    // Requests since the last frame shown that brought no picture.
+    let mut in_vain = 0;
     let mut channel_open = false;
     let mut tick_channel: Option<ChannelId> = None;
     let mut last_ping = Instant::now();
@@ -310,7 +312,7 @@ fn run(
             last_ping = Instant::now();
         }
         if frames.stuck(Instant::now()) {
-            ask_keyframe(&mut rtc, mid, &mut last_pli);
+            ask_keyframe(&mut rtc, mid, &mut last_pli, PLI_INTERVAL);
         }
         let timeout = match rtc.poll_output().map_err(|e| e.to_string())? {
             Output::Timeout(t) => t,
@@ -325,6 +327,9 @@ fn run(
                 match event {
                     Event::Connected => {
                         connected = true;
+                        // The shed starts with a keyframe by itself and ignores requests for a moment. One
+                        // sent now would be wasted, and hold up the next.
+                        last_pli = Some(Instant::now());
                         cb.state(SB_STATE_CONNECTED, "");
                     }
                     Event::ChannelOpen(id, _) if id == channel => {
@@ -335,8 +340,10 @@ fn run(
                     // The shed's keep-alives say which frame it sent last (older sheds just send a 0).
                     Event::ChannelData(data) if Some(data.id) == tick_channel => {
                         let newest = <[u8; 4]>::try_from(data.data.as_slice()).map(u32::from_be_bytes);
-                        if newest.is_ok_and(|newest| frames.missed(newest, Instant::now())) {
-                            ask_keyframe(&mut rtc, mid, &mut last_pli);
+                        if newest.is_ok_and(|newest| frames.missed(newest, Instant::now()))
+                            && ask_keyframe(&mut rtc, mid, &mut last_pli, patience(in_vain))
+                        {
+                            in_vain += 1;
                         }
                     }
                     // Rare notes from the shed.
@@ -359,6 +366,7 @@ fn run(
                             frames.push(packet);
                         }
                         while let Some(frame) = frames.take() {
+                            in_vain = 0;
                             (cb.on_frame)(
                                 cb.ctx,
                                 frame.data.as_ptr(),
@@ -391,7 +399,7 @@ fn run(
                 last_heard = Instant::now();
                 if quiet {
                     quiet = false;
-                    ask_keyframe(&mut rtc, mid, &mut last_pli);
+                    ask_keyframe(&mut rtc, mid, &mut last_pli, PLI_INTERVAL);
                     cb.state(SB_STATE_HEARD, "");
                 }
                 let Ok(contents) = buf[..n].try_into() else { continue };
@@ -452,16 +460,24 @@ fn video_packet(rtc: &mut Rtc, mid: Mid, raw: RawPacket) -> Option<Packet> {
     Some(Packet { seq, time: header.timestamp, last: header.marker, payload, arrived: Instant::now() })
 }
 
-/// One request per interval: the keyframe takes a while to arrive, and more requests flood a
-/// struggling link.
-fn ask_keyframe(rtc: &mut Rtc, mid: Mid, last: &mut Option<Instant>) {
-    if last.is_some_and(|at| at.elapsed() < PLI_INTERVAL) {
-        return;
+/// Asks for a keyframe unless that happened less than `interval` ago: it takes a while to arrive, and
+/// more requests flood a struggling link. Returns whether it asked.
+fn ask_keyframe(rtc: &mut Rtc, mid: Mid, last: &mut Option<Instant>, interval: Duration) -> bool {
+    if last.is_some_and(|at| at.elapsed() < interval) {
+        return false;
     }
     if let Some(stream) = rtc.direct_api().stream_rx_by_mid(mid, None) {
         stream.request_keyframe(KeyframeRequestKind::Pli);
-        *last = Some(Instant::now());
+        // Otherwise str0m keeps it until the next packet or timer.
+        let _ = rtc.handle_input(Input::Timeout(Instant::now()));
     }
+    *last = Some(Instant::now());
+    true
+}
+
+/// How long to wait before the next request after this many that brought no picture: up to 4 s.
+fn patience(in_vain: u32) -> Duration {
+    PLI_INTERVAL * (1 << in_vain.min(3))
 }
 
 fn mark_interactive_video(socket: &UdpSocket) {
