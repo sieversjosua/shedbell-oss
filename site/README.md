@@ -39,6 +39,7 @@ Screenshots for review (desktop and iPhone widths, light and dark) plus a consol
 ```sh
 npm run dev -- --port 8788 &
 python3 -I scripts/shots.py            # writes design/site-screens/*.png; needs `pip install playwright` + chromium
+python3 -I scripts/landing-posters-check.py  # each visitor fetches only their own two posters; needs webkit too
 python3 -I scripts/og.py               # re-renders public/assets/img/og.png after copy changes
 ```
 

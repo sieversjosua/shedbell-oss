@@ -16,7 +16,7 @@
   <meta property="og:image" content="https://shedbell.com/assets/img/og.png">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
-  <link rel="stylesheet" href="/assets/site.css?v=5">
+  <link rel="stylesheet" href="/assets/site.css?v=6">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -58,8 +58,20 @@
            the iPhone, the window driven from the phone. Rendered with Remotion (site/hero-video);
            home.js picks the variant for the viewport and colour scheme and honours reduced motion. -->
       <div class="reel">
+        <!-- The loop's first picture, under the video: the browser fetches only the variant it needs, and
+             without script it stays. home.js sets the same file as the poster, so keep names, breakpoint
+             and ?v= the same there. -->
+        <picture>
+          <source media="(prefers-reduced-motion: reduce) and (max-width: 700px) and (prefers-color-scheme: dark)" srcset="/media/hero-mobile-dark-still.webp?v=4">
+          <source media="(prefers-reduced-motion: reduce) and (max-width: 700px)" srcset="/media/hero-mobile-light-still.webp?v=4">
+          <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="/media/hero-desktop-dark-still.webp?v=4">
+          <source media="(prefers-reduced-motion: reduce)" srcset="/media/hero-desktop-light-still.webp?v=4">
+          <source media="(max-width: 700px) and (prefers-color-scheme: dark)" srcset="/media/hero-mobile-dark.webp?v=4">
+          <source media="(max-width: 700px)" srcset="/media/hero-mobile-light.webp?v=4">
+          <source media="(prefers-color-scheme: dark)" srcset="/media/hero-desktop-dark.webp?v=4">
+          <img src="/media/hero-desktop-light.webp?v=4" alt="">
+        </picture>
         <video id="v" data-loop="hero" muted autoplay loop playsinline preload="auto" disablepictureinpicture
-               poster="/media/hero-desktop-light.webp?v=4"
                aria-label="A sign-in page open in Chrome on your Mac; in the terminal, Claude is waiting for you. Your iPhone gets a push: an agent needs you. One tap opens the same window in Shedbell. You move the pointer and click Sign in, then Authorize; the Mac cursor and the Mac window follow at the same moment. You tap Done, and the agent continues."></video>
       </div>
     </section>
@@ -99,8 +111,17 @@
         <!-- Same stage as the hero, second story (site/hero-video, CodeDesktop/CodeMobile). home.js
              loads it only when it comes near the viewport and plays it only while it's visible. -->
         <div class="reel">
+          <picture>
+            <source media="(prefers-reduced-motion: reduce) and (max-width: 700px) and (prefers-color-scheme: dark)" srcset="/media/code-mobile-dark-still.webp?v=4">
+            <source media="(prefers-reduced-motion: reduce) and (max-width: 700px)" srcset="/media/code-mobile-light-still.webp?v=4">
+            <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="/media/code-desktop-dark-still.webp?v=4">
+            <source media="(prefers-reduced-motion: reduce)" srcset="/media/code-desktop-light-still.webp?v=4">
+            <source media="(max-width: 700px) and (prefers-color-scheme: dark)" srcset="/media/code-mobile-dark.webp?v=4">
+            <source media="(max-width: 700px)" srcset="/media/code-mobile-light.webp?v=4">
+            <source media="(prefers-color-scheme: dark)" srcset="/media/code-desktop-dark.webp?v=4">
+            <img src="/media/code-desktop-light.webp?v=4" alt="" loading="lazy">
+          </picture>
           <video id="v-code" data-loop="code" muted loop playsinline preload="none" disablepictureinpicture
-                 poster="/media/code-desktop-light.webp?v=4"
                  aria-label="Codex is waiting for a one-time code in the terminal. Your iPhone gets a push and opens the Nimbus device login that's open in Chrome on the Mac. You click Allow, then Copy code; the Mac shows Copied. On the phone you tap Use copied text, and the code K7QM-4TXD fills the answer. You tap Done, and the terminal prints: got K7QM-4TXD, signed in to Nimbus."></video>
         </div>
       </div>
