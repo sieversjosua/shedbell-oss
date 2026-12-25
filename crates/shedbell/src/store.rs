@@ -26,6 +26,11 @@ const SEEN_JOURNAL_MS: u64 = 60_000;
 const TAKE_BACK_WITHIN_MS: u64 = 24 * 60 * 60 * 1000;
 const TAKE_BACK_AT_ONCE: usize = 20;
 
+/// How many open requests may ring late, after a push that was not sent. The relay takes 20 pushes per
+/// phone in 10 minutes, and those are for new requests: one ring already brings the human to the inbox
+/// with all of them.
+const RING_LATE: usize = 3;
+
 /// What `Store::update` changed: nothing, something minor (memory only), or something to journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -56,6 +61,17 @@ pub fn mark_seen(request: &mut Request, now: u64) -> Change {
     let journal = request.seen_at.is_none_or(|t| now.saturating_sub(t) >= SEEN_JOURNAL_MS);
     request.seen_at = Some(now);
     if journal { Change::Journal } else { Change::Quiet }
+}
+
+/// An app fetched this one request: the human opened it.
+pub fn mark_opened(request: &mut Request, now: u64) -> Change {
+    request.opened = true;
+    mark_seen(request, now)
+}
+
+/// Nobody has to be called for it any more: it is closed, or somebody is on it.
+pub fn settled(request: &Request) -> bool {
+    request.status != Status::Pending || request.opened || request.session_at.is_some()
 }
 
 /// A phone started a live session on the request.
@@ -173,6 +189,7 @@ impl Store {
             expires_in_s: input.expires_in_s.map(|s| s.clamp(*LIFETIME_S.start(), *LIFETIME_S.end())),
             waited_at: None,
             expired: false,
+            opened: false,
             taken_back: false,
         };
         let (tx, _) = watch::channel(request.clone());
@@ -197,6 +214,16 @@ impl Store {
             ).await;
         }
         *rx.borrow()
+    }
+
+    /// Whether a push that was not sent may still ring for this request.
+    pub fn may_ring_late(&self, id: &str, now: u64) -> bool {
+        let Some(request) = self.get(id) else { return false };
+        let newer = |r: &Request| r.status == Status::Pending && (r.created_at, &r.id) > (request.created_at, &request.id);
+        // Its time may have run out while the machine slept, before `expire_overdue` got to it.
+        !settled(&request)
+            && now < request.expires_at()
+            && self.lock().values().filter(|tx| newer(&tx.borrow())).count() < RING_LATE
     }
 
     /// Newest first.
@@ -429,6 +456,16 @@ mod tests {
         // Another phone's retry was under way when the first take-back went out.
         pushed(&second);
         assert_eq!(store.take_back(now_ms()).len(), 2);
+    }
+
+    #[test]
+    fn only_the_newest_open_requests_ring_late() {
+        let store = Store::default();
+        let ids: Vec<String> = (0..25).map(|_| store.create(input(), Kind::Agent).id).collect();
+        let late = || ids.iter().filter(|id| store.may_ring_late(id, now_ms())).cloned().collect::<Vec<_>>();
+        assert_eq!(late(), ids[22..]);
+        store.close(&ids[23], Status::Resolved, None, None);
+        assert_eq!(late(), [ids[21].clone(), ids[22].clone(), ids[24].clone()], "closed ones make room");
     }
 
     fn input() -> CreateRequest {

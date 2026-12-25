@@ -9,9 +9,12 @@
 //! - **off**: `{"relay": ""}`. The app's inbox polling still works without pushes.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime};
 
+use axum::body::Bytes;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -26,10 +29,9 @@ pub const DEFAULT_RELAY: &str = "https://push.shedbell.com";
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Shorter, so that a network that swallows everything shows while nothing has been sent yet.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Long enough for the phones of one request to share a connection. A connection that sat idle may
-/// have died unnoticed (sleep, another Wi-Fi), and a push written into it is lost without a trace.
-const REUSE_WITHIN: Duration = Duration::from_secs(5);
-/// The pauses before a push that did not go out is sent again.
+/// The clocks of a machine that stayed awake don't drift apart by this much between two pushes.
+const SLEPT: Duration = Duration::from_secs(5);
+/// The pauses before a push that was not sent is tried again.
 const RETRY_AFTER: [Duration; 5] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -37,8 +39,6 @@ const RETRY_AFTER: [Duration; 5] = [
     Duration::from_secs(8),
     Duration::from_secs(15),
 ];
-/// Whoever asks for more patience than this (`Retry-After`) isn't asked again.
-const LONGEST_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize)]
 struct ApnsConfig {
@@ -61,14 +61,14 @@ enum Mode {
 
 pub struct Push {
     mode: Mode,
-    client: reqwest::Client,
+    connections: Connections,
     devices: Mutex<Vec<Device>>,
     devices_path: PathBuf,
     pub(crate) retry_after: [Duration; 5],
 }
 
-/// A phone whose push did not go out, and how long to wait at least before the next attempt.
-pub type Missed = (Device, Duration);
+/// Whether a retried push should still ring. Asked at the last moment, from the connection's task.
+pub type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Serialize)]
 struct Claims {
@@ -81,11 +81,10 @@ enum Delivery {
     Sent,
     /// The token is gone for good (APNs 410, or the relay's 410): forget the device.
     Gone,
-    /// Why, in a few words an agent can repeat to the human. Not worth another attempt, or it may
-    /// have gone out after all: ringing twice is worse.
+    /// Why, in a few words an agent can repeat to the human.
     Failed(String),
-    /// Why, as above. It did not go out, but may after a pause of at least this long.
-    NotYet(String, Duration),
+    /// Why, as above. There was no connection, so neither the relay nor a phone knows of this push.
+    NotSent(String),
 }
 
 /// What a push says. Neither carries request details (see protocol.md).
@@ -93,6 +92,8 @@ enum Delivery {
 enum Message<'a> {
     /// An agent needs the human for this request.
     Call(&'a str),
+    /// The same, after a push that was not sent.
+    CallAgain(&'a str, &'a Wanted),
     /// These requests are closed: their notifications go away.
     TakeBack(&'a [String]),
 }
@@ -100,7 +101,7 @@ enum Message<'a> {
 impl std::fmt::Display for Message<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Call(id) => write!(f, "{id}"),
+            Self::Call(id) | Self::CallAgain(id, _) => write!(f, "{id}"),
             Self::TakeBack(ids) => write!(f, "take-back of {}", ids.join(", ")),
         }
     }
@@ -113,7 +114,7 @@ impl Push {
 
     pub(crate) fn load_from(dir: &Path) -> Self {
         let mode = mode_from(dir);
-        let client = client(matches!(mode, Mode::Direct { .. }), CONNECT_TIMEOUT, TIMEOUT);
+        let connections = Connections::new(matches!(mode, Mode::Direct { .. }));
         match &mode {
             Mode::Direct { config, .. } => println!("[push] direct to APNs (key {})", config.key_id),
             Mode::Relay { url } => println!("[push] via relay {url}"),
@@ -130,7 +131,7 @@ impl Push {
                 }
             })
             .unwrap_or_default();
-        Self { mode, client, devices: Mutex::new(devices), devices_path, retry_after: RETRY_AFTER }
+        Self { mode, connections, devices: Mutex::new(devices), devices_path, retry_after: RETRY_AFTER }
     }
 
     /// `("relay" | "direct" | "off", registered devices)` for `/v1/status`.
@@ -173,17 +174,19 @@ impl Push {
 
     /// Alerts every registered phone. The payload carries no request details (see protocol.md).
     /// `Ok` if at least one phone's push went out, else why none did (for `Request.push_error`),
-    /// and the phones to try `again`.
-    pub async fn notify(&self, request: &Request) -> (Result<(), String>, Vec<Missed>) {
+    /// and the phones to try `again`: those whose push was not sent.
+    pub async fn notify(&self, request: &Request) -> (Result<(), String>, Vec<Device>) {
         let mut missed = Vec::new();
         let devices = self.lock().clone();
         (self.send(devices, Message::Call(&request.id), &mut missed).await, missed)
     }
 
-    /// Alerts one phone that `notify` missed.
-    pub async fn again(&self, request: &Request, phone: Device) -> (Result<(), String>, Option<Missed>) {
+    /// Alerts a phone that `notify` missed, unless that isn't `wanted` any more by the time the
+    /// connection stands. Also says whether it was missed again.
+    pub async fn again(&self, request: &Request, phone: Device, wanted: &Wanted) -> (Result<(), String>, bool) {
         let mut missed = Vec::new();
-        (self.send(vec![phone], Message::Call(&request.id), &mut missed).await, missed.pop())
+        let outcome = self.send(vec![phone], Message::CallAgain(&request.id, wanted), &mut missed).await;
+        (outcome, !missed.is_empty())
     }
 
     /// Has every phone remove its notifications for these requests, without a sound.
@@ -192,7 +195,7 @@ impl Push {
         self.send(devices, Message::TakeBack(requests), &mut Vec::new()).await
     }
 
-    async fn send(&self, devices: Vec<Device>, message: Message<'_>, missed: &mut Vec<Missed>) -> Result<(), String> {
+    async fn send(&self, devices: Vec<Device>, message: Message<'_>, missed: &mut Vec<Device>) -> Result<(), String> {
         if matches!(self.mode, Mode::Off) {
             return Err("pushes are turned off on this machine".into());
         }
@@ -227,9 +230,9 @@ impl Push {
                     gone.push(device);
                 }
                 Delivery::Failed(why) => failure = Some(why),
-                Delivery::NotYet(why, after) => {
+                Delivery::NotSent(why) => {
                     failure = Some(why);
-                    missed.push((device, after));
+                    missed.push(device);
                 }
             }
         }
@@ -248,15 +251,11 @@ impl Push {
 
     async fn via_relay(&self, relay: &str, handle: &str, message: Message<'_>) -> Delivery {
         let (path, body) = match message {
-            Message::Call(id) => ("push", json!({"push_handle": handle, "request_id": id})),
+            Message::Call(id) | Message::CallAgain(id, _) => ("push", json!({"push_handle": handle, "request_id": id})),
             Message::TakeBack(ids) => ("take-back", json!({"push_handle": handle, "request_ids": ids})),
         };
-        let sent = self
-            .client
-            .post(format!("{}/v1/{path}", relay.trim_end_matches('/')))
-            .json(&body)
-            .send()
-            .await;
+        let post = self.connections.client().post(format!("{}/v1/{path}", relay.trim_end_matches('/')));
+        let sent = with_body(post, &body, message).send().await;
         match sent {
             Ok(r) if r.status().is_success() => {
                 println!("[push] sent {message} via relay to …{}", tail(handle));
@@ -264,20 +263,19 @@ impl Push {
             }
             Ok(r) if r.status() == StatusCode::GONE => Delivery::Gone,
             Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS => {
-                let retry = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).unwrap_or("?");
+                let retry = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).unwrap_or("?").to_string();
                 println!("[push] relay rate limit for …{} (retry after {retry} s)", tail(handle));
-                turned_down(&r, "the push relay's rate limit was hit".into())
+                Delivery::Failed("the push relay's rate limit was hit".into())
             }
             Ok(r) => {
                 let status = r.status();
-                let delivery = turned_down(&r, format!("the push relay answered {status}"));
                 let body = r.text().await.unwrap_or_default();
                 println!("[push] relay {status} for …{}: {}", tail(handle), body.chars().take(200).collect::<String>());
-                delivery
+                Delivery::Failed(format!("the push relay answered {status}"))
             }
             Err(e) => {
                 println!("[push] relay unreachable: {e}");
-                no_answer(&e, "the push relay is unreachable from this machine".into())
+                Delivery::without_answer(&e, "the push relay is unreachable from this machine".into())
             }
         }
     }
@@ -286,7 +284,7 @@ impl Push {
         let Mode::Direct { config, .. } = &self.mode else { return Delivery::Failed("not in direct mode".into()) };
         let Some(token) = self.provider_token() else { return Delivery::Failed("signing the APNs token failed".into()) };
         let (kind, priority, payload) = match message {
-            Message::Call(id) => ("alert", "10", json!({
+            Message::Call(id) | Message::CallAgain(id, _) => ("alert", "10", json!({
                 "aps": {
                     "alert": {"title": "Shedbell", "body": "An agent needs you"},
                     "sound": "default",
@@ -304,17 +302,16 @@ impl Push {
             ApnsEnvironment::Development => "api.sandbox.push.apple.com",
             ApnsEnvironment::Production => "api.push.apple.com",
         };
-        let sent = self
-            .client
+        let post = self
+            .connections
+            .client()
             .post(format!("https://{host}/3/device/{device}"))
             .bearer_auth(&token)
             .header("apns-topic", &config.topic)
             .header("apns-push-type", kind)
             .header("apns-priority", priority)
-            .header("apns-expiration", (now_ms() / 1000 + 600).to_string())
-            .json(&payload)
-            .send()
-            .await;
+            .header("apns-expiration", (now_ms() / 1000 + 600).to_string());
+        let sent = with_body(post, &payload, message).send().await;
         match sent {
             Ok(r) if r.status().is_success() => {
                 println!("[push] sent {message} to …{}", tail(device));
@@ -322,13 +319,12 @@ impl Push {
             }
             Ok(r) => {
                 let status = r.status();
-                let delivery = turned_down(&r, format!("APNs answered {status}"));
                 println!("[push] APNs {status} for …{}: {}", tail(device), r.text().await.unwrap_or_default());
-                if status == StatusCode::GONE { Delivery::Gone } else { delivery }
+                if status == StatusCode::GONE { Delivery::Gone } else { Delivery::Failed(format!("APNs answered {status}")) }
             }
             Err(e) => {
                 println!("[push] send failed: {e}");
-                no_answer(&e, "APNs is unreachable from this machine".into())
+                Delivery::without_answer(&e, "APNs is unreachable from this machine".into())
             }
         }
     }
@@ -365,32 +361,97 @@ impl Push {
         }
     }
 
+    /// For relays with a certificate made by the test.
+    #[cfg(test)]
+    pub(crate) fn trust_any_certificate(&self) {
+        let client = builder(false, CONNECT_TIMEOUT, TIMEOUT).tls_danger_accept_invalid_certs(true).build().unwrap();
+        self.connections.latest.lock().unwrap().0 = client;
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Device>> {
         self.devices.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
-fn client(direct: bool, connect: Duration, whole: Duration) -> reqwest::Client {
-    let builder = reqwest::Client::builder().connect_timeout(connect).timeout(whole).pool_idle_timeout(REUSE_WITHIN);
-    // APNs speaks HTTP/2 only.
-    if direct { builder.http2_prior_knowledge() } else { builder }.build().unwrap_or_default()
+/// The HTTP client, replaced after the machine slept. reqwest reuses connections for 90 s, but its
+/// clock stands still during sleep: it would write a push into one that died hours ago, and lose it.
+struct Connections {
+    direct: bool,
+    /// And when it was last used, on the clock that stops during sleep and on the one that doesn't.
+    latest: Mutex<(reqwest::Client, Instant, SystemTime)>,
 }
 
-/// The answer was neither success nor "gone". The relay and APNs give these four only for a push
-/// they didn't deliver; a gateway's timeout (504) says nothing about that.
-fn turned_down(answer: &reqwest::Response, why: String) -> Delivery {
-    let after = answer.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
-    let after = Duration::from_secs(after.unwrap_or(0));
-    match answer.status().as_u16() {
-        429 | 500 | 502 | 503 if after <= LONGEST_RETRY_AFTER => Delivery::NotYet(why, after),
-        _ => Delivery::Failed(why),
+impl Connections {
+    fn new(direct: bool) -> Self {
+        let client = builder(direct, CONNECT_TIMEOUT, TIMEOUT).build().unwrap_or_default();
+        Self { direct, latest: Mutex::new((client, Instant::now(), SystemTime::now())) }
+    }
+
+    fn client(&self) -> reqwest::Client {
+        let mut latest = self.latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if latest.2.elapsed().unwrap_or_default() > latest.1.elapsed() + SLEPT {
+            println!("[push] this machine slept: connecting anew");
+            latest.0 = builder(self.direct, CONNECT_TIMEOUT, TIMEOUT).build().unwrap_or_default();
+        }
+        (latest.1, latest.2) = (Instant::now(), SystemTime::now());
+        latest.0.clone()
     }
 }
 
-/// Without a connection (no network, DNS, TCP or TLS) the push never left. Later errors, a timeout
-/// above all, leave that open.
-fn no_answer(error: &reqwest::Error, why: String) -> Delivery {
-    if error.is_connect() { Delivery::NotYet(why, Duration::ZERO) } else { Delivery::Failed(why) }
+fn builder(direct: bool, connect: Duration, whole: Duration) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder().connect_timeout(connect).timeout(whole);
+    // APNs speaks HTTP/2 only.
+    if direct { builder.http2_prior_knowledge() } else { builder }
+}
+
+impl Delivery {
+    /// Without a connection (no network, DNS, TCP or TLS) the push was not sent. Later errors, a
+    /// timeout above all, leave open whether it rang, and ringing twice is worse than not at all.
+    fn without_answer(error: &reqwest::Error, why: String) -> Self {
+        if error.is_connect() { Self::NotSent(why) } else { Self::Failed(why) }
+    }
+}
+
+fn with_body(post: reqwest::RequestBuilder, body: &serde_json::Value, message: Message<'_>) -> reqwest::RequestBuilder {
+    let Message::CallAgain(_, wanted) = message else { return post.json(body) };
+    let body = LastMoment { body: Some(body.to_string().into()), wanted: wanted.clone() };
+    post.header(reqwest::header::CONTENT_TYPE, "application/json").body(reqwest::Body::wrap(body))
+}
+
+/// A body that is handed over once the connection stands, and only if the push is still wanted.
+/// Otherwise the request breaks off without it, and nobody can act on that.
+struct LastMoment {
+    body: Option<Bytes>,
+    wanted: Wanted,
+}
+
+#[derive(Debug)]
+struct NotWanted;
+
+impl std::fmt::Display for NotWanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nobody needs to come any more")
+    }
+}
+
+impl std::error::Error for NotWanted {}
+
+impl http_body::Body for LastMoment {
+    type Data = Bytes;
+    type Error = NotWanted;
+
+    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Bytes>, NotWanted>>> {
+        let body = self.body.take();
+        Poll::Ready(body.map(|body| if (self.wanted)() { Ok(http_body::Frame::data(body)) } else { Err(NotWanted) }))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_none()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.body.as_ref().map_or(0, |b| b.len() as u64))
+    }
 }
 
 fn mode_from(dir: &Path) -> Mode {
@@ -448,7 +509,6 @@ fn tail(token: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
-    use std::sync::Arc;
 
     use axum::Json;
     use axum::extract::State;
@@ -496,6 +556,7 @@ mod tests {
             expires_in_s: None,
             waited_at: None,
             expired: false,
+            opened: false,
             taken_back: false,
         }
     }
@@ -631,44 +692,65 @@ mod tests {
         assert_eq!(push.mode().1, 1, "the phone stays registered");
     }
 
-    /// What a relay's behavior means for the ring: whether, and after what pause, to try again.
-    async fn missed(answer: axum::Router, patience: Duration) -> Option<Duration> {
-        let addr = serve(answer).await;
+    /// Whether the phone is to be tried again after this relay's answer.
+    async fn missed(relay: axum::Router) -> bool {
+        let addr = serve(relay).await;
         let dir = temp_dir("missed");
         std::fs::write(dir.join("push.json"), format!(r#"{{"relay": "http://{addr}"}}"#)).unwrap();
-        let mut push = Push::load_from(&dir);
-        push.client = client(false, patience, patience);
+        let push = Push::load_from(&dir);
+        push.connections.latest.lock().unwrap().0 =
+            builder(false, TIMEOUT, Duration::from_millis(500)).build().unwrap();
         push.register(device("iPhone", Some("handle"), None));
         let (outcome, missed) = push.notify(&request("r_1")).await;
         assert!(outcome.is_err(), "the agent hears about it at once");
-        missed.first().map(|(_, after)| *after)
+        !missed.is_empty()
     }
 
+    /// The relay counts every push that reaches it, and says 502 also when Apple may have taken it.
     #[tokio::test]
-    async fn only_a_push_that_did_not_go_out_is_tried_again() {
-        let answers = |status: u16, retry_after: &'static str| {
-            let answer = (HttpStatus::from_u16(status).unwrap(), [("retry-after", retry_after)]);
-            missed(axum::Router::new().route("/v1/push", post(move || async move { answer })), TIMEOUT)
-        };
-        for status in [429, 500, 502, 503] {
-            assert_eq!(answers(status, "").await, Some(Duration::ZERO), "{status}");
-        }
-        assert_eq!(answers(429, "60").await, Some(Duration::from_secs(60)), "as long as the relay asks for");
-        assert_eq!(answers(429, "61").await, None, "too long");
-        for status in [400, 403, 404, 410, 504] {
-            assert_eq!(answers(status, "").await, None, "{status}");
+    async fn a_push_that_reached_the_relay_is_never_repeated() {
+        for status in [400, 403, 404, 410, 429, 500, 502, 503, 504] {
+            let answer = HttpStatus::from_u16(status).unwrap();
+            assert!(!missed(axum::Router::new().route("/v1/push", post(move || async move { answer }))).await, "{status}");
         }
         let silent = axum::Router::new().route("/v1/push", post(std::future::pending::<HttpStatus>));
-        assert_eq!(missed(silent, Duration::from_millis(200)).await, None, "sent but unanswered: it may ring");
+        assert!(!missed(silent).await, "sent but unanswered: it may ring");
     }
 
     #[tokio::test]
     async fn a_silent_apns_does_not_hold_a_push_forever() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let push = client(true, Duration::from_millis(200), Duration::from_millis(200)).post(url).send();
-        let outcome = tokio::time::timeout(Duration::from_secs(5), push).await.expect("gives up by itself");
+        let client = builder(true, Duration::from_millis(200), Duration::from_millis(200)).build().unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), client.post(url).send()).await.expect("gives up by itself");
         assert!(outcome.unwrap_err().is_timeout());
+    }
+
+    #[tokio::test]
+    async fn pushes_share_a_connection_until_the_machine_sleeps() {
+        // Answers with the client's port, which tells connections apart.
+        let ports: Arc<Mutex<Vec<u16>>> = Arc::default();
+        let log = ports.clone();
+        let app = axum::Router::new().route("/v1/push", post(move |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>| {
+            log.lock().unwrap().push(peer.port());
+            async { HttpStatus::NO_CONTENT }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
+        let dir = temp_dir("sleep");
+        std::fs::write(dir.join("push.json"), format!(r#"{{"relay": "http://{addr}"}}"#)).unwrap();
+        let push = Push::load_from(&dir);
+        push.register(device("iPhone", Some("handle"), None));
+
+        push.notify(&request("r_1")).await.0.unwrap();
+        push.notify(&request("r_2")).await.0.unwrap();
+        // An hour went by of which the clock behind `Instant` knows nothing.
+        push.connections.latest.lock().unwrap().2 -= Duration::from_secs(3600);
+        push.notify(&request("r_3")).await.0.unwrap();
+        let ports = ports.lock().unwrap().clone();
+        assert_eq!(ports[0], ports[1], "awake: no new handshake");
+        assert_ne!(ports[1], ports[2], "after sleep: not into a connection that may be dead");
     }
 
     /// End to end against a running relay (`wrangler dev`) whose APNs endpoint points at a mock

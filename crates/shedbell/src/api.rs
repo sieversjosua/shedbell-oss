@@ -17,7 +17,7 @@ use str0m::change::{SdpAnswer, SdpOffer};
 
 use crate::lan::{Conn, Lan, LanEnrollment, LanInfo, Via};
 use crate::protocol::{CreateRequest, Device, Finish, Kind, RemoteStart, Request, Status, TargetChoice, now_ms};
-use crate::push::Push;
+use crate::push::{Push, Wanted};
 use crate::session::Sessions;
 use crate::status::PhoneContact;
 use crate::store::{self, Store};
@@ -247,38 +247,45 @@ async fn create(State(app): Shared, Json(input): Json<CreateRequest>) -> Json<Re
     Json(request)
 }
 
-/// Rings every phone for this request. One whose push did not go out is tried again on its own: a
-/// machine that just woke up or changes networks is offline for a few seconds.
+/// Rings every phone for this request. A push that was not sent is tried again: a machine that just
+/// woke up or changes networks is offline for a few seconds.
 async fn ring(app: Arc<App>, request: Request) {
     let (outcome, missed) = app.push.notify(&request).await;
     if let Err(e) = &outcome {
         println!("[push] {}: nobody notified: {e}", request.id);
     }
     app.store.update(&request.id, |r| store::mark_pushed(r, &outcome, now_ms()));
-    for (phone, after) in missed {
-        tokio::spawn(ring_again(app.clone(), request.clone(), phone, after));
+    for phone in missed {
+        tokio::spawn(ring_late(app.clone(), request.clone(), phone));
     }
 }
 
-/// Until the push goes out, the attempts are used up, or nobody needs to come any more.
-async fn ring_again(app: Arc<App>, request: Request, mut phone: Device, mut after: Duration) {
+/// Until the push is sent, the attempts are used up, or nobody has to be called any more.
+async fn ring_late(app: Arc<App>, request: Request, phone: Device) {
     let Some(mut current) = app.store.subscribe(&request.id) else { return };
-    let settled = |r: &Request| r.status != Status::Pending || r.session_at.is_some();
+    let wanted: Wanted = {
+        let (app, id) = (app.clone(), request.id.clone());
+        Arc::new(move || app.store.may_ring_late(&id, now_ms()))
+    };
     for pause in app.push.retry_after {
-        let _ = tokio::time::timeout(pause.max(after), current.wait_for(settled)).await;
-        // The machine may have slept through the pause: don't count on `sweep_expired` being first.
-        let over = |r: &Request| settled(r) || now_ms() >= r.expires_at();
-        if over(&current.borrow()) {
+        if tokio::time::timeout(pause, current.wait_for(store::settled)).await.is_ok() {
             return;
         }
-        let (outcome, missed) = app.push.again(&request, phone).await;
+        if !wanted() {
+            continue;
+        }
+        let (outcome, missed) = app.push.again(&request, phone.clone(), &wanted).await;
+        if outcome.is_err() && !wanted() {
+            continue; // broken off
+        }
         app.store.update(&request.id, |r| match &outcome {
             // Another phone rang, or nothing new.
             Err(e) if r.pushed_at.is_some() || r.push_error.as_ref() == Some(e) => store::Change::None,
             _ => store::mark_pushed(r, &outcome, now_ms()),
         });
-        let Some(next) = missed else { return };
-        (phone, after) = next;
+        if !missed {
+            return;
+        }
     }
 }
 
@@ -453,7 +460,7 @@ async fn phone_list(State(app): Shared, Query(q): Query<ListQuery>) -> impl Into
 }
 
 async fn fetch(State(app): Shared, Path(id): Path<String>) -> ApiResult<Request> {
-    app.store.update(&id, |r| store::mark_seen(r, now_ms())).map(Json).ok_or(not_found())
+    app.store.update(&id, |r| store::mark_opened(r, now_ms())).map(Json).ok_or(not_found())
 }
 
 #[derive(Deserialize)]
@@ -673,6 +680,7 @@ async fn approval(State(app): Shared, Path(id): Path<String>) -> Response {
     let Some(payload) = app.store.get(&id).and_then(|r| r.approval) else {
         return StatusCode::GONE.into_response();
     };
+    app.store.update(&id, |r| store::mark_opened(r, now_ms()));
     ([("cache-control", "no-store")], Json(payload.as_ref())).into_response()
 }
 
@@ -849,30 +857,30 @@ mod lan_tests {
     }
 }
 
-/// Ringing against a fake relay that is down or refuses at first, with pauses of milliseconds.
+/// Ringing against fake relays, with pauses of milliseconds.
 #[cfg(test)]
 mod ring_tests {
     use std::net::SocketAddr;
 
+    use tokio::sync::{Semaphore, mpsc};
+
     use super::*;
 
-    /// The phones whose pushes arrived.
+    /// The pushes that arrived, as "request phone".
     type Seen = Arc<Mutex<Vec<String>>>;
 
-    /// Refuses each phone's first pushes as often as `refusals` says for its handle.
-    async fn relay(addr: SocketAddr, refusals: &[(&str, usize)]) -> Seen {
-        let seen = Seen::default();
-        let left: HashMap<String, usize> = refusals.iter().map(|(h, n)| (h.to_string(), *n)).collect();
-        let (log, left) = (seen.clone(), Arc::new(Mutex::new(left)));
-        let answer = move |Json(body): Json<serde_json::Value>| {
-            let handle = body["push_handle"].as_str().unwrap().to_string();
-            let mut left = left.lock().unwrap();
-            let refuse = left.get(&handle).is_some_and(|n| *n > 0);
-            left.entry(handle.clone()).and_modify(|n| *n = n.saturating_sub(1));
-            log.lock().unwrap().push(handle);
-            async move { if refuse { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::NO_CONTENT } }
-        };
+    async fn relay(addr: SocketAddr) -> Seen {
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        serve(listener)
+    }
+
+    fn serve(listener: impl axum::serve::Listener<Addr = SocketAddr>) -> Seen {
+        let seen = Seen::default();
+        let log = seen.clone();
+        let answer = move |Json(body): Json<serde_json::Value>| {
+            log.lock().unwrap().push(format!("{} {}", body["request_id"].as_str().unwrap(), body["push_handle"].as_str().unwrap()));
+            async { StatusCode::NO_CONTENT }
+        };
         tokio::spawn(async move { axum::serve(listener, Router::new().route("/v1/push", post(answer))).await.unwrap() });
         seen
     }
@@ -882,15 +890,15 @@ mod ring_tests {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
     }
 
-    fn app(name: &str, relay: SocketAddr, phones: &[&str], pauses_ms: [u64; 5]) -> Arc<App> {
+    fn app(name: &str, relay: &str, phones: &[&str], pauses_ms: [u64; 5]) -> Arc<App> {
         let home = std::env::temp_dir().join(format!("shedbell-ring-{name}-{}-{}", std::process::id(), now_ms()));
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("push.json"), format!(r#"{{"relay": "http://{relay}"}}"#)).unwrap();
+        std::fs::write(home.join("push.json"), serde_json::json!({ "relay": relay }).to_string()).unwrap();
         let mut push = Push::load_from(&home);
         push.retry_after = pauses_ms.map(Duration::from_millis);
-        for phone in phones {
-            let device = serde_json::json!({"push_handle": phone, "environment": "production", "name": phone});
-            push.register(serde_json::from_value(device).unwrap());
+        push.trust_any_certificate();
+        for name in phones {
+            push.register(phone(name));
         }
         Arc::new(App {
             store: Store::default(),
@@ -903,6 +911,10 @@ mod ring_tests {
         })
     }
 
+    fn phone(name: &str) -> Device {
+        serde_json::from_value(serde_json::json!({"push_handle": name, "environment": "production", "name": name})).unwrap()
+    }
+
     fn request(app: &App) -> Request {
         app.store.create(serde_json::from_value(serde_json::json!({"reason": "Sign in"})).unwrap(), Kind::Agent)
     }
@@ -913,10 +925,7 @@ mod ring_tests {
         reached.expect("in time").unwrap().clone()
     }
 
-    /// Longer than the pauses in these tests: a push too many would have come.
-    const QUIET: Duration = Duration::from_millis(300);
-
-    /// The phones of all pushes, sorted, once there were `n` and then nothing more for a while.
+    /// All pushes, sorted, once there were `n` and then nothing more for longer than the tests' pauses.
     async fn pushes(seen: &Seen, n: usize) -> Vec<String> {
         for _ in 0..1000 {
             if seen.lock().unwrap().len() >= n {
@@ -924,65 +933,193 @@ mod ring_tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(QUIET).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let mut all = seen.lock().unwrap().clone();
         all.sort();
         all
     }
 
     #[tokio::test]
-    async fn a_relay_that_comes_back_still_rings_once() {
+    async fn a_relay_that_comes_back_still_rings_each_phone_once() {
         let addr = address();
-        let app = app("back", addr, &["phone"], [50, 50, 100, 200, 3000]);
+        let app = app("back", &format!("http://{addr}"), &["a", "b"], [50, 50, 100, 200, 3000]);
         let request = request(&app);
         tokio::spawn(ring(app.clone(), request.clone()));
 
         let failed = until(&app, &request.id, |r| r.push_error.is_some()).await;
         assert_eq!(failed.pushed_at, None, "agents hear at once that nobody was notified");
-        let seen = relay(addr, &[]).await;
+        let seen = relay(addr).await;
         let rang = until(&app, &request.id, |r| r.pushed_at.is_some()).await;
         assert_eq!(rang.push_error, None);
-        assert_eq!(pushes(&seen, 1).await, ["phone"]);
+        assert_eq!(pushes(&seen, 2).await, [format!("{} a", request.id), format!("{} b", request.id)]);
     }
 
     #[tokio::test]
-    async fn only_the_phone_that_was_missed_rings_again() {
+    async fn an_outage_leaves_the_phones_budget_to_new_requests() {
         let addr = address();
-        let seen = relay(addr, &[("missed", 2)]).await;
-        let app = app("missed", addr, &["reached", "missed"], [20; 5]);
-        ring(app.clone(), request(&app)).await;
-        assert_eq!(pushes(&seen, 4).await, ["missed", "missed", "missed", "reached"], "refused twice, then through");
-    }
-
-    #[tokio::test]
-    async fn nothing_rings_once_the_request_is_settled() {
-        let addr = address();
-        let app = app("settled", addr, &["phone"], [100; 5]);
-        let (closed, opened, expired) = (request(&app), request(&app), request(&app));
-        for request in [&closed, &opened, &expired] {
+        let app = app("budget", &format!("http://{addr}"), &["a"], [100, 100, 200, 400, 3000]);
+        let missed: Vec<Request> = (0..25).map(|_| request(&app)).collect();
+        for request in &missed {
             ring(app.clone(), request.clone()).await;
         }
-        app.store.close(&closed.id, Status::Declined, None, None);
-        app.store.update(&opened.id, |r| store::mark_session(r, now_ms()));
-        // Ran out, but not swept yet.
-        app.store.update(&expired.id, |r| {
-            r.expires_in_s = Some(0);
-            store::Change::Quiet
-        });
-        let seen = relay(addr, &[]).await;
-        tokio::time::sleep(QUIET).await;
-        assert!(seen.lock().unwrap().is_empty());
+        let seen = relay(addr).await;
+        let late: Vec<String> = missed[22..].iter().map(|r| format!("{} a", r.id)).collect();
+        assert_eq!(pushes(&seen, 3).await, late, "the newest three, once each");
     }
 
     #[tokio::test]
-    async fn a_relay_that_never_works_is_left_alone_in_the_end() {
-        let addr = address();
-        let seen = relay(addr, &[("phone", usize::MAX)]).await;
-        let app = app("never", addr, &["phone"], [10; 5]);
+    async fn a_relay_that_never_comes_back_is_left_alone_in_the_end() {
+        // Hangs up during every handshake.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let (tx, mut attempts) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                tx.send(()).unwrap();
+            }
+        });
+        let app = app("never", &url, &["a"], [10; 5]);
         let request = request(&app);
         ring(app.clone(), request.clone()).await;
-        assert_eq!(pushes(&seen, 6).await.len(), 6, "the first attempt and five more");
+        for attempt in 1..=6 {
+            let made = tokio::time::timeout(Duration::from_secs(5), attempts.recv()).await;
+            assert!(made.is_ok(), "attempt {attempt}");
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(300), attempts.recv()).await.is_err(), "no seventh");
         let failed = app.store.get(&request.id).unwrap();
         assert_eq!((failed.pushed_at, failed.push_error.is_some()), (None, true));
+    }
+
+    /// A TLS relay whose handshakes wait for a permit, like on a network that is just coming back.
+    struct SlowToConnect {
+        listener: tokio::net::TcpListener,
+        tls: tokio_rustls::TlsAcceptor,
+        attempts: mpsc::UnboundedSender<()>,
+        permits: Arc<Semaphore>,
+    }
+
+    impl SlowToConnect {
+        async fn new(protocol: &str, attempts: mpsc::UnboundedSender<()>, permits: Arc<Semaphore>) -> Self {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap().self_signed(&key).unwrap();
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+            let mut config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key.into())
+                .unwrap();
+            config.alpn_protocols = vec![protocol.into()];
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            Self { listener, tls: Arc::new(config).into(), attempts, permits }
+        }
+    }
+
+    impl axum::serve::Listener for SlowToConnect {
+        type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+        type Addr = SocketAddr;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            let (tcp, peer) = self.listener.accept().await.unwrap();
+            self.attempts.send(()).unwrap();
+            self.permits.acquire().await.unwrap().forget();
+            (self.tls.accept(tcp).await.expect("the connection itself comes about"), peer)
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            self.listener.local_addr()
+        }
+    }
+
+    /// The request is settled while the late ring is connecting: later than any check beforehand.
+    #[tokio::test]
+    async fn a_late_ring_stops_at_the_last_moment() {
+        for protocol in ["http/1.1", "h2"] {
+            stops_at_the_last_moment(protocol).await;
+        }
+    }
+
+    async fn stops_at_the_last_moment(protocol: &str) {
+        type Settling = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+        type Way = (&'static str, fn(&Arc<App>, &str) -> Settling);
+        let (tx, mut attempts) = mpsc::unbounded_channel();
+        let permits = Arc::new(Semaphore::new(0));
+        let relay = SlowToConnect::new(protocol, tx, permits.clone()).await;
+        let url = format!("https://{}", relay.listener.local_addr().unwrap());
+        let seen = serve(relay);
+        let ways: [Way; 12] = [
+            ("nothing happened", |_, _| Box::pin(async {})),
+            ("done on another device", |app, id| {
+                let (app, id) = (app.clone(), id.to_string());
+                Box::pin(async move { drop(resolve(State(app), Path(id), None).await.unwrap()) })
+            }),
+            ("declined on another device", |app, id| {
+                let (app, id) = (app.clone(), id.to_string());
+                Box::pin(async move { drop(decline(State(app), Path(id), None).await.unwrap()) })
+            }),
+            ("withdrawn by the agent", |app, id| {
+                let (app, id) = (app.clone(), id.to_string());
+                Box::pin(async move { drop(cancel(State(app), Path(id)).await.unwrap()) })
+            }),
+            ("opened in an app", |app, id| {
+                let (app, id) = (app.clone(), id.to_string());
+                Box::pin(async move { drop(fetch(State(app), Path(id)).await.unwrap()) })
+            }),
+            ("live on a phone", |app, id| {
+                app.store.update(id, |r| store::mark_session(r, now_ms()));
+                Box::pin(async {})
+            }),
+            ("ran out", |app, id| {
+                let due = app.store.get(id).unwrap().expires_at();
+                assert_eq!(app.store.expire_overdue(due, |_| false).len(), 1);
+                Box::pin(async {})
+            }),
+            ("ran out during sleep, not swept yet", |app, id| {
+                app.store.update(id, |r| {
+                    r.expires_in_s = Some(0);
+                    store::Change::Quiet
+                });
+                Box::pin(async {})
+            }),
+            ("three newer ones wait", |app, _| {
+                (0..3).for_each(|_| drop(request(app)));
+                Box::pin(async {})
+            }),
+            ("1Password prompt opened", |app, id| {
+                let (app, id) = (app.clone(), id.to_string());
+                Box::pin(async move { assert_eq!(approval(State(app), Path(id)).await.status(), StatusCode::OK) })
+            }),
+            ("1Password approved", |app, id| {
+                let (app, id) = (app.clone(), id.to_string());
+                let body = Json(Decision { access_request_id: "request-1".into() });
+                Box::pin(async move { assert_eq!(approve(State(app), Path(id), body).await, StatusCode::NO_CONTENT) })
+            }),
+            ("1Password caller gone", |app, id| {
+                drop(PendingApproval(app.clone(), id.to_string()));
+                Box::pin(async {})
+            }),
+        ];
+        for (way, settle) in ways {
+            let app = app("last", &url, &[], [1; 5]);
+            let request = if way.starts_with("1Password") {
+                app.store.create_approval(serde_json::from_value(serde_json::json!({
+                    "site": "example.com", "reason": "Sign in", "accessRequestId": "request-1",
+                    "entryId": "entry-1", "accessRequestReference": "opaque",
+                })).unwrap())
+            } else {
+                request(&app)
+            };
+            let ringing = tokio::spawn(ring_late(app.clone(), request.clone(), phone("a")));
+            tokio::time::timeout(Duration::from_secs(5), attempts.recv()).await.expect(way);
+            settle(&app, &request.id).await;
+            permits.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(5), ringing).await.expect(way).unwrap();
+            let expected = if way == "nothing happened" { vec![format!("{} a", request.id)] } else { vec![] };
+            assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), expected, "{way}");
+            assert!(attempts.try_recv().is_err(), "{way}: and no further attempt");
+            let left = app.store.get(&request.id).unwrap();
+            assert_eq!((left.pushed_at.is_some(), left.push_error), (way == "nothing happened", None), "{way}");
+        }
     }
 }

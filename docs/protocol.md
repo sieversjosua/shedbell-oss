@@ -304,11 +304,13 @@ input coordinates map to the region shown.
 The payload carries no request details (they would pass through Apple). The app fetches the request over
 the tailnet after the tap. A Notification Service Extension can enrich the alert later.
 
-A push that did not go out is sent again after 1, 2, 4, 8 and 15 s, for each phone on its own: when there
-was no connection (network, DNS, TCP or TLS; 5 s at most), or on a 429, 500, 502 or 503 (after `Retry-After`
-if that is longer, not at all if it is over 60 s). Any other answer is final, and so is a push that was sent
-but not answered within 10 s: it may have rung, and nothing rings twice. No attempt starts once the request
-is closed or past its time, or a phone opened a session on it.
+A push that was not sent, because there was no connection (network, DNS, TCP or TLS; 5 s at most), is tried
+again after 1, 2, 4, 8 and 15 s, for each phone on its own. Once a push reached the relay or APNs it is never
+repeated, whatever the answer (an error counts towards the relay's limits, and a 502 or no answer within 10 s
+may hide a push that rang). A late push rings only for the machine's 3 newest open requests, so that an outage
+leaves the relay's limit to new ones, and not at all once the request is closed or past its time, or an app
+fetched it (`GET /v1/requests/{id}` or `/1password`) or started a session. That is checked when the connection
+stands, just before the push is handed over.
 
 Once a request that rang is closed, half a second later every phone gets a **take-back**, a silent background
 push (`apns-push-type: background`, priority 5), and the app removes those notifications:
