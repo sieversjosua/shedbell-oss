@@ -26,6 +26,9 @@ mod focus;
 mod doctor;
 #[path = "../../shedbell-rx/src/echo.rs"]
 mod echo;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod fido;
 mod hook;
 #[cfg_attr(target_os = "linux", path = "linux/input.rs")]
 mod input;
@@ -45,6 +48,9 @@ mod push;
 #[cfg(target_os = "linux")]
 #[path = "linux/screencopy.rs"]
 mod screencopy;
+#[cfg(target_os = "linux")]
+#[path = "linux/security_key.rs"]
+mod security_key;
 mod session;
 #[cfg(target_os = "linux")]
 #[path = "linux/sharpness.rs"]

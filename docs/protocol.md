@@ -153,9 +153,12 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
 {"t": "login", "user": "me@example.com", "s": "<saved password>", "target": {"site": "accounts.example.com", "window": 42}}
 {"t": "onepassword", "target": {"site": "accounts.example.com", "window": 42}}
 {"t": "key", "k": "enter" | "backspace" | "tab" | "escape" | "left" | "right" | "up" | "down" | "space" | "delete" | "home" | "end" | "pageup" | "pagedown" | "f1" … "f12" | "<char>", "mods": ["cmd", "shift", "alt", "ctrl"]}
+{"t": "passkeys"}
+{"t": "passkey", "id": 7, "credential": "<base64>", "authData": "<base64>", "signature": "<base64>", "user": "<base64>"}
 {"t": "bye"}
 ```
 
+- `passkeys`, `passkey`: see "Passkeys".
 - `bye`: the person left the session. The shed ends it at once instead of waiting for the connection to
   time out, so the window goes back to its place. Apps don't send it when they only go to the background.
   Older sheds ignore it.
@@ -173,6 +176,7 @@ Shed → phone (data channel `input`, JSON text):
 {"t": "focus", "field": "password" | "text" | null, "site": "account.mirakl.net" | null, "code": true | false, "at": [500, 320] | null, "unreadable": true | false}
 {"t": "notice", "text": "Not typed: the field with focus on your Mac isn't a password field. …"}
 {"t": "filled", "password": true | false}
+{"t": "passkey", "id": 7, "op": "get" | "make" | "check" | "gone", "site": "github.com", "hash": "<base64>", "credentials": ["<base64>"], "user": {"id": "<base64>", "name": "octocat", "displayName": "Mona"}}
 {"t": "ended", "reason": "replaced" | "closed"}
 ```
 
@@ -221,6 +225,33 @@ Shed → phone (data channel `input`, JSON text):
 - `focus` reports a lost focus only after 1.2 s, and keeps the last field while a popup is over the
   window: clicking into a field and the dropdowns it opens (autofill lists, password-manager prompts)
   take Accessibility focus for a moment. With the whole screen shown, it follows the app in front.
+
+### Passkeys (Linux sheds)
+
+A browser's "use your phone" QR code needs the phone within Bluetooth range of the shed, by design. From
+afar the iPhone is a security key instead: the shed plugs in a virtual USB key (FIDO2 over `/dev/uhid`) and
+passes what the browser asks it on to the app. The private keys are made in the iPhone's Secure Enclave and
+never leave it; the shed sees only signatures. A passkey has to be saved on the iPhone once per site (the
+site's own "add a passkey" page, in a session). Passkeys kept by iOS or a password manager are out of reach.
+
+- The app sends `passkeys` when `input` opens. Only then is the key plugged in, and it is unplugged when the
+  session ends. Sheds without it (macOS, no access to `/dev/uhid`) ignore the message and never ask.
+- Browsers ask every key about every open prompt, whatever window it is in. The shed passes on only a prompt
+  of the window shown: its dialog names the site, or its page belongs to it (AT-SPI). Others wait, unanswered.
+  A window that can't be read is passed on; the app names the site in any case.
+- `get`: sign in to `site` (the relying party ID). `hash` is the client data hash; `credentials`, if not
+  empty, are the only ones the site accepts. The app shows the site and account, asks for Face ID and answers
+  with `credential`, `authData`, `signature` (DER, over `authData` and `hash`) and `user` (the user handle).
+- `make`: save a passkey for `user` on `site`. `credentials` are those the account already has. The answer has
+  `credential`, `authData` (with the new public key, ES256) and `signature` (over the same two, by the new
+  key: packed self-attestation), or `"excluded": true` if this iPhone holds one of `credentials`.
+- `check`: does the iPhone hold one of `credentials` for `site`? Asked by the browser on its own and answered
+  without showing anything: with `credential` or without.
+- An answer with only the `id` means there is no passkey here. The browser's prompt then stays as it is.
+  Declining needs no message.
+- `gone`: the browser stopped waiting for `id`; the app takes the question off the screen.
+- The app builds `authData` itself from the site it showed, so a signature is good for that site only.
+  Signature counters stay 0 and the backup flags are off: these passkeys exist on one iPhone.
 
 ### Popups (macOS sheds)
 

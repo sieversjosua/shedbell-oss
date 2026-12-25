@@ -94,6 +94,8 @@ struct SettingsView: View {
                     }
                 }
 
+                PasskeySection()
+
                 if model.demo == nil { demoSection }
 
                 Section {

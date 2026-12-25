@@ -64,6 +64,12 @@ if command -v ufw >/dev/null 2>&1 && grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf; 
     printf '  sudo ufw allow proto udp from 192.168.0.0/16 to any port 8643:8652\n'
     printf '  sudo ufw allow proto udp from 192.168.0.0/16 to any port 5353\n'
 fi
+# The iPhone answers passkey prompts as a virtual security key, which takes /dev/uhid.
+if [ ! -w /dev/uhid ]; then
+    printf '\nTo use passkeys from the iPhone, run:\n'
+    printf "  echo 'KERNEL==\"uhid\", SUBSYSTEM==\"misc\", TAG+=\"uaccess\", OPTIONS+=\"static_node=uhid\"' | sudo tee /etc/udev/rules.d/70-shedbell-passkey.rules\n"
+    printf '  sudo udevadm control --reload && sudo modprobe uhid && sudo udevadm trigger /dev/uhid\n'
+fi
 if ! command -v avahi-publish-service >/dev/null 2>&1; then
     printf '\nOptional: install avahi-utils for LAN discovery.\n'
 fi
