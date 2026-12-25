@@ -134,6 +134,9 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
   manual Reconnect.
 - Video or a `tick` arrives every 30 ms, so a viewer takes silence as news: after 1.2 s it stops showing
   the picture as live, after 5 s it connects anew.
+- A `tick` from the shed is the RTP timestamp of the last frame it sent (4 bytes, big-endian), or a single 0
+  before the first one and from older sheds. A viewer that never got that frame asks for a keyframe: on a
+  still page nothing else tells it that the last change was lost.
 - Viewers reconnect quietly after other drops (network, a shed-side capture failure), a few times with
   backoff. The retry budget only refills after the stream stayed up for 25 s, so a session that fails
   right after connecting ends in the Reconnect card instead of looping.

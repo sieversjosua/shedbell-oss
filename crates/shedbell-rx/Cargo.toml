@@ -10,6 +10,6 @@ name = "shedbell_rx"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-str0m.workspace = true
+str0m = { workspace = true, features = ["unversioned"] }
 serde_json.workspace = true
 libc = "0.2.190"

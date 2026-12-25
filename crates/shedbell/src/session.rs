@@ -231,6 +231,7 @@ impl Sessions {
             ticks: crate::net::flag("tick", true),
             trust: Trust::default(),
             last_media: Instant::now(),
+            last_frame: None,
             echo: Echo::new(FRAME_AGAIN),
             small_leaving: false,
         };
@@ -667,6 +668,9 @@ struct Peer {
     ticks: bool,
     trust: Trust,
     last_media: Instant,
+    /// RTP time of the last frame sent. The ticks repeat it: when the last change of a page gets
+    /// lost, nothing else tells the phone that its picture is old.
+    last_frame: Option<u32>,
     echo: Echo,
     /// The packets on their way out belong to a small frame.
     small_leaving: bool,
@@ -998,7 +1002,10 @@ impl Peer {
             return;
         }
         if let Some(mut channel) = self.rtc.channel(id) {
-            let _ = channel.write(true, &[0]);
+            let _ = match self.last_frame {
+                Some(time) => channel.write(true, &time.to_be_bytes()),
+                None => channel.write(true, &[0]),
+            };
         }
     }
 
@@ -1240,6 +1247,7 @@ impl Peer {
             .map_err(|e| e.to_string())?;
         self.stats.sent_frames.fetch_add(1, Relaxed);
         self.last_media = Instant::now();
+        self.last_frame = Some(rtp_time.numer() as u32);
         let affordable = self.stats.target_bitrate.load(Relaxed) as f64 / 8.0 * ECHO_COST.as_secs_f64();
         self.small_leaving = frame.data.len() as f64 <= affordable;
         Ok(())
