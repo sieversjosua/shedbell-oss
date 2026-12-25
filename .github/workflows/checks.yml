@@ -47,18 +47,21 @@ jobs:
             -destination 'platform=macOS,arch=arm64' CODE_SIGN_IDENTITY="-" test
 
   ios:
-    name: iPhone app
+    name: iPhone app (simulator ${{ matrix.simulator }})
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 25
+    # Temporary, to compare both ways; one of them stays.
+    strategy:
+      fail-fast: false
+      matrix:
+        simulator: [started by Xcode, started first]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # A new simulator needs minutes to start and settle. It does that while the app builds.
-      - name: Start the simulator in the background
+      - name: Pick a simulator
         run: |
           device=$(xcrun simctl list devices available --json |
             jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
           echo "DEVICE=$device" >> "$GITHUB_ENV"
-          nohup xcrun simctl bootstatus "$device" -b > "$RUNNER_TEMP/simulator.log" 2>&1 &
       - run: rustup target add aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: command -v xcodegen || brew install xcodegen
@@ -68,8 +71,9 @@ jobs:
           xcodegen generate
           xcodebuild -project Shedbell.xcodeproj -scheme Shedbell -destination "id=$DEVICE" \
             -derivedDataPath build -only-testing:ShedbellTests COMPILER_INDEX_STORE_ENABLE=NO build-for-testing
-      - name: Wait for the simulator
-        run: xcrun simctl bootstatus "$DEVICE" -b; cat "$RUNNER_TEMP/simulator.log"
+      - name: Start the simulator
+        if: matrix.simulator == 'started first'
+        run: xcrun simctl bootstatus "$DEVICE" -b
       - name: Unit tests
         working-directory: apps/ios
         run: |
