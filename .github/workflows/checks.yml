@@ -11,9 +11,9 @@ on:
 permissions:
   contents: read
 
-# A newer push replaces the run for the older one.
+# A newer push to a pull request replaces its older run. Every commit on main keeps its own.
 concurrency:
-  group: checks-${{ github.ref }}
+  group: checks-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
