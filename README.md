@@ -105,6 +105,9 @@ SwiftPM compatibility workaround to this build. The Mac app build applies it aut
 PATH="$PWD/scripts/swiftpm:$PATH" cargo test --locked --workspace
 ```
 
+Pull requests run these tests, the app unit tests and the relay tests on GitHub
+(`.github/workflows/checks.yml`), so there is no need to repeat the full set locally.
+
 The [iOS](apps/ios/README.md), [macOS](apps/mac/README.md), [Linux](apps/linux/README.md)
 and [relay](services/relay/README.md) guides cover their own builds and tests. The host lives
 in `crates/shedbell`. The iOS app links `crates/shedbell-rx` as a static library.
