@@ -27,14 +27,14 @@ final class ScreenTourUITests: XCTestCase {
 
     func test01Setup() {
         launch(["-shedAddress", ""])
-        XCTAssertTrue(app.buttons["Try the Demo"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Try the Demo"].appears(within: 10))
         shot("01-setup")
     }
 
     func test02SetupManual() {
         launch(["-shedAddress", ""])
         let manual = app.buttons["Enter Address Manually"]
-        XCTAssertTrue(manual.waitForExistence(timeout: 10))
+        XCTAssertTrue(manual.appears(within: 10))
         manual.tap()
         pause(1.2)
         shot("02-setup-manual")
@@ -145,7 +145,7 @@ final class ScreenTourUITests: XCTestCase {
     func test18RemoteOffline() {
         launch(["-mockSheds", "YES"])
         let connect = app.buttons["Connect to Mac mini"]
-        XCTAssertTrue(connect.waitForExistence(timeout: 8))
+        XCTAssertTrue(connect.appears(within: 8))
         pause(1)
         connect.tap()
         pause(4)
@@ -155,7 +155,7 @@ final class ScreenTourUITests: XCTestCase {
     func test19DoneScreen() {
         openDemoSession("Quarry sign-in")
         let done = app.buttons["Done"]
-        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        XCTAssertTrue(done.appears(within: 5))
         pause(1)
         done.tap()
         pause(1.2)
@@ -173,7 +173,7 @@ final class ScreenTourUITests: XCTestCase {
     func test21SessionDemoCode() {
         launch(["-demoMode", "YES"])
         let row = row("Nimbus CLI login")
-        XCTAssertTrue(row.waitForExistence(timeout: 12))
+        XCTAssertTrue(row.appears(within: 12))
         pause(0.5)
         row.tap()
         pause(2.5)
@@ -184,7 +184,7 @@ final class ScreenTourUITests: XCTestCase {
         openDemoSession("Quarry sign-in")
         pause(1.5)
         app.buttons["More"].tap()
-        XCTAssertTrue(app.buttons["Reload Page"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Reload Page"].appears(within: 3))
         pause(1)
         shot("22-session-menu")
         app.buttons["Reload Page"].tap()
@@ -210,10 +210,10 @@ final class ScreenTourUITests: XCTestCase {
     private func openDemoSession(_ text: String) {
         launch(["-demoMode", "YES"])
         let row = row(text)
-        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        XCTAssertTrue(row.appears(within: 8))
         pause(0.5)
         row.tap()
-        XCTAssertTrue(app.otherElements["sessionCanvas"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.otherElements["sessionCanvas"].appears(within: 5))
     }
 
     private func row(_ text: String) -> XCUIElement {

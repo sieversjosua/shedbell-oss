@@ -29,7 +29,7 @@ final class DemoFlowUITests: XCTestCase {
         device.appearance = .dark
         device.orientation = .landscapeLeft
         let sample = app.buttons["Try sample login"]
-        XCTAssertTrue(sample.waitForExistence(timeout: 5))
+        XCTAssertTrue(sample.appears(within: 5))
         XCTAssertFalse(app.buttons["Show keyboard"].exists)
         XCTAssertTrue(app.staticTexts["example.com"].exists)
         pause(0.5)
@@ -37,7 +37,7 @@ final class DemoFlowUITests: XCTestCase {
         try checkApprovalLabel(sample)
         sample.tap()
         app.buttons["Cancel"].tap()
-        XCTAssertTrue(sample.waitForExistence(timeout: 3))
+        XCTAssertTrue(sample.appears(within: 3))
         sample.tap()
         app.buttons["Use alex@example.com"].tap()
         XCTAssertTrue(sample.waitForNonExistence(timeout: 4))
@@ -47,9 +47,9 @@ final class DemoFlowUITests: XCTestCase {
         app.launchArguments = demo
         app.launch()
         let login = row("Sign in to example.com")
-        XCTAssertTrue(login.waitForExistence(timeout: 8))
+        XCTAssertTrue(login.appears(within: 8))
         login.tap()
-        XCTAssertTrue(sample.waitForExistence(timeout: 5))
+        XCTAssertTrue(sample.appears(within: 5))
         screenshot("demo-native-approval")
         try checkApprovalLabel(sample)
         app.buttons["Decline"].tap()
@@ -76,10 +76,10 @@ final class DemoFlowUITests: XCTestCase {
 
         // Inbox: the sign-in request right away, the code request rings in a few seconds later.
         let signIn = row("Quarry sign-in")
-        XCTAssertTrue(signIn.waitForExistence(timeout: 5))
+        XCTAssertTrue(signIn.appears(within: 5))
         XCTAssertTrue(app.staticTexts["DEMO"].exists || app.otherElements["Demo"].exists || app.staticTexts["Demo"].exists)
         let code = row("Nimbus CLI login")
-        XCTAssertTrue(code.waitForExistence(timeout: 12))
+        XCTAssertTrue(code.appears(within: 12))
         pause(1)
         screenshot("demo-inbox")
 
@@ -104,7 +104,7 @@ final class DemoFlowUITests: XCTestCase {
         pad.type("\n")
         pad.keyboardKey("Hide keyboard")
         // Done only shows with the keyboard down.
-        XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Done"].appears(within: 3))
         pause(0.6)
         pad = try Trackpad(app: app, cursor: pad.cursor)
         pad.move(to: Target.authorize)
@@ -112,13 +112,13 @@ final class DemoFlowUITests: XCTestCase {
         pause(0.6)
         screenshot("demo-session-signed-in")
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Undo"].appears(within: 5))
         pause(0.6)
         screenshot("demo-done")
 
         // Code request, straight from the Done screen's Next up: allow, copy on the "Mac", zoom
         // in, send the copied text.
-        XCTAssertTrue(code.waitForExistence(timeout: 5))
+        XCTAssertTrue(code.appears(within: 5))
         code.tap()
         pad = try Trackpad(app: app)
         pause(0.8)
@@ -128,8 +128,8 @@ final class DemoFlowUITests: XCTestCase {
         pad.move(to: Target.copyCode)
         pad.click()
         let chip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Use text copied'")).firstMatch
-        XCTAssertTrue(chip.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Copied to this iPhone"].waitForExistence(timeout: 2))
+        XCTAssertTrue(chip.appears(within: 5))
+        XCTAssertTrue(app.staticTexts["Copied to this iPhone"].appears(within: 2))
         pause(0.6)
         screenshot("demo-chip")
 
@@ -141,7 +141,7 @@ final class DemoFlowUITests: XCTestCase {
 
         chip.tap()
         let field = app.textFields["Answer for the agent"]
-        XCTAssertTrue(field.waitForExistence(timeout: 3))
+        XCTAssertTrue(field.appears(within: 3))
         let filled = NSPredicate(format: "value == 'K7QM-4TXD'")
         expectation(for: filled, evaluatedWith: field)
         waitForExpectations(timeout: 3)
@@ -149,14 +149,14 @@ final class DemoFlowUITests: XCTestCase {
         screenshot("demo-answer")
         app.buttons["Send and finish"].tap()
 
-        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Undo"].appears(within: 5))
         pause(0.5)
         screenshot("demo-done-undo")
 
         // After the undo window the inbox is back, quiet, with both in Recent.
         expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: app.buttons["Undo"])
         waitForExpectations(timeout: 10)
-        XCTAssertTrue(app.staticTexts["Recent"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["Recent"].appears(within: 3))
         pause(1)
         screenshot("demo-history")
 
@@ -164,20 +164,20 @@ final class DemoFlowUITests: XCTestCase {
         app.buttons["Settings"].tap()
         let leave = app.buttons["Leave Demo"]
         // Short screens (iPhone Duo unfolded): it's further down the list.
-        if !leave.waitForExistence(timeout: 2) { app.swipeUp() }
-        XCTAssertTrue(leave.waitForExistence(timeout: 3))
+        if !leave.appears(within: 2) { app.swipeUp() }
+        XCTAssertTrue(leave.appears(within: 3))
         pause(0.6)
         screenshot("demo-settings")
         leave.tap()
-        XCTAssertTrue(app.buttons["Try the Demo"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Try the Demo"].appears(within: 5))
     }
 
     func testLandscapeSession() {
         openDemo()
         let code = row("Nimbus CLI login")
-        XCTAssertTrue(code.waitForExistence(timeout: 12))
+        XCTAssertTrue(code.appears(within: 12))
         code.tap()
-        XCTAssertTrue(app.otherElements["sessionCanvas"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.otherElements["sessionCanvas"].appears(within: 5))
         pause(1.5)
         XCUIDevice.shared.orientation = .landscapeLeft
         pause(3)
@@ -193,16 +193,16 @@ final class DemoFlowUITests: XCTestCase {
     func testUndoReopensTheWindow() {
         openDemo()
         let signIn = row("Quarry sign-in")
-        XCTAssertTrue(signIn.waitForExistence(timeout: 5))
+        XCTAssertTrue(signIn.appears(within: 5))
         signIn.tap()
-        XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Done"].appears(within: 5))
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Undo"].appears(within: 3))
         app.buttons["Undo"].tap()
-        XCTAssertTrue(app.otherElements["sessionCanvas"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.otherElements["sessionCanvas"].appears(within: 5))
+        XCTAssertTrue(app.buttons["Done"].appears(within: 5))
         app.buttons["Back to inbox"].tap()
-        XCTAssertTrue(signIn.waitForExistence(timeout: 8), "the request is still open")
+        XCTAssertTrue(signIn.appears(within: 8), "the request is still open")
     }
 
     /// The keyboard slides over the bottom bar: only the video makes room for it, at the size it had,
@@ -210,7 +210,7 @@ final class DemoFlowUITests: XCTestCase {
     func testKeyboardOnlyMovesTheVideo() throws {
         openDemo()
         let signIn = row("Quarry sign-in")
-        XCTAssertTrue(signIn.waitForExistence(timeout: 5))
+        XCTAssertTrue(signIn.appears(within: 5))
         signIn.tap()
         var pad = try Trackpad(app: app)
         pause(1)
@@ -241,7 +241,7 @@ final class DemoFlowUITests: XCTestCase {
     func testArrowKeysTakeTheRowOnRequest() throws {
         openDemo()
         let signIn = row("Quarry sign-in")
-        XCTAssertTrue(signIn.waitForExistence(timeout: 5))
+        XCTAssertTrue(signIn.appears(within: 5))
         signIn.tap()
         let pad = try Trackpad(app: app)
         pause(1)
@@ -249,20 +249,20 @@ final class DemoFlowUITests: XCTestCase {
         let left = app.buttons["Left arrow"]
 
         app.buttons["Show keyboard"].tap()
-        XCTAssertTrue(copy.waitForExistence(timeout: 3))
+        XCTAssertTrue(copy.appears(within: 3))
         XCTAssertFalse(left.exists)
         pause(1)
         pad.keyboardKey("Copy on shed")
-        XCTAssertTrue(app.staticTexts["Nothing copied. Select text first."].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["Nothing copied. Select text first."].appears(within: 4))
         screenshot("demo-nothing-copied")
         pad.keyboardKey("Arrow keys")
-        XCTAssertTrue(left.waitForExistence(timeout: 2))
+        XCTAssertTrue(left.appears(within: 2))
         XCTAssertFalse(copy.exists)
 
         pad.keyboardKey("Hide keyboard")
         pause(1)
         app.buttons["Show keyboard"].tap()
-        XCTAssertTrue(copy.waitForExistence(timeout: 3))
+        XCTAssertTrue(copy.appears(within: 3))
         XCTAssertFalse(left.exists)
     }
 
@@ -271,40 +271,40 @@ final class DemoFlowUITests: XCTestCase {
         app.launch()
         openDemo()
         let signIn = row("Quarry sign-in")
-        XCTAssertTrue(signIn.waitForExistence(timeout: 5))
+        XCTAssertTrue(signIn.appears(within: 5))
         signIn.tap()
         let more = app.buttons["More login options"]
-        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        XCTAssertTrue(more.appears(within: 5))
         XCTAssertFalse(app.buttons["1Password on Mac"].exists)
         var pad = try Trackpad(app: app)
         pause(1)
         pad.move(to: Target.emailField)
         pad.click()
         let phone = app.buttons.matching(NSPredicate(format: "label CONTAINS 'AutoFill Login'")).firstMatch
-        XCTAssertTrue(phone.waitForExistence(timeout: 3))
+        XCTAssertTrue(phone.appears(within: 3))
         XCTAssertTrue(phone.label.contains("login.example.com"))
         screenshot("inline-start")
         phone.tap()
         let username = app.webViews.textFields["Username"]
-        XCTAssertTrue(username.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(username.appears(within: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         XCTAssertTrue(username.isHittable)
         XCTAssertTrue(app.webViews.secureTextFields["Password"].isHittable)
         XCTAssertFalse(app.sheets.firstMatch.exists)
         screenshot("inline-login")
         app.buttons["Cancel AutoFill"].tap()
-        XCTAssertTrue(phone.waitForExistence(timeout: 3))
+        XCTAssertTrue(phone.appears(within: 3))
         phone.tap()
-        XCTAssertTrue(username.waitForExistence(timeout: 3))
+        XCTAssertTrue(username.appears(within: 3))
         app.buttons["Cancel AutoFill"].tap()
         more.tap()
-        XCTAssertTrue(app.buttons["1Password on Mac"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["1Password on Mac"].appears(within: 3))
     }
 
     func testPasswordFieldUsesOnlyTheIPhonePassword() throws {
         openDemo()
         let signIn = row("Quarry sign-in")
-        XCTAssertTrue(signIn.waitForExistence(timeout: 5))
+        XCTAssertTrue(signIn.appears(within: 5))
         signIn.tap()
         var pad = try Trackpad(app: app)
         pause(1)
@@ -319,9 +319,9 @@ final class DemoFlowUITests: XCTestCase {
         app.buttons["Show keyboard"].tap()
         pad.keyboardKey("Log in to example.com with a saved login")
         let secret = app.webViews.secureTextFields["Password"]
-        XCTAssertTrue(secret.waitForExistence(timeout: 5))
+        XCTAssertTrue(secret.appears(within: 5))
         app.buttons["Cancel AutoFill"].tap()
-        XCTAssertTrue(password.waitForExistence(timeout: 3))
+        XCTAssertTrue(password.appears(within: 3))
         password.tap()
         XCTAssertTrue(secret.waitForExistence(timeout: 5))
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
@@ -331,14 +331,14 @@ final class DemoFlowUITests: XCTestCase {
         screenshot("inline-password")
         secret.typeText("example")
         app.webViews.buttons["Fill"].tap()
-        XCTAssertTrue(password.waitForExistence(timeout: 3))
+        XCTAssertTrue(password.appears(within: 3))
     }
 
     /// The login button: shown with a login field in focus, fills the page from the inline fields.
     func testSavedLoginFillsTheDemoForm() throws {
         openDemo()
         let signIn = row("Quarry sign-in")
-        XCTAssertTrue(signIn.waitForExistence(timeout: 5))
+        XCTAssertTrue(signIn.appears(within: 5))
         signIn.tap()
         var pad = try Trackpad(app: app)
         pause(1)
@@ -346,13 +346,13 @@ final class DemoFlowUITests: XCTestCase {
         pad.click()
 
         let login = app.buttons.matching(NSPredicate(format: "label CONTAINS 'AutoFill Login'")).firstMatch
-        XCTAssertTrue(login.waitForExistence(timeout: 3))
+        XCTAssertTrue(login.appears(within: 3))
         pause(0.5)
         screenshot("demo-login-button")
         login.tap()
         let user = app.webViews.textFields["Username"]
-        XCTAssertTrue(user.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3), "no keyboard, no suggestions")
+        XCTAssertTrue(user.appears(within: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3), "no keyboard, no suggestions")
         pause(0.8)
         screenshot("demo-login-sheet")
         user.typeText("alex@example.com")
@@ -375,19 +375,19 @@ final class DemoFlowUITests: XCTestCase {
         pad.move(to: Target.emailField)
         pad.click()
         let code = app.buttons["Enter code for example.com"]
-        XCTAssertTrue(code.waitForExistence(timeout: 3))
+        XCTAssertTrue(code.appears(within: 3))
         pause(0.5)
         screenshot("demo-code-button")
         code.tap()
         let codeField = app.webViews.textFields["Code"]
-        XCTAssertTrue(codeField.waitForExistence(timeout: 5))
+        XCTAssertTrue(codeField.appears(within: 5))
         XCTAssertTrue(app.staticTexts["Code for example.com"].exists)
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3), "no keyboard, no suggestions")
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3), "no keyboard, no suggestions")
         pause(0.8)
         screenshot("demo-code-sheet")
         // Not a code after all: Cancel brings the login button back.
         app.buttons["Cancel code"].tap()
-        XCTAssertTrue(login.waitForExistence(timeout: 3))
+        XCTAssertTrue(login.appears(within: 3))
 
         pad = try Trackpad(app: app, cursor: pad.cursor)
         pad.move(to: Target.signIn)
@@ -398,25 +398,25 @@ final class DemoFlowUITests: XCTestCase {
         screenshot("demo-login-filled")
 
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.buttons["Undo"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Undo"].appears(within: 3))
     }
 
     /// Most codes reach the phone's clipboard: from 1Password as it fills, or from a mail or message.
     func testCodeOnTheClipboardGoesToTheShed() throws {
         openDemo()
         let signIn = row("Quarry sign-in")
-        XCTAssertTrue(signIn.waitForExistence(timeout: 5))
+        XCTAssertTrue(signIn.appears(within: 5))
         signIn.tap()
         var pad = try Trackpad(app: app)
         pause(1)
         pad.move(to: Target.emailField)
         pad.click()
         let login = app.buttons.matching(NSPredicate(format: "label CONTAINS 'AutoFill Login'")).firstMatch
-        XCTAssertTrue(login.waitForExistence(timeout: 3))
+        XCTAssertTrue(login.appears(within: 3))
         login.tap()
         let user = app.webViews.textFields["Username"]
-        XCTAssertTrue(user.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(user.appears(within: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         user.typeText("alex@example.com")
         let password = app.webViews.secureTextFields["Password"]
         password.tap()
@@ -428,11 +428,11 @@ final class DemoFlowUITests: XCTestCase {
         pad.move(to: Target.emailField)
         pad.click()
         let code = app.buttons["Enter code for example.com"]
-        XCTAssertTrue(code.waitForExistence(timeout: 3))
+        XCTAssertTrue(code.appears(within: 3))
         UIPasteboard.general.string = "123456"
         code.tap()
         let codeField = app.webViews.textFields["Code"]
-        XCTAssertTrue(codeField.waitForExistence(timeout: 5))
+        XCTAssertTrue(codeField.appears(within: 5))
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
         pause(1)
         screenshot("demo-code-paste")
@@ -443,14 +443,14 @@ final class DemoFlowUITests: XCTestCase {
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: paste.midX, dy: paste.midY)).tap()
         expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: codeField)
         waitForExpectations(timeout: 3)
-        XCTAssertTrue(login.waitForExistence(timeout: 3), "the code is in, the login button is back")
+        XCTAssertTrue(login.appears(within: 3), "the code is in, the login button is back")
     }
 
     // MARK: - Helpers
 
     private func openDemo(captureSetup: Bool = false) {
         let tryDemo = app.buttons["Try the Demo"]
-        XCTAssertTrue(tryDemo.waitForExistence(timeout: 10))
+        XCTAssertTrue(tryDemo.appears(within: 10))
         pause(1)
         if captureSetup { screenshot("demo-setup") }
         // iPhone Duo unfolded: it sits under the pinned button until the page scrolls.
