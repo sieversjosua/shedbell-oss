@@ -190,8 +190,25 @@ pub enum InputMessage {
     #[cfg(target_os = "macos")]
     OnePassword { target: crate::focus::AutofillTarget },
     Key { k: Key, #[serde(default)] mods: Vec<Modifier> },
+    /// This app can answer passkey prompts as a security key (docs/protocol.md, "Passkeys").
+    Passkeys,
+    Passkey(#[cfg_attr(not(target_os = "linux"), allow(dead_code))] PasskeyAnswer),
     /// The human left: end the session now rather than wait for the phone to come back.
     Bye,
+}
+
+/// The iPhone's answer to a passkey question; binary fields are base64. Only the `id`: no passkey.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub struct PasskeyAnswer {
+    pub id: u64,
+    pub credential: Option<String>,
+    pub auth_data: Option<String>,
+    pub signature: Option<String>,
+    pub user: Option<String>,
+    /// The account already has a passkey on this iPhone.
+    pub excluded: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
