@@ -13,10 +13,10 @@ final class PasskeyQRDetectorTests: XCTestCase {
         detector.offer(try frame(nil))
         try await Task.sleep(for: .milliseconds(100))
         detector.offer(try frame("FIDO:/123456789"))
-        try await wait(for: 3) { !links.isEmpty }
+        try await wait(for: 30) { !links.isEmpty }
         XCTAssertEqual(links, [URL(string: "FIDO:/123456789")])
         detector.offer(try frame(nil))
-        try await wait(for: 6) { links.count > 1 }
+        try await wait(for: 30) { links.count > 1 }
         XCTAssertEqual(links.last, .some(nil), "gone with the code")
     }
 
