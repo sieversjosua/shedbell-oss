@@ -260,6 +260,23 @@ describe("rate limits", () => {
     expect((await post("/v1/push", { push_handle: fresh, request_id: "r_ok" }, freshIp())).status).toBe(204);
   });
 
+  it("uses up the phone's budget too while the client IP is refused", async () => {
+    const ip = freshIp();
+    const handle = await createHandle(freshIp());
+    const calls = mockApns(() => new Response(null, { status: 200 }));
+    // Unknown handles count against the IP, and once it is over its limit they get 429, not 400.
+    const unknown = { push_handle: "A".repeat(80), request_id: "r_a" };
+    for (let i = 0; i < PUSHES_PER_IP; i++) expect((await post("/v1/push", unknown, ip)).status).toBe(400);
+    expect((await post("/v1/push", unknown, ip)).status).toBe(429);
+
+    for (let i = 0; i < PUSHES_PER_PHONE; i++) {
+      expect((await post("/v1/push", { push_handle: handle, request_id: `r_${i}` }, ip)).status).toBe(429);
+    }
+    // Both checks run at once, so those refused pushes counted for the phone as well.
+    expect((await post("/v1/push", { push_handle: handle, request_id: "r_x" }, freshIp())).status).toBe(429);
+    expect(calls).toHaveLength(0);
+  });
+
   it("counts IPv6 clients per /64", async () => {
     const handles: string[] = [];
     for (let i = 0; i <= PUSHES_PER_IP / PUSHES_PER_PHONE; i++) handles.push(await createHandle(freshIp()));
