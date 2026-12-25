@@ -69,6 +69,13 @@ struct PendingFinish: Equatable {
         return false
     }
 
+    func send() async throws {
+        switch outcome {
+        case .resolve(let note, let answer): try await shed.resolve(requestID: requestID, note: note, answer: answer)
+        case .decline(let note): try await shed.decline(requestID: requestID, note: note)
+        }
+    }
+
     static func == (a: PendingFinish, b: PendingFinish) -> Bool {
         a.key == b.key && a.reason == b.reason && a.outcome == b.outcome
     }
@@ -109,6 +116,9 @@ final class AppModel: ObservableObject {
 
     static let undoWindow: Duration = .seconds(5)
     private var finishTask: Task<Void, Never>?
+    /// Before a Done / Can't fix that didn't reach the shed is sent once more. Tests shorten it.
+    private let finishRetryAfter: Duration
+    private let background: BackgroundTime.System
 
     let push = PushRegistrar()
     let inbox = InboxModel()
@@ -122,7 +132,12 @@ final class AppModel: ObservableObject {
     private static let demoNotificationID = "demo-arrival"
     private var demoArrival: Task<Void, Never>?
 
-    init(store: ShedStore? = nil, client: ((PairedShed) -> any ShedService)? = nil) {
+    init(
+        store: ShedStore? = nil, client: ((PairedShed) -> any ShedService)? = nil,
+        finishRetryAfter: Duration = .seconds(1), background: BackgroundTime.System = .app
+    ) {
+        self.finishRetryAfter = finishRetryAfter
+        self.background = background
         var store = store
         var client = client
         #if DEBUG
@@ -392,17 +407,21 @@ final class AppModel: ObservableObject {
         finishTask = nil
         guard let finish = pendingFinish else { return }
         pendingFinish = nil
-        let shed = finish.shed
-        Task { [weak self] in
+        // Not inside the task: the app may be suspended before that starts.
+        let background = BackgroundTime(background)
+        Task { [weak self, finishRetryAfter] in
             do {
-                switch finish.outcome {
-                case .resolve(let note, let answer):
-                    try await shed.resolve(requestID: finish.requestID, note: note, answer: answer)
-                case .decline(let note): try await shed.decline(requestID: finish.requestID, note: note)
+                do {
+                    try await finish.send()
+                } catch ShedError.unreachable, ShedError.hostNotFound {
+                    // Safe even if only the shed's answer got lost: closing a closed request changes nothing.
+                    try? await Task.sleep(for: finishRetryAfter)
+                    try await finish.send()
                 }
             } catch {
-                self?.finishError = "Couldn't tell \(shed.displayName) about \"\(finish.reason)\": \(error.localizedDescription)"
+                self?.finishError = "Couldn't tell \(finish.shed.displayName) about \"\(finish.reason)\": \(error.localizedDescription)"
             }
+            background.end()
             self?.inbox.hidden.remove(finish.key)
             self?.refreshInbox()
         }
