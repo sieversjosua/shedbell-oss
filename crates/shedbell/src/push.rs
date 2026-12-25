@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::body::Bytes;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -421,7 +420,7 @@ fn with_body(post: reqwest::RequestBuilder, body: &serde_json::Value, message: M
 /// A body that is handed over once the connection stands, and only if the push is still wanted.
 /// Otherwise the request breaks off without it, and nobody can act on that.
 struct LastMoment {
-    body: Option<Bytes>,
+    body: Option<axum::body::Bytes>,
     wanted: Wanted,
 }
 
@@ -437,10 +436,10 @@ impl std::fmt::Display for NotWanted {
 impl std::error::Error for NotWanted {}
 
 impl http_body::Body for LastMoment {
-    type Data = Bytes;
+    type Data = axum::body::Bytes;
     type Error = NotWanted;
 
-    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Bytes>, NotWanted>>> {
+    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Self::Data>, NotWanted>>> {
         let body = self.body.take();
         Poll::Ready(body.map(|body| if (self.wanted)() { Ok(http_body::Frame::data(body)) } else { Err(NotWanted) }))
     }
