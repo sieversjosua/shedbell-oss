@@ -47,14 +47,9 @@ jobs:
             -destination 'platform=macOS,arch=arm64' CODE_SIGN_IDENTITY="-" test
 
   ios:
-    name: iPhone app (simulator ${{ matrix.simulator }})
+    name: iPhone app
     runs-on: xcode-27
     timeout-minutes: 25
-    # Temporary, to compare both ways; one of them stays.
-    strategy:
-      fail-fast: false
-      matrix:
-        simulator: [started by Xcode, started first]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Pick a simulator
@@ -71,14 +66,27 @@ jobs:
           xcodegen generate
           xcodebuild -project Shedbell.xcodeproj -scheme Shedbell -destination "id=$DEVICE" \
             -derivedDataPath build -only-testing:ShedbellTests COMPILER_INDEX_STORE_ENABLE=NO build-for-testing
-      - name: Start the simulator
-        if: matrix.simulator == 'started first'
-        run: xcrun simctl bootstatus "$DEVICE" -b
+      # Temporary: shows what testAppModelDoneUndoAndHistory waits for.
+      - name: Sample the app while it is tested
+        run: |
+          mkdir -p "$RUNNER_TEMP/samples"
+          nohup bash -c 'for i in $(seq 1 60); do
+            pid=$(pgrep -x Shedbell | head -1)
+            [ -n "$pid" ] && sample "$pid" 1 -mayDie -file "$RUNNER_TEMP/samples/$(date -u +%H%M%S).txt"
+            sleep 12
+          done' > /dev/null 2>&1 &
       - name: Unit tests
         working-directory: apps/ios
         run: |
           xcodebuild -project Shedbell.xcodeproj -scheme Shedbell -destination "id=$DEVICE" \
             -derivedDataPath build -only-testing:ShedbellTests -collect-test-diagnostics never test-without-building
+      - name: Show the samples
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP"/samples/*.txt; do
+            echo "##### $(basename "$f")"
+            awk '/^Call graph:/{on=1} on&&/^    [0-9]+ Thread_/{n++} n==1' "$f" | cut -c1-220 | head -90
+          done
 
   relay:
     name: Push relay
