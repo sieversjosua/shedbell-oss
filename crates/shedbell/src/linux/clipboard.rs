@@ -3,7 +3,7 @@
 //! Content is never logged. Entries a password manager marks as secret are never offered.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -11,11 +11,15 @@ use std::time::Duration;
 
 use crate::pastes::Pastes;
 use crate::protocol::now_ms;
+use crate::tool;
 
 /// Longest text the phone may fetch, in UTF-8 bytes after trimming.
 pub const MAX_BYTES: usize = 256 * 1024;
 /// More than this isn't read out of the clipboard at all.
 const MAX_RAW_BYTES: u64 = 4 * MAX_BYTES as u64;
+/// The app that owns the clipboard hands its content over, and may hang. The phone's further input
+/// waits behind a paste, so it isn't waited for any longer than this.
+const ANSWER_WITHIN: Duration = Duration::from_secs(2);
 /// Whether a session is still alive is checked this often.
 const POLL: Duration = Duration::from_millis(300);
 /// Our own write, and the selection the watcher finds when it starts, are announced this soon.
@@ -44,10 +48,8 @@ fn clean(raw: &str) -> Copied {
 }
 
 fn types() -> Vec<String> {
-    let Ok(output) = Command::new("wl-paste").arg("--list-types").stderr(Stdio::null()).output() else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout).lines().map(str::to_string).collect()
+    let listed = tool::output(Command::new("wl-paste").arg("--list-types"), None, ANSWER_WITHIN);
+    String::from_utf8_lossy(&listed.unwrap_or_default()).lines().map(str::to_string).collect()
 }
 
 fn is_private(types: &[String]) -> bool {
@@ -58,19 +60,9 @@ fn text_type(types: &[String]) -> Option<&'static str> {
     TEXT_TYPES.into_iter().find(|wanted| types.iter().any(|t| t == wanted))
 }
 
-/// The selection of type `mime`, at most `limit` bytes plus one, so callers can tell it was longer.
-fn contents(mime: &str, limit: Option<u64>) -> Option<Vec<u8>> {
-    let mut child = Command::new("wl-paste").args(["--no-newline", "--type", mime])
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let mut bytes = Vec::new();
-    let read = match limit {
-        Some(limit) => stdout.take(limit + 1).read_to_end(&mut bytes),
-        None => { let mut stdout = stdout; stdout.read_to_end(&mut bytes) }
-    };
-    let _ = child.kill();
-    let _ = child.wait();
-    read.ok().map(|_| bytes)
+/// The selection of type `mime`; not much more than `limit` bytes, so callers can tell it was longer.
+fn contents(mime: &str, limit: Option<u64>) -> io::Result<Vec<u8>> {
+    tool::output(Command::new("wl-paste").args(["--no-newline", "--type", mime]), limit, ANSWER_WITHIN)
 }
 
 /// Reads the clipboard. Blocking (subprocesses); call off the async runtime.
@@ -79,7 +71,7 @@ pub fn read() -> Copied {
     if is_private(&types) {
         return Copied::Nothing;
     }
-    let Some(bytes) = text_type(&types).and_then(|mime| contents(mime, Some(MAX_RAW_BYTES))) else {
+    let Some(bytes) = text_type(&types).and_then(|mime| contents(mime, Some(MAX_RAW_BYTES)).ok()) else {
         return Copied::Nothing;
     };
     if bytes.len() as u64 > MAX_RAW_BYTES {
@@ -121,12 +113,15 @@ struct Saved {
     private: bool,
 }
 
+/// `None` if there was nothing, or its owner didn't hand it over: the clipboard is then empty after
+/// the paste, as the pasted text (often a code or password) must not stay.
 fn save() -> Option<Saved> {
     let types = types();
     let mime = text_type(&types).map(str::to_string)
         // Browsers offer internal types first; a real one goes back.
         .or_else(|| types.iter().find(|t| t.contains('/') && !t.starts_with("chromium/")).cloned())?;
-    let bytes = contents(&mime, None)?;
+    let bytes = contents(&mime, None)
+        .inspect_err(|e| println!("[clipboard] can't be put back after the paste, its owner didn't hand it over: {e}")).ok()?;
     Some(Saved { private: is_private(&types), mime, bytes })
 }
 
@@ -163,7 +158,16 @@ fn still_holds(text: &str) -> bool {
     if types.is_empty() {
         return true;
     }
-    text_type(&types).is_some_and(|mime| contents(mime, Some(text.len() as u64)).is_none_or(|bytes| bytes == text.as_bytes()))
+    text_type(&types).is_some_and(|mime| is_paste(text, contents(mime, Some(text.len() as u64)), &types))
+}
+
+/// Whether `held`, offered as `types`, is the pasted `text`. An app that doesn't answer is the
+/// human's, unless it is marked secret as pastes are: then rather lose it than leave a password.
+fn is_paste(text: &str, held: io::Result<Vec<u8>>, types: &[String]) -> bool {
+    match held {
+        Ok(bytes) => bytes == text.as_bytes(),
+        Err(e) => e.kind() != ErrorKind::TimedOut || is_private(types),
+    }
 }
 
 static PASTES: Mutex<Pastes<Option<Saved>>> = Mutex::new(Pastes::new());
@@ -256,5 +260,15 @@ mod tests {
         assert_eq!(text_type(&types_of(&["image/png", "text/plain"])), Some("text/plain"));
         assert_eq!(text_type(&types_of(&["text/plain", "text/plain;charset=utf-8"])), Some("text/plain;charset=utf-8"));
         assert_eq!(text_type(&types_of(&["image/png"])), None);
+    }
+
+    #[test]
+    fn a_silent_owner_keeps_the_clipboard_unless_it_may_be_the_paste() {
+        let (plain, secret) = (types_of(&["text/plain"]), types_of(&["text/plain", "x-kde-passwordManagerHint"]));
+        let silent = || Err(ErrorKind::TimedOut.into());
+        assert!(is_paste("code", Ok(b"code".to_vec()), &secret));
+        assert!(!is_paste("code", Ok(b"code2".to_vec()), &plain));
+        assert!(!is_paste("code", silent(), &plain));
+        assert!(is_paste("code", silent(), &secret));
     }
 }
