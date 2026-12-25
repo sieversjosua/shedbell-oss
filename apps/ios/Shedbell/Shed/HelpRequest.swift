@@ -99,6 +99,8 @@ struct ShedRequest: Identifiable, Hashable, Sendable {
     let shedID: String
     let shedName: String
     let request: HelpRequest
+    /// False while it only comes from `SavedInbox`: its shed hasn't answered since the app started.
+    var isConfirmed = true
 
     var id: RequestKey { RequestKey(shed: shedID, request: request.id) }
 }

@@ -137,7 +137,9 @@ struct DoneView: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(Theme.muted)
                         .padding(.leading, 4)
-                    ThenRow(request: next.request, shedName: showsShedNames ? next.shedName : nil) { openNext(next) }
+                    ThenRow(
+                        request: next.request, shedName: showsShedNames ? next.shedName : nil, isConfirmed: next.isConfirmed
+                    ) { openNext(next) }
                 }
                 Button(next == nil ? "Back to inbox" : "Inbox", action: close)
                     .font(.body.weight(.semibold))

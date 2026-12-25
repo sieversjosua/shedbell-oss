@@ -6,6 +6,8 @@ struct FocusCard: View {
     let request: HelpRequest
     /// Which shed it's on, when there are several.
     var shedName: String?
+    /// False: from the last time the app ran.
+    var isConfirmed = true
     let open: () -> Void
 
     var body: some View {
@@ -27,7 +29,7 @@ struct FocusCard: View {
                         }
                     }
                     Spacer(minLength: 8)
-                    WaitingAge(date: request.createdAt)
+                    WaitingAge(date: request.createdAt, isConfirmed: isConfirmed)
                 }
 
                 Text(request.reason)
@@ -64,6 +66,7 @@ struct FocusCard: View {
         if let context = request.context { parts.append(context) }
         if request.ask != nil { parts.append("Wants an answer back") }
         if let shedName { parts.append("On \(shedName)") }
+        if !isConfirmed { parts.append("Not confirmed yet") }
         return parts.joined(separator: ", ")
     }
 }
@@ -72,6 +75,7 @@ struct FocusCard: View {
 struct ThenRow: View {
     let request: HelpRequest
     var shedName: String?
+    var isConfirmed = true
     let open: () -> Void
 
     var body: some View {
@@ -92,7 +96,7 @@ struct ThenRow: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 VStack(alignment: .trailing, spacing: 4) {
-                    WaitingAge(date: request.createdAt)
+                    WaitingAge(date: request.createdAt, isConfirmed: isConfirmed)
                     if request.ask != nil {
                         Image(systemName: "arrow.uturn.backward")
                             .font(.caption.weight(.bold))
@@ -107,19 +111,21 @@ struct ThenRow: View {
         }
         .buttonStyle(PressableStyle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel([request.reason, request.context, request.ask != nil ? "Wants an answer back" : nil]
+        .accessibilityLabel([request.reason, request.context, request.ask != nil ? "Wants an answer back" : nil,
+                              isConfirmed ? nil : "Not confirmed yet"]
             .compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(.isButton)
     }
 }
 
-/// How long an agent has been waiting: an orange dot and "4 min".
+/// How long an agent has been waiting: an orange dot and "4 min", grey until its shed confirms it.
 struct WaitingAge: View {
     let date: Date?
+    var isConfirmed = true
 
     var body: some View {
         HStack(spacing: 5) {
-            Circle().fill(Theme.waiting).frame(width: 7, height: 7)
+            Circle().fill(isConfirmed ? Theme.waiting : Theme.line).frame(width: 7, height: 7)
             if let date { RelativeAge(date: date) }
         }
         .font(.footnote.weight(.medium))
