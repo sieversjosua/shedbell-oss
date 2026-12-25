@@ -20,12 +20,15 @@ final class FakeShed: ShedService, @unchecked Sendable {
     private var _reports: [Data] = []
     private var _emit: (@Sendable (StreamEvent) -> Void)?
     private let onInbox: (@Sendable (UInt64?) async throws -> InboxSnapshot)?
+    private let onLookup: (@Sendable () -> Void)?
 
     init(
         _ id: String, name: String? = nil, requests: [HelpRequest] = [], failure: ShedError? = nil,
-        delay: Duration = .zero, onInbox: (@Sendable (UInt64?) async throws -> InboxSnapshot)? = nil
+        delay: Duration = .zero, onInbox: (@Sendable (UInt64?) async throws -> InboxSnapshot)? = nil,
+        onLookup: (@Sendable () -> Void)? = nil
     ) {
         self.onInbox = onInbox
+        self.onLookup = onLookup
         self.id = id
         displayName = name ?? id
         self.requests = requests
@@ -94,6 +97,7 @@ final class FakeShed: ShedService, @unchecked Sendable {
 
     func request(id: String) async throws -> HelpRequest {
         lock.withLock { _lookups += 1 }
+        onLookup?()
         guard let request = try await answer().first(where: { $0.id == id }) else { throw ShedError.notFound }
         return request
     }

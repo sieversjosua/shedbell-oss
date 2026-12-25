@@ -146,6 +146,77 @@ final class MultiShedTests: XCTestCase {
         XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
     }
 
+    /// The tap also wakes this iPhone's Tailscale; until it's up, every request fails at once.
+    func testLocatorAsksAgainWhileTheNetworkWakesUp() async {
+        for (networkBack, opensAfter) in [(200, 300), (1_000, 1_300), (3_000, 3_300)] {
+            let mini = FakeShed("mini", failure: .unreachable)
+            let book = FakeShed("book", requests: [pending("r_b", at: 2)], failure: .hostNotFound)
+            let clock = SkippingClock { elapsed in
+                if elapsed >= .milliseconds(networkBack) { book.fail(with: nil) }
+            }
+            guard case .found(let shed, _) = await RequestLocator.locate("r_b", on: [mini, book], clock: clock) else {
+                XCTFail("network back after \(networkBack) ms: should be found")
+                continue
+            }
+            XCTAssertEqual(shed.id, "book")
+            XCTAssertEqual(clock.elapsed, .milliseconds(opensAfter))
+        }
+    }
+
+    func testLocatorAsksOnceWhenAnyShedAnswers() async {
+        // An HTTP error is an answer too: the network works.
+        for answering in [FakeShed("mini"), FakeShed("mini", failure: .forbidden)] {
+            let book = FakeShed("book", failure: .unreachable)
+            let clock = SkippingClock()
+            guard case .missing(let unanswered, _) = await RequestLocator.locate("r_b", on: [answering, book], clock: clock) else {
+                return XCTFail("nobody has it")
+            }
+            XCTAssertEqual(unanswered.last?.id, "book")
+            XCTAssertEqual([answering.lookups, book.lookups], [1, 1])
+            XCTAssertEqual(clock.elapsed, .zero)
+        }
+    }
+
+    func testLocatorGivesUpWhenEveryShedStaysDown() async {
+        let mini = FakeShed("mini", failure: .unreachable)
+        let book = FakeShed("book", failure: .unreachable)
+        let clock = SkippingClock()
+        guard case .missing(let unanswered, _) = await RequestLocator.locate("r_b", on: [mini, book], clock: clock) else {
+            return XCTFail("nobody answered")
+        }
+        XCTAssertEqual(unanswered.map(\.id), ["mini", "book"])
+        XCTAssertEqual([mini.lookups, book.lookups], [4, 4])
+        XCTAssertEqual(clock.elapsed, .milliseconds(3_300))
+    }
+
+    func testLocatorStartsNoLateRoundWhenShedsTimeOut() async {
+        let clock = SkippingClock()
+        let mini = FakeShed("mini", failure: .unreachable, onLookup: { clock.skip(.seconds(3)) })
+        let book = FakeShed("book", failure: .unreachable)
+        guard case .missing = await RequestLocator.locate("r_b", on: [mini, book], clock: clock) else {
+            return XCTFail("nobody answered")
+        }
+        XCTAssertEqual([mini.lookups, book.lookups], [2, 2], "a third round would start after 7.3 s")
+        XCTAssertEqual(clock.elapsed, .milliseconds(6_300))
+    }
+
+    func testCancellingTheLocatorEndsItsWait() async {
+        let mini = FakeShed("mini", failure: .unreachable)
+        let book = FakeShed("book", failure: .unreachable)
+        let waiting = expectation(description: "waiting to ask again")
+        let clock = SkippingClock { _ in
+            waiting.fulfill()
+            try? await Task.sleep(for: .seconds(60))
+        }
+        let start = ContinuousClock.now
+        let locating = Task { await RequestLocator.locate("r_b", on: [mini, book], clock: clock) }
+        await fulfillment(of: [waiting], timeout: 5)
+        locating.cancel()
+        _ = await locating.value
+        XCTAssertEqual([mini.lookups, book.lookups], [1, 1])
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(30))
+    }
+
     func testPushTapOpensTheOwningShed() async throws {
         let (model, mini, book) = makeModel(
             mini: [pending("r_a", at: 1)], book: [pending("r_b", at: 2)])
@@ -272,5 +343,31 @@ final class MultiShedTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(20))
         }
+    }
+}
+
+/// A clock that skips its waits: time jumps ahead, then `onWait` runs with the time since the start.
+private final class SkippingClock: Clock, @unchecked Sendable {
+    private let lock = NSLock()
+    private let start = ContinuousClock.now
+    private var _elapsed: Duration = .zero
+    private let onWait: @Sendable (Duration) async -> Void
+
+    init(onWait: @escaping @Sendable (Duration) async -> Void = { _ in }) {
+        self.onWait = onWait
+    }
+
+    var elapsed: Duration { lock.withLock { _elapsed } }
+    var now: ContinuousClock.Instant { start + elapsed }
+    var minimumResolution: Duration { .zero }
+
+    func skip(_ duration: Duration) {
+        lock.withLock { _elapsed += duration }
+    }
+
+    func sleep(until deadline: ContinuousClock.Instant, tolerance: Duration?) async throws {
+        skip(deadline - now)
+        await onWait(elapsed)
+        try Task.checkCancellation()
     }
 }
