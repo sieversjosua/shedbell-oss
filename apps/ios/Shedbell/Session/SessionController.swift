@@ -77,6 +77,8 @@ final class SessionController: ObservableObject {
     private var retryTask: Task<Void, Never>?
     /// Tests give it their own time.
     var watch = ShedWatch()
+    /// Tests take their time to find out.
+    var explain: @MainActor (ShedError, String) async -> String = { await ShedReachability.explain($0, shedName: $1) }
     private var watchTask: Task<Void, Never>?
     /// Another device opened a session on this shed: only the human reconnects, not a return to
     /// the foreground, or the two devices take the stream from each other.
@@ -94,6 +96,8 @@ final class SessionController: ObservableObject {
         request = route.request
         self.shed = shed
     }
+
+    deinit { watchTask?.cancel() }
 
     var key: RequestKey { RequestKey(shed: shed.id, request: requestID) }
 
@@ -184,10 +188,11 @@ final class SessionController: ObservableObject {
     /// Next to the attempts, until the shed answers. Also loads the request's details.
     private func watchShed() {
         guard watchTask == nil else { return }
-        watchTask = Task { [weak self, watch, shed, requestID] in
+        watchTask = Task { [weak self, watch, explain, shed, requestID] in
             let answer = await watch.answer(about: requestID, from: shed) { error in
-                let reason = await ShedReachability.explain(error, shedName: shed.displayName)
-                guard !Task.isCancelled, let self, self.unreachable != reason else { return }
+                let reason = await explain(error, shed.displayName)
+                // Only while someone is there to take it back: no attempt starts until then.
+                guard !Task.isCancelled, let self, self.watchTask != nil, self.unreachable != reason else { return }
                 self.log.info("the shed doesn't answer: \(String(describing: error), privacy: .public)")
                 self.unreachable = reason
             }
@@ -446,7 +451,10 @@ final class SessionController: ObservableObject {
         } catch ShedError.unreachable {
             guard attempt == generation else { return }
             // Often this iPhone's Tailscale, not the shed: say which, if retrying doesn't help.
-            connectionLost(await ShedReachability.explain(.unreachable, shedName: shed.displayName))
+            let reason = await explain(.unreachable, shed.displayName)
+            // Left meanwhile: trying again would never end.
+            guard attempt == generation else { return }
+            connectionLost(reason)
             await refreshRequest()
         } catch ShedError.server(422, let message?) {
             guard attempt == generation else { return }
