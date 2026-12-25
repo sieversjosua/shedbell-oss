@@ -26,6 +26,10 @@ struct SessionView: View {
     @State private var doneNote = ""
     /// A passkey QR code currently on the shed's screen.
     @State private var passkeyLink: URL?
+    /// A code already dealt with: it stays readable a moment longer than its prompt.
+    @State private var usedPasskeyLink: URL?
+    /// The code has been up for a moment. On Linux the shed's own question follows it and decides.
+    @State private var passkeyLinkSettled = false
     @State private var passkeyHandoffFailed = false
     /// Demo only: how the trackpad works, until the first click.
     @State private var showGestureHint = true
@@ -108,7 +112,17 @@ struct SessionView: View {
         .persistentSystemOverlays(.hidden)
         .animation(.easeInOut(duration: 0.2), value: session.phase)
         .animation(.easeInOut(duration: 0.2), value: isZoomed)
-        .animation(.spring(duration: 0.3), value: passkeyLink)
+        .animation(.spring(duration: 0.3), value: showsDeadEnd)
+        .animation(.spring(duration: 0.3), value: session.passkeys.isShown)
+        .task(id: passkeyLink) {
+            passkeyLinkSettled = false
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { passkeyLinkSettled = passkeyLink != nil }
+        }
+        .onChange(of: session.passkeys.question?.id) { _, id in
+            if id == nil { usedPasskeyLink = passkeyLink }
+        }
+        .sheet(isPresented: Binding { session.passkeys.isShown } set: { session.passkeys.isShown = $0 }) { PasskeySheet(prompt: session.passkeys) }
         .animation(.spring(duration: 0.3), value: session.copyNotice)
         .sensoryFeedback(trigger: session.copyNotice) { _, notice in
             notice.map { $0.succeeded ? .success : .warning }
@@ -701,31 +715,43 @@ struct SessionView: View {
 
     // MARK: - Passkey QR
 
+    /// A prompt nothing in Shedbell can answer.
+    private var showsDeadEnd: Bool {
+        guard session.phase == .live else { return false }
+        if session.passkeys.question != nil { return session.passkeys.isMissing }
+        return passkeyLinkSettled && passkeyLink != usedPasskeyLink
+    }
+
     @ViewBuilder private var passkeyBanner: some View {
-        if let link = passkeyLink {
-            Button {
-                UIApplication.shared.open(link) { opened in
-                    if !opened { passkeyHandoffFailed = true }
-                }
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "person.badge.key.fill")
-                        .font(.title3)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Approve passkey with this iPhone")
-                            .font(.subheadline.weight(.semibold))
-                        Text("Works when this iPhone is near the Mac")
-                            .font(.caption)
-                            .foregroundStyle(Theme.muted)
-                    }
-                }
-                .foregroundStyle(.black)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .glass(interactive: true, in: Capsule(), raised: true)
+        let prompt = session.passkeys
+        if showsDeadEnd {
+            PasskeyDeadEnd(
+                site: prompt.question?.site,
+                shedName: session.shed.displayName,
+                nearby: passkeyLink.map { link in
+                    { UIApplication.shared.open(link) { if !$0 { passkeyHandoffFailed = true } } }
+                },
+                otherWay: {
+                    // Closes the browser's dialog; the page behind it has its other ways.
+                    usedPasskeyLink = passkeyLink
+                    session.send(.key(.escape))
+                })
+                .padding(.top, barsFloat ? 72 : 10)
+                .transition(.move(edge: .top).combined(with: .opacity))
+        } else if let question = prompt.question, !prompt.isShown, !prompt.isMissing {
+            Button { prompt.isShown = true } label: {
+                Label(question.kind == .make ? "Save passkey for \(question.site)" : "Sign in to \(question.site)",
+                      systemImage: "person.badge.key.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.black)
+                    .lineLimit(1)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
+                    .glass(interactive: true, in: Capsule(), raised: true)
             }
             .buttonStyle(.plain)
-            .padding(.top, 72)
+            .padding(.horizontal, 16)
+            .padding(.top, barsFloat ? 72 : 10)
             .transition(.move(edge: .top).combined(with: .opacity))
         }
     }

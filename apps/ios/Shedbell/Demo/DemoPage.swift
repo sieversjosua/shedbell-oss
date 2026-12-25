@@ -119,7 +119,7 @@ struct DemoPage: Equatable, Sendable {
             }
         case .key(let key):
             effect = press(key)
-        case .login, .onePassword, .keyCombo, .bye:
+        case .login, .onePassword, .keyCombo, .passkeys, .passkey, .bye:
             break // The transport handles login requests.
         }
         hover = pointer.value.flatMap { element(at: $0) }
