@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -19,6 +19,10 @@ const CANDIDATES: [&str; 4] = [
     "/usr/bin/tailscale",
 ];
 const WHOIS_TTL: Duration = Duration::from_secs(300);
+/// How long "no login" is remembered: long enough that a retrying phone can't start a process per
+/// request, short enough that a Tailscale hiccup doesn't lock the owner out. It also covers "peer
+/// not found", which Tailscale says about every address while it is still starting.
+const WHOIS_RETRY: Duration = Duration::from_secs(1);
 /// Polling cadence of the background refresh while the node is up / down.
 pub const REFRESH_UP: Duration = Duration::from_secs(15);
 pub const REFRESH_DOWN: Duration = Duration::from_secs(3);
@@ -56,8 +60,11 @@ pub struct Tailscale {
     error: Mutex<Option<String>>,
     /// Consecutive failed probes that didn't prove Tailscale down (CLI timeout, empty output).
     blips: std::sync::atomic::AtomicU32,
-    whois_cache: Mutex<HashMap<IpAddr, (Instant, Option<String>)>>,
+    whois_cache: Mutex<HashMap<IpAddr, Arc<WhoisSlot>>>,
 }
+
+/// The last answer for one address. Locked while a lookup runs, so parallel callers share it.
+type WhoisSlot = tokio::sync::Mutex<Option<(Instant, Option<String>)>>;
 
 impl Tailscale {
     /// Never fails: call `refresh` to learn the node.
@@ -209,24 +216,39 @@ impl Tailscale {
     /// Login name of the user owning the tailnet node at `ip`, if any.
     pub async fn whois(&self, ip: IpAddr) -> Option<String> {
         let cli = cli()?;
-        if let Some((at, login)) = self.cache().get(&ip) {
-            if at.elapsed() < WHOIS_TTL {
+        self.whois_cached(ip, async move {
+            let out = run(cli, &["whois", "--json", &ip.to_string()]).await.ok()?;
+            let whois: Value = serde_json::from_str(&out).ok()?;
+            whois["UserProfile"]["LoginName"].as_str().map(str::to_string)
+        })
+        .await
+    }
+
+    /// The remembered answer for `ip`, else the one `lookup` gives. One lookup per address at a time.
+    async fn whois_cached(&self, ip: IpAddr, lookup: impl Future<Output = Option<String>> + Send + 'static) -> Option<String> {
+        let slot = self
+            .whois_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(ip)
+            .or_default()
+            .clone();
+        let mut answer = slot.lock_owned().await;
+        if let Some((at, login)) = &*answer {
+            let keep = if login.is_some() { WHOIS_TTL } else { WHOIS_RETRY };
+            if at.elapsed() < keep {
                 return login.clone();
             }
         }
-        let login = run(cli, &["whois", "--json", &ip.to_string()])
-            .await
-            .ok()
-            .and_then(|out| serde_json::from_str::<Value>(&out).ok())
-            .and_then(|v| v["UserProfile"]["LoginName"].as_str().map(str::to_string));
-        self.cache().insert(ip, (Instant::now(), login.clone()));
-        login
-    }
-
-    fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, (Instant, Option<String>)>> {
-        self.whois_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        // Its own task: a caller that hangs up doesn't make the others start over.
+        tokio::spawn(async move {
+            let login = lookup.await;
+            *answer = Some((Instant::now(), login.clone()));
+            login
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 
@@ -265,6 +287,8 @@ async fn run(cli: &str, args: &[&str]) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::sync::Semaphore;
 
     /// Mimics the macOS app binary since Tailscale 1.104.5: without a terminal-ish environment or
     /// `TAILSCALE_BE_CLI` it tries to start the GUI and exits 0 with no status. The daemon runs
@@ -296,5 +320,64 @@ mod tests {
         assert_eq!(node.ip, "100.101.102.103".parse::<IpAddr>().unwrap());
         assert_eq!(node.host, "mac.tail.ts.net");
         assert_eq!(node.owner_login, "owner@github");
+    }
+
+    const PHONE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 1));
+    const OTHER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 2));
+
+    /// A lookup that counts its runs and answers once `gate` has a permit.
+    fn lookup(runs: &Arc<AtomicU32>, gate: &Arc<Semaphore>, login: Option<&str>) -> impl Future<Output = Option<String>> + Send + 'static {
+        let (runs, gate, login) = (runs.clone(), gate.clone(), login.map(str::to_string));
+        async move {
+            runs.fetch_add(1, Ordering::Relaxed);
+            gate.acquire().await.unwrap().forget();
+            login
+        }
+    }
+
+    async fn soon<T>(f: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), f).await.expect("whois still waits")
+    }
+
+    #[tokio::test]
+    async fn failed_whois_is_retried_and_a_login_is_kept() {
+        let (ts, runs, open) = (Tailscale::new(), Arc::default(), Arc::new(Semaphore::new(9)));
+        assert_eq!(ts.whois_cached(PHONE, lookup(&runs, &open, None)).await, None);
+        // A retry right away is refused without another process.
+        assert_eq!(ts.whois_cached(PHONE, lookup(&runs, &open, Some("owner"))).await, None);
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        tokio::time::sleep(WHOIS_RETRY).await;
+        assert_eq!(ts.whois_cached(PHONE, lookup(&runs, &open, Some("owner"))).await.as_deref(), Some("owner"));
+        tokio::time::sleep(WHOIS_RETRY).await;
+        assert_eq!(ts.whois_cached(PHONE, lookup(&runs, &open, None)).await.as_deref(), Some("owner"));
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn parallel_callers_share_one_whois_even_if_the_first_hangs_up() {
+        let (ts, runs, gate) = (Arc::new(Tailscale::new()), Arc::default(), Arc::new(Semaphore::new(0)));
+        let mut callers: Vec<_> = (0..10)
+            .map(|_| {
+                let (ts, lookup) = (ts.clone(), lookup(&runs, &gate, Some("owner")));
+                tokio::spawn(async move { ts.whois_cached(PHONE, lookup).await })
+            })
+            .collect();
+        soon(async {
+            while runs.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let first = callers.remove(0);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        // The hanging lookup holds up nobody else.
+        let open = Arc::new(Semaphore::new(1));
+        assert_eq!(soon(ts.whois_cached(OTHER, lookup(&Arc::default(), &open, Some("guest")))).await.as_deref(), Some("guest"));
+        gate.add_permits(10);
+        for caller in callers {
+            assert_eq!(soon(caller).await.unwrap().as_deref(), Some("owner"));
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
 }

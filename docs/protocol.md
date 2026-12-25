@@ -39,7 +39,8 @@ change it first, then the code.
 ## Tailnet API (`<shed tailnet IP>:8640`, HTTP; Tailscale encrypts the transport)
 
 Every request is checked with `tailscale whois <remote ip>`: the caller's `UserProfile.LoginName` must
-equal the shed owner's. Others get 403.
+equal the shed owner's. Others get 403. The shed remembers a login for 5 minutes. When `whois` fails or
+names nobody (Tailscale is restarting), the caller gets 403 too, and the shed asks again after a second.
 
 | method | path | body | response |
 |---|---|---|---|
