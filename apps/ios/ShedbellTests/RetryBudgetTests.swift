@@ -44,6 +44,9 @@ final class RetryBudgetTests: XCTestCase {
 /// The shed ending a session on purpose is final until the human reconnects.
 @MainActor
 final class SessionEndTests: XCTestCase {
+    /// Every quiet retry would be over within 70 ms.
+    private let quickRetries = SessionController.Timing(retryDelays: RetryBudget.delays.map { _ in .milliseconds(10) })
+
     func testShortCanvasKeepsItsAspectAndResizesOnlyOnReconnect() {
         let shed = FakeShed("a", requests: [pending("r_1", at: 1)])
         let session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed)
@@ -111,12 +114,12 @@ final class SessionEndTests: XCTestCase {
     func testReplacedSessionWaitsForTheHuman() async throws {
         let shed = FakeShed("a", requests: [pending("r_1", at: 1)])
         shed.stream([.connected, .ended(reason: "replaced")])
-        let session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed)
+        let session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed, timing: quickRetries)
         session.start()
         try await waitUntil { session.phase == .disconnected("Opened on another device.") }
         session.scenePhaseChanged(.active)
-        // Longer than the first quiet retries.
-        try await Task.sleep(for: .milliseconds(1500))
+        // Longer than all the quiet retries.
+        try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(session.phase, .disconnected("Opened on another device."))
         XCTAssertEqual(shed.opens, 1)
 
@@ -128,10 +131,10 @@ final class SessionEndTests: XCTestCase {
     func testClosedSessionIsNotRetried() async throws {
         let shed = FakeShed("a", requests: [pending("r_1", at: 1)])
         shed.stream([.connected, .ended(reason: "closed")])
-        let session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed)
+        let session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed, timing: quickRetries)
         session.start()
         try await waitUntil { session.phase == .disconnected("The session ended.") }
-        try await Task.sleep(for: .milliseconds(1500))
+        try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(shed.opens, 1)
         session.stop()
     }

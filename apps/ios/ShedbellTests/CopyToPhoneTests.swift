@@ -5,7 +5,8 @@ import XCTest
 @MainActor
 final class CopyToPhoneTests: XCTestCase {
     private let shed = FakeShed("a", name: "studio", requests: [pending("r_1", at: 1)])
-    private lazy var session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed)
+    private var timing = SessionController.Timing()
+    private lazy var session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed, timing: timing)
 
     private func goLive() async throws {
         UIPasteboard.general.string = "from the phone"
@@ -19,6 +20,7 @@ final class CopyToPhoneTests: XCTestCase {
     }
 
     func testCopyKeyBringsTheTextHere() async throws {
+        timing.copyNotice = .milliseconds(300)
         try await goLive()
         session.send(.key(.copy))
         shed.copy("ABCD-1234")
@@ -49,6 +51,7 @@ final class CopyToPhoneTests: XCTestCase {
     }
 
     func testCopyKeyWithoutASelectionSaysSo() async throws {
+        timing.copyCheck = .milliseconds(50)
         try await goLive()
         session.send(.key(.copy))
         try await waitUntil { self.session.copyNotice != nil }

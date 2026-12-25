@@ -10,8 +10,13 @@ struct RetryBudget {
     ]
     static let stableAfter: Duration = .seconds(25)
 
+    private let delays: [Duration]
     private var used = 0
     private var upSince: ContinuousClock.Instant?
+
+    init(delays: [Duration] = Self.delays) {
+        self.delays = delays
+    }
 
     /// The human asked for a fresh connection.
     mutating func reset() {
@@ -29,11 +34,11 @@ struct RetryBudget {
     mutating func nextDelay(at now: ContinuousClock.Instant = .now) -> Duration? {
         if let upSince, now - upSince >= Self.stableAfter { used = 0 }
         upSince = nil
-        guard used < Self.delays.count else {
+        guard used < delays.count else {
             used = 0
             return nil
         }
         defer { used += 1 }
-        return Self.delays[used]
+        return delays[used]
     }
 }
