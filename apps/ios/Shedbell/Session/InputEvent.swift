@@ -68,6 +68,9 @@ enum InputEvent {
     /// Any key the shed knows by name (`"z"`, `"f5"`, `"enter"`) with modifiers (`"cmd"`, `"shift"`,
     /// `"alt"`, `"ctrl"`): a real keyboard's shortcuts, sent as they are pressed.
     case keyCombo(String, mods: [String])
+    /// This app can answer the passkey prompts of browsers on the shed.
+    case passkeys
+    case passkey(PasskeyAnswer)
     /// The human left the session: the shed ends it now instead of waiting for them to come back.
     case bye
 
@@ -111,6 +114,10 @@ enum InputEvent {
             data = try? Self.encoder.encode(KeyPress(k: key.wire.k, mods: key.wire.mods))
         case .keyCombo(let key, let mods):
             data = try? Self.encoder.encode(KeyPress(k: key, mods: mods))
+        case .passkeys:
+            data = try? Self.encoder.encode(Passkeys())
+        case .passkey(let answer):
+            data = try? Self.encoder.encode(answer)
         case .bye:
             data = try? Self.encoder.encode(Bye())
         }
@@ -171,6 +178,10 @@ enum InputEvent {
     private struct OnePassword: Encodable {
         let t = "onepassword"
         let target: AutofillTarget
+    }
+
+    private struct Passkeys: Encodable {
+        let t = "passkeys"
     }
 
     private struct Bye: Encodable {

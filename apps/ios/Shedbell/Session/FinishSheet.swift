@@ -127,7 +127,7 @@ struct FinishSheet: View {
     }
 
     /// Before iOS 26 the sheet is a white card; from then on the system's own glass sheet.
-    private struct PlainSheet: ViewModifier {
+    struct PlainSheet: ViewModifier {
         func body(content: Content) -> some View {
             if #available(iOS 26, *) {
                 content
