@@ -51,6 +51,8 @@ targets:
         group: Shared
       - path: ../ios/Shedbell/Session/InputEvent.swift
         group: Shared
+      - path: ../ios/Shedbell/Passkeys/Passkey.swift
+        group: Shared
     preBuildScripts:
       - name: Build Rust core
         script: |
