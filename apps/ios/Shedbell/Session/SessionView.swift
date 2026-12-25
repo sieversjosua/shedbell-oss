@@ -77,11 +77,12 @@ struct SessionView: View {
             session.start(viewport: size, displayScale: displayScale)
         }
         .overlay { statusOverlay.padding(.bottom, keyboardOverlap) }
-        .overlay(alignment: .top) { passkeyBanner }
-        .overlay(alignment: .top) { copyNotice }
         .overlay(alignment: .bottom) { gestureHint.padding(.bottom, keyboardOverlap) }
         .overlay(alignment: .bottom) { fitButton.padding(.bottom, keyboardOverlap) }
         .ignoresSafeArea(.container, edges: bleedEdges)
+        // Like the top bar, clear of the Duo's column.
+        .overlay(alignment: .top) { passkeyBanner }
+        .overlay(alignment: .top) { copyNotice }
         .safeAreaInset(edge: .top, spacing: 0) {
             if session.loginFill.picker != nil {
                 Color.clear.frame(height: 0).background { barBackground(edge: .top) }
@@ -732,7 +733,9 @@ struct SessionView: View {
                     { UIApplication.shared.open(link) { if !$0 { passkeyHandoffFailed = true } } }
                 },
                 otherWay: {
-                    // Closes the browser's dialog; the page behind it has its other ways.
+                    // Closes the browser's dialog; the page behind it has its other ways. The card goes
+                    // at once, even if the browser is slow or keeps its dialog.
+                    prompt.reset()
                     usedPasskeyLink = passkeyLink
                     session.send(.key(.escape))
                 })

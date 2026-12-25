@@ -61,11 +61,13 @@ pub fn window_asks_for(target: &crate::window::Target, site: &str) -> bool {
     let (pid, title) = match target.window_id {
         0 => match crate::window::front() {
             Some((pid, title)) => (pid, Some(title)),
-            None => return true,
+            None => return false,
         },
         window => (target.pid, crate::window::title_of(window)),
     };
-    title.and_then(|title| crate::atspi::asks_for(pid, &title, site)).unwrap_or(true)
+    // A page still loading, or a busy browser, can't be read for a moment. That is no yes: another
+    // window's prompt would come up here. The next look decides.
+    title.and_then(|title| crate::atspi::asks_for(pid, &title, site)).unwrap_or(false)
 }
 
 /// A new session looks for its page's login field anew.

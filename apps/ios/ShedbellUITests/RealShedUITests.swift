@@ -417,7 +417,7 @@ final class RealShedUITests: XCTestCase {
     }
 
     /// The iPhone as the browser's security key: no passkey yet, save one, sign in twice, delete it.
-    /// Needs a Linux shed and Face ID enrolled in the simulator.
+    /// Needs a Linux shed and Face ID or Touch ID enrolled in the simulator.
     func testNPasskeys() throws {
         deletePasskey()
         try open(page: "Test Passkey")
@@ -433,20 +433,20 @@ final class RealShedUITests: XCTestCase {
         note("card gone", eventually { !otherWay.exists })
 
         try click("make")
-        try confirmPasskey("Save with Face ID", shot: "N-save", cancelFirst: true)
+        try confirmPasskey("Save", shot: "N-save", cancelFirst: true)
         note("saved", eventually(timeout: 8) { !self.events("made").isEmpty }, "\(events("made").last?["ms"] ?? "")")
         shot("N-saved")
 
         for (button, name) in [("get", "N-sign-in"), ("getid", "N-second-step")] {
             began = Date()
             try click(button)
-            try confirmPasskey("Sign in with Face ID", shot: name)
+            try confirmPasskey("Sign in", shot: name)
             note("signed in", eventually(timeout: 8) { self.events("signed").last?["valid"] as? Bool == true },
                  "\(events("signed").last?["ms"] ?? "")")
         }
         Thread.sleep(forTimeInterval: 2)
         shot("N-done")
-        note("nothing left on screen", !otherWay.exists && !app.buttons["Sign in with Face ID"].exists)
+        note("nothing left on screen", !otherWay.exists && !confirmButton("Sign in").exists)
         report("passkeys")
 
         note("listed in Settings, then deleted", deletePasskey(shot: "N-settings"))
@@ -468,7 +468,7 @@ final class RealShedUITests: XCTestCase {
     }
 
     private func confirmPasskey(_ label: String, shot name: String, cancelFirst: Bool = false) throws {
-        let confirm = app.buttons[label]
+        let confirm = confirmButton(label)
         note("sheet up", confirm.waitForExistence(timeout: 6))
         Thread.sleep(forTimeInterval: 0.6)
         shot(name)
@@ -488,7 +488,12 @@ final class RealShedUITests: XCTestCase {
             .matching(NSPredicate(format: "label IN {'OK', 'Allow', 'Erlauben'}")).firstMatch
         if allow.waitForExistence(timeout: 1.5) { allow.tap() }
         Thread.sleep(forTimeInterval: 1)
-        notify_post("com.apple.BiometricKit_Sim.pearl.match")
+        for sensor in ["pearl", "fingerTouch"] { notify_post("com.apple.BiometricKit_Sim.\(sensor).match") }
+    }
+
+    /// "Save with Face ID", or Touch ID on an iPhone that has that.
+    private func confirmButton(_ verb: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label IN %@", ["Face ID", "Touch ID"].map { "\(verb) with \($0)" })).firstMatch
     }
 
     // MARK: What a person does
