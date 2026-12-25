@@ -71,6 +71,9 @@ const USAGE: &str = "shedbell: ring the owner's iPhone when an agent needs a hum
       Prints the final request as JSON: status resolved | declined | cancelled, note, answer.
       Still pending after --wait? It stays on the phone: withdraw it when you no longer need it.
       It ends by itself after --expires, or 12 hours after the last wait.
+  shedbell wait ID [--wait SECONDS]
+      Wait on a request that is still open (default 25 minutes) and print it. Run it in the background
+      to work on meanwhile.
   shedbell list         requests still open on this machine
   shedbell cancel ID…   withdraw requests nobody needs any more
   shedbell mcp          MCP server (stdio) with request_human / wait_for_human /
@@ -110,6 +113,7 @@ async fn main() {
         None | Some("daemon") => daemon().await,
         Some("mcp") => mcp::serve().await,
         Some("request") => request(&args[1..]).await,
+        Some("wait") => wait_for_request(&args[1..]).await,
         Some("list") => list_requests().await,
         Some("cancel") => cancel_requests(&args[1..]).await,
         Some("hook") => hook::run(&args[1..]).await,
@@ -447,25 +451,36 @@ async fn request(args: &[String]) {
         eprintln!("{}", warning.text());
     }
     let wait: u64 = flag("--wait").and_then(|w| w.parse().ok()).unwrap_or(300);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
-    let mut outage_started: Option<std::time::Instant> = None;
-    // The daemon may restart (an update) while we wait; requests survive that, so ride it out.
-    let done: serde_json::Value = loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now()).as_secs().max(1);
-        match client.get(format!("{base}/{id}/wait?timeout_s={remaining}")).send().await {
-            Ok(response) => break response.json().await.unwrap_or_default(),
-            Err(e) => {
-                let since = *outage_started.get_or_insert_with(std::time::Instant::now);
-                if since.elapsed() > std::time::Duration::from_secs(60) {
-                    eprintln!("daemon not reachable: {e}");
-                    std::process::exit(1);
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
+    finish_wait(&client, id, wait).await;
+}
+
+/// `shedbell wait ID [--wait SECONDS]`: for an agent's background command, so it can work on meanwhile.
+async fn wait_for_request(args: &[String]) {
+    // Ends by itself before a background command of Claude Code runs out (30 minutes).
+    const DEFAULT_WAIT: u64 = 25 * 60;
+    let seconds = match args {
+        [id] if !id.starts_with('-') => Some(DEFAULT_WAIT),
+        [id, flag, seconds] if !id.starts_with('-') && flag == "--wait" => seconds.parse().ok(),
+        _ => None,
+    };
+    let Some(seconds) = seconds else {
+        eprintln!("usage: shedbell wait ID [--wait SECONDS]   (see `shedbell list`)");
+        std::process::exit(2);
+    };
+    finish_wait(&reqwest::Client::new(), &args[0], seconds).await;
+}
+
+/// Waits and prints the request as JSON.
+async fn finish_wait(client: &reqwest::Client, id: &str, seconds: u64) {
+    let done = match mcp::wait_long(client, id, seconds).await {
+        Ok(done) => done,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
         }
     };
-    println!("{done}");
-    if done["status"] == "pending" {
-        eprintln!("Still open on the human's phone. No longer needed? Withdraw it: shedbell cancel {id}");
+    println!("{}", serde_json::to_string(&done).unwrap_or_default());
+    if done.status == protocol::Status::Pending {
+        eprintln!("Still open on the human's phone. Wait again: shedbell wait {id}. No longer needed? Withdraw it: shedbell cancel {id}");
     }
 }
