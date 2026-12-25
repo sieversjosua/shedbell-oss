@@ -14,3 +14,11 @@ serde_json = "1"
 
 [profile.release]
 debug = false
+
+# Full debug info was nearly half of `target/`, and every worktree has its own. Backtraces keep file
+# and line for this workspace. For a debugger session: CARGO_PROFILE_DEV_DEBUG=full cargo build
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
