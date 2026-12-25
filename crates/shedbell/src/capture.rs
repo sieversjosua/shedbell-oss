@@ -83,6 +83,7 @@ struct EncoderState {
     keyframe_retries: u32,
     /// Most recent capture, kept to answer keyframe requests on a static window.
     last_surface: Option<(IOSurface, CMTime, Instant)>,
+    sent: SentPicture,
 }
 
 impl EncoderState {
@@ -102,6 +103,92 @@ impl EncoderState {
     }
 }
 const NAL_IDR: u8 = 5;
+
+/// The encoder sharpens an unchanged picture over many frames, with pauses in between. It is done
+/// once the frames say "nothing changed" and stay exactly the same size: this many in a row the
+/// first time, then only a few at that known size (after a caret blinked, for example).
+const SETTLED_FRAMES: u32 = 15;
+const SETTLED_AGAIN_FRAMES: u32 = 3;
+/// Frames that change nothing are smaller than this. Pictures are only copied and compared after
+/// such a frame, so scrolling and video cost nothing extra.
+const SMALL_FRAME: usize = 1000;
+
+/// What the viewer already has. ScreenCaptureKit keeps delivering "complete" frames while an app
+/// redraws the same content, and encoding them again takes as long as a real change.
+#[derive(Default)]
+struct SentPicture {
+    /// The visible bytes of the last encoded picture (a copy: ScreenCaptureKit reuses its surfaces);
+    /// empty if it isn't known.
+    copy: Vec<u8>,
+    /// Size of the last encoded frame, and how many frames in a row had it.
+    size: usize,
+    repeats: u32,
+    /// Size of a frame that changes nothing, once the encoder has settled.
+    settled_size: Option<usize>,
+}
+
+impl SentPicture {
+    fn shows(&self, surface: &IOSurface) -> bool {
+        !self.copy.is_empty()
+            && with_visible_rows(surface, |rows| {
+                let mut sent = self.copy.as_slice();
+                for row in rows {
+                    match sent.strip_prefix(row) {
+                        Some(rest) => sent = rest,
+                        None => return false,
+                    }
+                }
+                sent.is_empty()
+            })
+            .unwrap_or(false)
+    }
+
+    fn is_settled(&self) -> bool {
+        self.repeats >= SETTLED_FRAMES
+            || (self.repeats >= SETTLED_AGAIN_FRAMES && self.settled_size == Some(self.size))
+    }
+
+    /// Notes an encode of `surface` that produced `size` bytes (0: dropped or failed).
+    fn encoded(&mut self, surface: &IOSurface, same: bool, size: usize) {
+        self.repeats = match size {
+            0 => 0,
+            _ if same && size == self.size => self.repeats + 1,
+            _ => 1,
+        };
+        self.size = size;
+        if !same {
+            self.copy.clear();
+        }
+        if self.copy.is_empty() && (1..SMALL_FRAME).contains(&size) {
+            let copy = &mut self.copy;
+            let _ = with_visible_rows(surface, |rows| rows.for_each(|row| copy.extend_from_slice(row)));
+        }
+        if self.repeats >= SETTLED_FRAMES {
+            self.settled_size = Some(size);
+        }
+    }
+}
+
+/// Reads a surface's visible bytes row by row, plane by plane, without the padding between rows.
+fn with_visible_rows<R>(surface: &IOSurface, read: impl FnOnce(&mut dyn Iterator<Item = &[u8]>) -> R) -> Option<R> {
+    let guard = surface.lock_read_only().ok()?;
+    let mut planes = Vec::new();
+    for plane in 0..surface.plane_count() {
+        let stride = surface.bytes_per_row_of_plane(plane);
+        // 420v: one byte per pixel of brightness, and two per pixel pair of colour.
+        let row = surface.width_of_plane(plane) * (plane + 1);
+        let height = surface.height_of_plane(plane);
+        let base = guard.base_address_of_plane(plane)?;
+        if row == 0 || row > stride || height == 0 {
+            return None;
+        }
+        // SAFETY: the plane has `height` rows of `stride` bytes, and stays mapped and locked for
+        // reading while `guard` lives, which is longer than the slices handed to `read`.
+        let bytes = unsafe { std::slice::from_raw_parts(base, stride * height) };
+        planes.push(bytes.chunks_exact(stride).map(move |line| &line[..row]));
+    }
+    Some(read(&mut planes.into_iter().flatten()))
+}
 
 /// A running capture. Dropping it stops capture and the encoder thread.
 pub struct Capture {
@@ -301,6 +388,7 @@ impl Pipeline {
                 last_encoded: None,
                 keyframe_retries: 0,
                 last_surface: None,
+                sent: SentPicture::default(),
             }),
             stats,
             frames,
@@ -352,9 +440,13 @@ impl Pipeline {
                     // Below ~1.2 Mbps, halve the frame rate so each frame keeps enough bits to stay legible.
                     let skip = state.bitrate < LOW_BITRATE
                         && state.last_encoded.is_some_and(|t| captured.duration_since(t) < HALF_RATE_INTERVAL);
-                    if !skip {
+                    let same = !skip && state.sent.shows(&surface);
+                    if same && state.sent.is_settled() && !self.stats.force_keyframe.load(Ordering::Relaxed) {
+                        self.stats.same_pictures.fetch_add(1, Ordering::Relaxed);
+                    } else if !skip {
                         let started = Instant::now();
-                        self.encode(&mut state, &surface, pts, captured, capture_us);
+                        let size = self.encode(&mut state, &surface, pts, captured, capture_us);
+                        state.sent.encoded(&surface, same, size);
                         if started.elapsed() > SLOW_ENCODE {
                             println!("[capture] encoder stalled {:?} (another app may be using it)", started.elapsed());
                         }
@@ -371,7 +463,9 @@ impl Pipeline {
                     // Presentation times must keep increasing; advance by the wall time since capture.
                     let now = Instant::now();
                     let pts = pts.add(CMTime::from_seconds(now.duration_since(at).as_secs_f64(), 1_000_000_000));
-                    self.encode(&mut state, &surface, pts, now, 0);
+                    let same = state.sent.shows(&surface);
+                    let size = self.encode(&mut state, &surface, pts, now, 0);
+                    state.sent.encoded(&surface, same, size);
                     state.last_surface = Some((surface, pts, now));
                 }
             }
@@ -380,8 +474,15 @@ impl Pipeline {
 
     /// Encodes one surface and forwards it. Honours keyframe requests, but never more often than
     /// KEYFRAME_MIN_GAP: on a lossy link, back-to-back keyframes are the fastest way to make
-    /// things worse.
-    fn encode(&self, state: &mut EncoderState, surface: &IOSurface, pts: CMTime, captured: Instant, capture_us: u64) {
+    /// things worse. Returns the size of the frame, or 0 if there is none.
+    fn encode(
+        &self,
+        state: &mut EncoderState,
+        surface: &IOSurface,
+        pts: CMTime,
+        captured: Instant,
+        capture_us: u64,
+    ) -> usize {
         let keyframe_allowed = state.last_keyframe.is_none_or(|t| captured.duration_since(t) >= KEYFRAME_MIN_GAP);
         let force = keyframe_allowed && self.stats.force_keyframe.swap(false, Ordering::Relaxed);
         let props = FrameProperties::new().with_force_key_frame(force);
@@ -396,7 +497,7 @@ impl Pipeline {
         self.busy_since.store(0, Ordering::Relaxed);
         if self.stop.load(Ordering::Relaxed) {
             // Replaced (possibly after hanging): a late frame from this encoder would confuse the decoder.
-            return;
+            return 0;
         }
         state.last_encoded = Some(captured);
         let encode_us = captured.elapsed().as_micros() as u64;
@@ -413,19 +514,19 @@ impl Pipeline {
             Ok(_) if !state.software && self.stats.simulate_stall.load(Ordering::Relaxed) => {
                 retry_keyframe(state);
                 self.encode_failed(state, captured, false);
-                return;
+                return 0;
             }
             Ok(e) if !e.data.is_empty() => e,
             Ok(_) => {
                 retry_keyframe(state);
                 self.encode_failed(state, captured, false);
-                return;
+                return 0;
             }
             Err(e) => {
                 eprintln!("encode error: {e:?}");
                 retry_keyframe(state);
                 self.encode_failed(state, captured, true);
-                return;
+                return 0;
             }
         };
         let Some(params) = encoded
@@ -435,7 +536,7 @@ impl Pipeline {
         else {
             eprintln!("encoded frame without parameter sets");
             self.encode_failed(state, captured, true);
-            return;
+            return 0;
         };
         state.failing_since = None;
         state.failures = 0;
@@ -449,7 +550,9 @@ impl Pipeline {
             retry_keyframe(state);
         }
         self.stats.record_frame(data.len(), keyframe, encode_us, capture_us);
+        let size = data.len();
         let _ = self.frames.send(Frame { data: data.into(), keyframe, captured });
+        size
     }
 
     /// Watchdog bookkeeping for an encode that produced nothing usable.
@@ -722,6 +825,111 @@ mod tests {
         let hung = h.pipeline.encoder_hung().expect("hang detected");
         println!("[test] encode call hung for {hung:?}");
         assert!(hung >= HANG_AFTER);
+        h.stop();
+    }
+
+    const NV12: u32 = 0x3432_3076;
+
+    /// A page of text-like marks in the format ScreenCaptureKit delivers, with or without a caret.
+    fn page(shape: Shape, seed: u32, caret: bool) -> IOSurface {
+        use apple_cf::iosurface::PlaneProperties;
+        let (width, height) = (shape.width as usize, shape.height as usize);
+        let stride = width.next_multiple_of(64);
+        let plane = |n: usize, offset: usize| PlaneProperties {
+            width: width / n,
+            height: height / n,
+            bytes_per_row: stride,
+            bytes_per_element: n,
+            offset,
+            size: stride * height / n,
+        };
+        let planes = [plane(1, 0), plane(2, stride * height)];
+        let bytes = stride * height * 3 / 2;
+        let surface = IOSurface::create_with_properties(width, height, NV12, 1, stride, bytes, Some(&planes)).unwrap();
+        let mut guard = surface.lock_read_write().unwrap();
+        let (luma, chroma) = (guard.base_address_of_plane_mut(0).unwrap(), guard.base_address_of_plane_mut(1).unwrap());
+        // SAFETY: both planes have the sizes given above and are locked for writing.
+        let (luma, chroma) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(luma, stride * height),
+                std::slice::from_raw_parts_mut(chroma, stride * height / 2),
+            )
+        };
+        luma.fill(235);
+        chroma.fill(128);
+        for (y, row) in luma.chunks_exact_mut(stride).enumerate().filter(|(y, _)| y % 24 < 14) {
+            let mut x = seed ^ (y as u32 / 24 + 1).wrapping_mul(2_654_435_761);
+            for dot in row[40..width - 40].chunks_exact_mut(3) {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if (x ^ (y as u32 % 24).wrapping_mul(0x9e37)) & 3 == 0 {
+                    dot[0] = 30;
+                    dot[1] = 90;
+                }
+            }
+            if caret && (72..86).contains(&y) {
+                row[20..22].fill(16);
+            }
+        }
+        drop(guard);
+        surface
+    }
+
+    impl Harness {
+        /// Delivers `picture` in fresh surfaces at 60 fps, as ScreenCaptureKit does while an app
+        /// redraws the same content; returns the frames that came out.
+        fn deliver(&mut self, picture: impl Fn() -> IOSurface, times: usize) -> Vec<Frame> {
+            // Two take turns, so that no picture is recognised by its surface.
+            let surfaces = [picture(), picture()];
+            for i in 0..times {
+                *self.pipeline.slot.lock().unwrap() = Some(Pending {
+                    surface: surfaces[i % 2].clone(),
+                    pts: CMTime::new(self.next_pts, 60),
+                    captured: Instant::now(),
+                    capture_us: 0,
+                });
+                self.next_pts += 1;
+                self.pipeline.ready.notify_one();
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            std::iter::from_fn(|| self.frames.try_recv().ok()).collect()
+        }
+    }
+
+    #[test]
+    fn an_unchanged_picture_is_sharpened_and_then_not_encoded_again() {
+        let mut h = Harness::start();
+        let still = || page(SHAPE, 7, false);
+        assert!(h.deliver(still, 150).len() > SETTLED_FRAMES as usize, "stopped before the picture was sharp");
+        assert_eq!(h.deliver(still, 30).len(), 0, "encoded a picture the viewer already has");
+
+        // The smallest change goes out with the first frame that has it, and settles much sooner.
+        let caret = h.deliver(|| page(SHAPE, 7, true), 30).len();
+        assert!((1..20).contains(&caret), "{caret} frames for a caret");
+        assert_eq!(h.deliver(|| page(SHAPE, 7, true), 10).len(), 0);
+        assert!(!h.deliver(|| page(SHAPE, 8, true), 1).is_empty(), "a new page was not sent");
+        h.stop();
+    }
+
+    #[test]
+    fn a_keyframe_request_is_answered_and_sharpened_while_the_picture_stays_the_same() {
+        let mut h = Harness::start();
+        let still = || page(SHAPE, 7, false);
+        h.deliver(still, 150);
+        assert_eq!(h.deliver(still, 10).len(), 0);
+        h.stats.force_keyframe.store(true, Ordering::Relaxed);
+        let frames = h.deliver(still, 150);
+        assert!(frames[0].keyframe, "no keyframe although the viewer asked");
+        assert!(frames.len() > SETTLED_AGAIN_FRAMES as usize, "the keyframe was never sharpened");
+        assert_eq!(h.deliver(still, 10).len(), 0);
+
+        // Nothing arrives from ScreenCaptureKit either: the encoder thread answers by itself.
+        h.stats.force_keyframe.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(h.frames.try_recv().is_ok_and(|f| f.keyframe));
+        assert!(h.deliver(still, 60).len() > 1, "the keyframe was never sharpened");
         h.stop();
     }
 }
