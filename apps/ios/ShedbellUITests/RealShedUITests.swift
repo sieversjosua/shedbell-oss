@@ -51,10 +51,10 @@ final class RealShedUITests: XCTestCase {
     /// A code from another app: leave, copy, come back. The code field waits, one tap pastes.
     func test2PasteCodeAfterSwitchingApps() throws {
         try open(page: "Test One Code")
-        note("offers a code", codeButton.waitForExistence(timeout: 3), codeButton.exists ? codeButton.label : nil)
+        note("offers a code", codeButton.appears(within: 3), codeButton.exists ? codeButton.label : nil)
         shot("2-code-field")
         switchAppsAndCopy("482913")
-        note("code field waits", app.webViews.textFields["Code"].waitForExistence(timeout: 3))
+        note("code field waits", app.webViews.textFields["Code"].appears(within: 3))
         shot("2-back")
         pasteKey()
         note("pasted", eventually { self.last("input", id: "code") == "482913" }, last("input", id: "code"))
@@ -64,10 +64,10 @@ final class RealShedUITests: XCTestCase {
 
     func test3PasteIntoSplitCode() throws {
         try open(page: "Test Split Code")
-        note("offers a code", codeButton.waitForExistence(timeout: 3))
+        note("offers a code", codeButton.appears(within: 3))
         UIPasteboard.general.string = "739120"
         tap(codeButton)
-        note("code field up", app.webViews.textFields["Code"].waitForExistence(timeout: 3))
+        note("code field up", app.webViews.textFields["Code"].appears(within: 3))
         shot("3-field")
         pasteKey()
         note("pasted", eventually { self.last("split", id: nil) == "739120" }, last("split", id: nil))
@@ -78,10 +78,10 @@ final class RealShedUITests: XCTestCase {
     /// A code read off another device and typed.
     func test8TypeCode() throws {
         try open(page: "Test One Code")
-        XCTAssertTrue(codeButton.waitForExistence(timeout: 3))
+        XCTAssertTrue(codeButton.appears(within: 3))
         tap(codeButton)
         let field = app.webViews.textFields["Code"]
-        note("code field up", field.waitForExistence(timeout: 3))
+        note("code field up", field.appears(within: 3))
         field.typeText("115599")
         shot("8-typed")
         tap(app.webViews.buttons["Fill"])
@@ -96,7 +96,7 @@ final class RealShedUITests: XCTestCase {
         showKeyboard()
         shot("9-keyboard")
         switchAppsAndCopy("jo.test@example.com")
-        note("keyboard still up", app.buttons["Hide keyboard"].waitForExistence(timeout: 2))
+        note("keyboard still up", app.buttons["Hide keyboard"].appears(within: 2))
         shot("9-back")
         pasteKey()
         note("pasted", eventually { self.last("input", id: "user") == "jo.test@example.com" }, last("input", id: "user"))
@@ -112,14 +112,14 @@ final class RealShedUITests: XCTestCase {
         try open(page: "Two Step Sign-In")
         try click("user")
         let login = app.buttons.matching(NSPredicate(format: "label CONTAINS 'AutoFill Login'")).firstMatch
-        note("offers a login", login.waitForExistence(timeout: 3))
+        note("offers a login", login.appears(within: 3))
         guard login.exists else { return }
         tap(login)
         fillLogin()
         note("user", eventually { self.last("input", id: "user") == "jo.test@example.com" }, last("input", id: "user"))
         try click("go")
         let password = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Type password'")).firstMatch
-        note("offers the password", password.waitForExistence(timeout: 5))
+        note("offers the password", password.appears(within: 5))
         shot("A-password")
         guard password.exists else { return report("two steps") }
         tap(password)
@@ -166,7 +166,7 @@ final class RealShedUITests: XCTestCase {
         type("before ")
         _ = http("GET", "http://127.0.0.1:\(port + 2)/freeze?4")
         type("during ")
-        note("says so", app.descendants(matching: .any).matching(NSPredicate(format: "label == 'No signal'")).firstMatch.waitForExistence(timeout: 3))
+        note("says so", app.descendants(matching: .any).matching(NSPredicate(format: "label == 'No signal'")).firstMatch.appears(within: 3))
         shot("D-frozen")
         Thread.sleep(forTimeInterval: 2)
         let back = Date()
@@ -201,12 +201,12 @@ final class RealShedUITests: XCTestCase {
     /// Two sites side by side in one browser: the code goes to the one asked about.
     func testFOtherHost() throws {
         try open(page: "Other Host Code")
-        note("offers a code", codeButton.waitForExistence(timeout: 3), codeButton.exists ? codeButton.label : nil)
+        note("offers a code", codeButton.appears(within: 3), codeButton.exists ? codeButton.label : nil)
         note("for the right site", codeButton.exists && codeButton.label.contains("localhost"))
         UIPasteboard.general.string = "246810"
         guard codeButton.exists else { return }
         tap(codeButton)
-        _ = app.webViews.textFields["Code"].waitForExistence(timeout: 3)
+        _ = app.webViews.textFields["Code"].appears(within: 3)
         pasteKey()
         note("pasted", eventually { self.last("input", id: "code") == "246810" }, last("input", id: "code"))
         shot("F-other")
@@ -281,7 +281,7 @@ final class RealShedUITests: XCTestCase {
         try open(page: "Test Sign-In")
         try click("user")
         let login = app.buttons.matching(NSPredicate(format: "label CONTAINS 'AutoFill Login'")).firstMatch
-        note("offers a login", login.waitForExistence(timeout: 3), login.exists ? login.label : nil)
+        note("offers a login", login.appears(within: 3), login.exists ? login.label : nil)
         shot("5-offer")
         guard login.exists else { return report("saved login") }
         tap(login)
@@ -299,7 +299,7 @@ final class RealShedUITests: XCTestCase {
         try open(page: "Test Sign-In")
         try click("user")
         let login = app.buttons.matching(NSPredicate(format: "label CONTAINS 'AutoFill Login'")).firstMatch
-        guard login.waitForExistence(timeout: 3) else { return note("offers a login", false) }
+        guard login.appears(within: 3) else { return note("offers a login", false) }
         tap(login)
         noteSavedLogins("first")
         for (name, sheet) in [("switched", false), ("switched with the sheet up", true)] {
@@ -311,9 +311,9 @@ final class RealShedUITests: XCTestCase {
             XCUIApplication(bundleIdentifier: "com.apple.mobilesafari").activate()
             Thread.sleep(forTimeInterval: 4)
             app.activate()
-            let kept = app.webViews.textFields["Username"].waitForExistence(timeout: 5)
+            let kept = app.webViews.textFields["Username"].appears(within: 5)
             note("\(name): fields still there", kept)
-            if !kept, login.waitForExistence(timeout: 5) { tap(login) }
+            if !kept, login.appears(within: 5) { tap(login) }
             noteSavedLogins(name)
         }
         report("login across apps")
@@ -338,8 +338,8 @@ final class RealShedUITests: XCTestCase {
     }
 
     private func noteSavedLogins(_ name: String) {
-        note("\(name): fields up", app.webViews.textFields["Username"].waitForExistence(timeout: 5))
-        note("\(name): saved logins on the keyboard", savedLogins.waitForExistence(timeout: 3), savedLogins.exists ? savedLogins.label : nil)
+        note("\(name): fields up", app.webViews.textFields["Username"].appears(within: 5))
+        note("\(name): saved logins on the keyboard", savedLogins.appears(within: 3), savedLogins.exists ? savedLogins.label : nil)
         shot("L-\(name.replacingOccurrences(of: " ", with: "-"))")
     }
 
@@ -352,7 +352,7 @@ final class RealShedUITests: XCTestCase {
         key("Copy on shed")
         let pressed = Date()
         let copied = app.staticTexts["Copied to this iPhone"]
-        note("says it's on the phone", copied.waitForExistence(timeout: 3), "\(ms(pressed)) ms")
+        note("says it's on the phone", copied.appears(within: 3), "\(ms(pressed)) ms")
         shot("6-copied")
         // Back into another field: what gets pasted is what was copied over there.
         try click("note")
@@ -381,7 +381,7 @@ final class RealShedUITests: XCTestCase {
         note("login offered", offer.waitForExistence(timeout: 3), offer.exists ? offer.label : "")
         let frame = offer.frame
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
-        note("fields up", app.webViews.textFields["Username"].waitForExistence(timeout: 5))
+        note("fields up", app.webViews.textFields["Username"].appears(within: 5))
         Thread.sleep(forTimeInterval: 1.5)
         tap(app.buttons["Cancel AutoFill"])
         Thread.sleep(forTimeInterval: 1.5)
@@ -506,9 +506,9 @@ final class RealShedUITests: XCTestCase {
         began = Date()
         app.launch()
         let launched = Date()
-        XCTAssertTrue(app.otherElements["sessionCanvas"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.otherElements["sessionCanvas"].appears(within: 10))
         let live = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Live'")).firstMatch
-        note("live", live.waitForExistence(timeout: 15), "\(ms(launched)) ms after launch")
+        note("live", live.appears(within: 15), "\(ms(launched)) ms after launch")
         Thread.sleep(forTimeInterval: 1.2)
         shot("open-\(page.split(separator: " ").last ?? "")")
         began = Date()
@@ -537,7 +537,7 @@ final class RealShedUITests: XCTestCase {
     /// The inline login fields, filled by hand (no password manager here).
     private func fillLogin() {
         let user = app.webViews.textFields["Username"]
-        note("fields up", user.waitForExistence(timeout: 5))
+        note("fields up", user.appears(within: 5))
         user.typeText("jo.test@example.com")
         let password = app.webViews.secureTextFields["Password"]
         tap(password)
@@ -559,7 +559,7 @@ final class RealShedUITests: XCTestCase {
         let up = app.buttons["Hide keyboard"].exists
         note("keyboard already up", up)
         if !up { tap(app.buttons["Show keyboard"]) }
-        XCTAssertTrue(app.buttons["Hide keyboard"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Hide keyboard"].appears(within: 3))
         Thread.sleep(forTimeInterval: 0.6)
     }
 
