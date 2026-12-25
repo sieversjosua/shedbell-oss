@@ -311,7 +311,7 @@ mod tests {
         let mut line = line();
         // The end of a fragment type that nobody sends.
         assert_eq!(line.arrive(20, 3, 20, &[29, 0], true), NONE);
-        assert!(line.frames.missed(20 * 90, line.at(600)), "it never showed");
+        assert!(line.frames.missed(20 * 90, line.at(2100)), "it never showed");
         assert_eq!(line.arrive(30, 4, 30, DELTA, true), NONE, "nothing to build on");
         assert!(!line.stuck(30) && line.stuck(80));
         assert_eq!(line.arrive(100, 5, 100, KEY, true), [100]);
