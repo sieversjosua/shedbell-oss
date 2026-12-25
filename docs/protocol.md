@@ -137,6 +137,9 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
 - Viewers reconnect quietly after other drops (network, a shed-side capture failure), a few times with
   backoff. The retry budget only refills after the stream stayed up for 25 s, so a session that fails
   right after connecting ends in the Reconnect card instead of looping.
+- While it connects, the app also asks for the request (`GET /v1/requests/{id}`), because a healthy shed may
+  take many seconds to answer `/session`. If that gets no answer for 5 s, the app says why, starts no further
+  sessions, and keeps asking. Once the shed answers, it opens the session.
 - Linux sheds float the target window in that shape for the session (640 × 860 pt without `w`/`h`, `phone_shape=0` in `~/.shedbell/flags` turns it off) and put it back when the last session ends. Browsers are told they are fullscreen meanwhile, so they hide their tabs and toolbar (`hide_browser_bars=0` turns that off).
 - Linux sheds focus a page's login field by themselves when nothing has focus, up to six times per page: the username before a password field, else the password field, else a lone field labelled like a login.
 - Errors: 404 unknown request, 409 request not pending, 422 target window not found / capture failed
