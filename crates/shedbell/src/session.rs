@@ -233,6 +233,7 @@ impl Sessions {
             last_media: Instant::now(),
             echo: Echo::new(FRAME_AGAIN),
             small_leaving: false,
+            phone_ready: false,
         };
         tokio::spawn(async move {
             peer.run(frame_rx, stop_rx, control_rx).await;
@@ -670,6 +671,9 @@ struct Peer {
     echo: Echo,
     /// The packets on their way out belong to a small frame.
     small_leaving: bool,
+    /// The phone has sent something on a channel. Only then is it certain that they are open on its end
+    /// too: it still waits for a confirmation when they open here.
+    phone_ready: bool,
     disconnected_at: Option<Instant>,
     /// What the capture draws from; kept so a popup can widen it without looking for the window
     /// again, which would raise it and close the popup.
@@ -1078,6 +1082,9 @@ impl Peer {
                     if self.small_leaving {
                         self.echo.add(Instant::now(), t.destination, &t.contents);
                     }
+                    if !self.phone_ready {
+                        self.echo.add_opening(Instant::now(), t.destination, &t.contents);
+                    }
                 }
                 Output::Event(event) => self.on_event(event)?,
             }
@@ -1106,6 +1113,7 @@ impl Peer {
     }
 
     fn on_event(&mut self, event: Event) -> Result<(), String> {
+        self.phone_ready |= matches!(event, Event::ChannelData(_));
         let stats = &self.stats;
         match event {
             Event::MediaAdded(added) => {

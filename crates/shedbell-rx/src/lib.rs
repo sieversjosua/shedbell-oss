@@ -306,6 +306,8 @@ fn run(
                 let _ = socket.send_to(&t.contents, t.destination);
                 if input_leaving {
                     echo.add(Instant::now(), t.destination, &t.contents);
+                } else if !channel_open {
+                    echo.add_opening(Instant::now(), t.destination, &t.contents);
                 }
                 continue;
             }
