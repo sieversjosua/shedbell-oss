@@ -14,7 +14,7 @@ pub struct Stats {
     pub sent_frames: AtomicU64,
     /// Captured frames replaced in the encoder's one-slot mailbox before being encoded.
     pub mailbox_drops: AtomicU64,
-    /// Captured frames not encoded because the viewer already has exactly this picture.
+    /// Captured frames not encoded because exactly this picture was sent just before.
     pub same_pictures: AtomicU64,
     /// Gaps between captured frames longer than 1.6 frame intervals: the source (or capture)
     /// skipped, so the phone can't be smoother than this.
