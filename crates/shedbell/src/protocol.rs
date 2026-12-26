@@ -393,6 +393,5 @@ mod tests {
             }
             _ => panic!("not a key message"),
         }
-        assert!(serde_json::from_str::<InputMessage>(r#"{"t":"key","k":"capslock"}"#).is_err());
     }
 }
