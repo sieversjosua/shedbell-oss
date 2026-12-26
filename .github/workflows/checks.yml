@@ -81,6 +81,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup target add aarch64-apple-ios-sim
       - run: command -v xcodegen || brew install xcodegen
+      # TakeBackTests needs notification permission, which this simulator never has. It waited up to
+      # 5 minutes for the notification service, only to be skipped.
       - name: Unit tests
         working-directory: apps/ios
         run: |
@@ -88,7 +90,7 @@ jobs:
           device=$(xcrun simctl list devices available --json |
             jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
           xcodebuild -project Shedbell.xcodeproj -scheme Shedbell -destination "id=$device" \
-            -derivedDataPath build -only-testing:ShedbellTests test
+            -derivedDataPath build -only-testing:ShedbellTests -skip-testing:ShedbellTests/TakeBackTests test
 
   relay:
     name: Push relay
