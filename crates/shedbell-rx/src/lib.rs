@@ -5,6 +5,8 @@
 //! `docs/protocol.md`.
 
 mod echo;
+mod frames;
+mod h264;
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -17,21 +19,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::channel::ChannelId;
-use str0m::format::CodecExtra;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
+use str0m::rtp::RawPacket;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
 use echo::Echo;
+use frames::{Frames, Packet};
 
 const PLI_INTERVAL: Duration = Duration::from_millis(500);
-/// A frame the shed sent is lost, not late, once no video arrived for this long after a dropout.
-const VIDEO_PAUSE: Duration = Duration::from_millis(500);
-/// The same without a dropout. The next change usually gets a single lost packet repaired, while a
-/// keyframe is many packets that all have to make it through the same bad link.
-const LONG_VIDEO_PAUSE: Duration = Duration::from_secs(2);
-/// Hearing nothing for this long is a dropout: the shed sends something every 30 ms.
-const DROPOUT: Duration = Duration::from_millis(200);
 /// Uplink keep-alive on the `tick` channel; the shed sends its own every 30 ms when no video flows.
 /// Together they stop both Wi-Fi radios from dozing between frames on static pages.
 const PING_INTERVAL: Duration = Duration::from_millis(250);
@@ -186,9 +182,16 @@ fn try_create(
     let local = socket.local_addr().map_err(|e| e.to_string())?;
     let waker = UdpSocket::bind((local_ip, 0)).map_err(|e| e.to_string())?;
 
-    // SNAP skips SCTP's own handshake, so input works two round trips sooner. Sheds answer it by
-    // themselves; one that doesn't gets the usual handshake.
-    let mut rtc = RtcConfig::new().clear_codecs().enable_h264(true).set_snap_enabled(true).build(Instant::now());
+    let mut rtc = RtcConfig::new()
+        .clear_codecs()
+        .enable_h264(true)
+        // Frames are put together here (see frames.rs), from every packet (see `video_packet`).
+        .set_rtp_mode(true)
+        .enable_raw_packets(true)
+        // SNAP skips SCTP's own handshake, so input works two round trips sooner. Sheds answer it by
+        // themselves; one that doesn't gets the usual handshake.
+        .set_snap_enabled(true)
+        .build(Instant::now());
     rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
     let mut change = rtc.sdp_api();
     let mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
@@ -276,15 +279,10 @@ fn run(
     let to_epoch_ms =
         |t: Instant| (wall_origin + t.saturating_duration_since(mono_origin)).as_secs_f64() * 1000.0;
     let mut buf = vec![0u8; 2000];
-    let mut awaiting_keyframe = true;
+    let mut frames = Frames::default();
     let mut last_pli: Option<Instant> = None;
     // Requests since the last frame shown that brought no picture.
     let mut in_vain = 0;
-    // RTP time of the last frame shown, and when the last video packet arrived.
-    let (mut shown, mut video_arrived) = (None::<u32>, None::<Instant>);
-    // Whether the network dropped out since the last frame shown.
-    let mut dropped_out = false;
-    let video_types: Vec<u8> = rtc.codec_config().params().iter().map(|format| *format.pt()).collect();
     let mut channel_open = false;
     let mut tick_channel: Option<ChannelId> = None;
     let mut last_ping = Instant::now();
@@ -316,6 +314,9 @@ fn run(
             }
             last_ping = Instant::now();
         }
+        if frames.stuck(Instant::now()) {
+            ask_keyframe(&mut rtc, mid, &mut last_pli, PLI_INTERVAL);
+        }
         let timeout = match rtc.poll_output().map_err(|e| e.to_string())? {
             Output::Timeout(t) => t,
             Output::Transmit(t) => {
@@ -341,12 +342,8 @@ fn run(
                     Event::ChannelOpen(id, label) if label == "tick" => tick_channel = Some(id),
                     // The shed's keep-alives say which frame it sent last (older sheds just send a 0).
                     Event::ChannelData(data) if Some(data.id) == tick_channel => {
-                        let Ok(newest) = <[u8; 4]>::try_from(data.data.as_slice()) else { continue };
-                        let newest = u32::from_be_bytes(newest);
-                        let behind = shown.is_none_or(|shown| newest.wrapping_sub(shown) as i32 > 0);
-                        let pause = if dropped_out || shown.is_none() { VIDEO_PAUSE } else { LONG_VIDEO_PAUSE };
-                        if behind
-                            && video_arrived.is_none_or(|at| at.elapsed() >= pause)
+                        let newest = <[u8; 4]>::try_from(data.data.as_slice()).map(u32::from_be_bytes);
+                        if newest.is_ok_and(|newest| frames.missed(newest, Instant::now()))
                             && ask_keyframe(&mut rtc, mid, &mut last_pli, patience(in_vain))
                         {
                             in_vain += 1;
@@ -365,40 +362,23 @@ fn run(
                     Event::IceConnectionStateChange(
                         IceConnectionState::Connected | IceConnectionState::Completed,
                     ) => {
-                        if disconnected_at.take().is_some() {
-                            awaiting_keyframe = true;
-                        }
+                        disconnected_at = None;
                     }
-                    Event::MediaData(media) => {
-                        let keyframe =
-                            matches!(media.codec_extra, CodecExtra::H264(e) if e.is_keyframe);
-                        if !media.contiguous {
-                            awaiting_keyframe = true;
+                    Event::RawPacket(raw) => {
+                        if let Some(packet) = video_packet(&mut rtc, mid, *raw) {
+                            frames.push(packet);
                         }
-                        if awaiting_keyframe && !keyframe {
-                            ask_keyframe(&mut rtc, mid, &mut last_pli, PLI_INTERVAL);
-                            continue;
+                        while let Some(frame) = frames.take() {
+                            in_vain = 0;
+                            (cb.on_frame)(
+                                cb.ctx,
+                                frame.data.as_ptr(),
+                                frame.data.len(),
+                                frame.keyframe,
+                                frame.rtp_ms,
+                                to_epoch_ms(frame.received),
+                            );
                         }
-                        // str0m takes the first packet that arrives for the first one sent. If that one got
-                        // lost, so did the parameter sets, and nothing can be decoded.
-                        if shown.is_none() && !has_parameter_sets(&media.data) {
-                            if ask_keyframe(&mut rtc, mid, &mut last_pli, patience(in_vain)) {
-                                in_vain += 1;
-                            }
-                            continue;
-                        }
-                        awaiting_keyframe = false;
-                        shown = Some(media.time.numer() as u32);
-                        in_vain = 0;
-                        dropped_out = false;
-                        (cb.on_frame)(
-                            cb.ctx,
-                            media.data.as_ptr(),
-                            media.data.len(),
-                            keyframe,
-                            media.time.as_seconds() * 1000.0,
-                            to_epoch_ms(media.network_time),
-                        );
                     }
                     _ => {}
                 }
@@ -419,17 +399,12 @@ fn run(
         let input = match socket.recv_from(&mut buf) {
             Ok((_, source)) if source == waker_addr => continue,
             Ok((n, source)) => {
-                dropped_out |= last_heard.elapsed() >= DROPOUT;
                 last_heard = Instant::now();
+                frames.heard(last_heard);
                 if quiet {
                     quiet = false;
-                    awaiting_keyframe = true;
+                    ask_keyframe(&mut rtc, mid, &mut last_pli, PLI_INTERVAL);
                     cb.state(SB_STATE_HEARD, "");
-                }
-                // Video sent for the first time (RTP without padding). Repairs and padding don't count: the
-                // shed also sends those to measure the link, for as long as it likes.
-                if n > 12 && buf[0] >> 5 == 0b100 && video_types.contains(&(buf[1] & 0x7f)) {
-                    video_arrived = Some(last_heard);
                 }
                 let Ok(contents) = buf[..n].try_into() else { continue };
                 Input::Receive(
@@ -472,14 +447,31 @@ fn run(
     Ok(())
 }
 
+/// Raw, because str0m itself drops a repair once 100 newer packets have arrived: a third of a second
+/// of a busy page, or one round trip on a slow connection.
+fn video_packet(rtc: &mut Rtc, mid: Mid, raw: RawPacket) -> Option<Packet> {
+    let RawPacket::RtpRx(header, mut payload) = raw else { return None };
+    let mut api = rtc.direct_api();
+    let stream = api.stream_rx_by_mid(mid, None)?;
+    let mut seq = header.sequence_number;
+    if stream.rtx() == Some(header.ssrc) {
+        // A repair: the lost packet with its number in front. Without one it is padding.
+        seq = u16::from_be_bytes(*payload.first_chunk()?);
+        payload.drain(..2);
+    } else if stream.ssrc() != header.ssrc {
+        return None;
+    }
+    Some(Packet { seq, time: header.timestamp, last: header.marker, payload, arrived: Instant::now() })
+}
+
 /// Asks for a keyframe unless that happened less than `interval` ago: it takes a while to arrive, and
 /// more requests flood a struggling link. Returns whether it asked.
 fn ask_keyframe(rtc: &mut Rtc, mid: Mid, last: &mut Option<Instant>, interval: Duration) -> bool {
     if last.is_some_and(|at| at.elapsed() < interval) {
         return false;
     }
-    if let Some(mut writer) = rtc.writer(mid) {
-        let _ = writer.request_keyframe(None, KeyframeRequestKind::Pli);
+    if let Some(stream) = rtc.direct_api().stream_rx_by_mid(mid, None) {
+        stream.request_keyframe(KeyframeRequestKind::Pli);
         // Otherwise str0m keeps it until the next packet or timer.
         let _ = rtc.handle_input(Input::Timeout(Instant::now()));
     }
@@ -490,11 +482,6 @@ fn ask_keyframe(rtc: &mut Rtc, mid: Mid, last: &mut Option<Instant>, interval: D
 /// How long to wait before the next request after this many that brought no picture: up to 4 s.
 fn patience(in_vain: u32) -> Duration {
     PLI_INTERVAL * (1 << in_vain.min(3))
-}
-
-/// Whether an Annex B keyframe names its format (has an SPS).
-fn has_parameter_sets(data: &[u8]) -> bool {
-    data.windows(5).any(|unit| unit[..4] == [0, 0, 0, 1] && unit[4] & 0x1f == 7)
 }
 
 fn mark_interactive_video(socket: &UdpSocket) {
