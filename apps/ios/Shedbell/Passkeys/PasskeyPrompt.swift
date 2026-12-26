@@ -1,6 +1,4 @@
-import CryptoKit
 import Foundation
-import LocalAuthentication
 import Observation
 import OSLog
 
@@ -38,6 +36,11 @@ final class PasskeyPrompt {
     }
 
     func shedAsks(_ asked: PasskeyQuestion) {
+        // Not a website: `sudo://shed` is signed only on the screen that shows the command.
+        if asked.site.contains("://") {
+            if asked.kind == .get || asked.kind == .check { send(PasskeyAnswer(id: asked.id)) }
+            return
+        }
         let held = store.passkeys(for: asked.site, among: asked.credentials)
         switch asked.kind {
         case .gone:
@@ -75,10 +78,14 @@ final class PasskeyPrompt {
             let answer: PasskeyAnswer
             var new: Passkey?
             if question.kind == .make {
-                (answer, new) = try await Task.detached { try Self.make(question, keys) }.value
+                (answer, new) = try await Task.detached {
+                    try PasskeySigner.make(question, keys, reason: "Save a passkey for \(question.site)")
+                }.value
             } else {
                 guard let passkey else { return isWorking = false }
-                answer = try await Task.detached { try Self.signIn(question, passkey, keys) }.value
+                answer = try await Task.detached {
+                    try PasskeySigner.signIn(question, passkey, keys, reason: "Sign in to \(question.site)")
+                }.value
             }
             // The prompt may have closed during Face ID.
             guard self.question?.id == question.id else { return }
@@ -89,9 +96,8 @@ final class PasskeyPrompt {
         } catch {
             guard self.question?.id == question.id else { return }
             isWorking = false
-            let cancelled = [LAError.userCancel, .appCancel, .systemCancel].contains((error as? LAError)?.code)
             Self.log.error("no signature: \(error.localizedDescription, privacy: .public)")
-            if !cancelled { problem = "That didn’t work. Try again." }
+            if !PasskeySigner.wasCancelled(error) { problem = "That didn’t work. Try again." }
         }
     }
 
@@ -100,27 +106,5 @@ final class PasskeyPrompt {
         self.choices = choices
         question = asked
         isShown = !isMissing
-    }
-
-    private nonisolated static func signIn(
-        _ question: PasskeyQuestion, _ passkey: Passkey, _ keys: any PasskeyKeys
-    ) throws -> PasskeyAnswer {
-        let data = AuthenticatorData.signIn(site: question.site)
-        let signature = try keys.sign(data + question.hash, with: passkey.key, reason: "Sign in to \(question.site)")
-        return PasskeyAnswer(
-            id: question.id, credential: passkey.id, authData: data, signature: signature, user: passkey.user)
-    }
-
-    private nonisolated static func make(
-        _ question: PasskeyQuestion, _ keys: any PasskeyKeys
-    ) throws -> (PasskeyAnswer, Passkey) {
-        guard let user = question.user else { throw LAError(.invalidContext) }
-        let (key, publicKey) = try keys.make()
-        let id = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        let data = AuthenticatorData.new(site: question.site, credential: id, publicKey: publicKey)
-        let signature = try keys.sign(data + question.hash, with: key, reason: "Save a passkey for \(question.site)")
-        return (
-            PasskeyAnswer(id: question.id, credential: id, authData: data, signature: signature),
-            Passkey(id: id, site: question.site, user: user.id, name: user.name, displayName: user.displayName, key: key))
     }
 }

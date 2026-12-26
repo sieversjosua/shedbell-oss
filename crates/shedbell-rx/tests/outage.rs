@@ -1,8 +1,9 @@
 //! The picture after the network was gone for a moment. A minimal str0m "shed" on loopback streams a
 //! page, then neither sends nor hears anything for a while.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,10 @@ struct Shed {
     newest: u32,
     offline: bool,
     lose_next_video: bool,
+    /// How long packets take to the phone, and those on their way.
+    travel: Duration,
+    travelling: VecDeque<(Instant, Vec<u8>, SocketAddr)>,
+    changes: usize,
     /// When the first frame went out.
     begun: Option<Instant>,
     /// Ignores requests for a keyframe.
@@ -81,7 +86,8 @@ impl Shed {
         let mut shed = Self {
             rtc, socket, client, shown, mid: None, tick: None, connected: None, keyframe: true,
             keyframes_asked: 0, sent: now, ticked: now, newest: 0, offline: false,
-            lose_next_video: false, begun: None, deaf: false, old: false,
+            lose_next_video: false, travel: Duration::ZERO, travelling: VecDeque::new(), changes: 0,
+            begun: None, deaf: false, old: false,
         };
         while shed.connected.is_none() || shed.mid.is_none() || shed.tick.is_none() {
             assert!(now.elapsed() < Duration::from_secs(10), "never connected");
@@ -106,6 +112,7 @@ impl Shed {
         drop(formats);
         writer.write(pt, Instant::now(), MediaTime::from_90khz(time), frame).unwrap();
         (self.sent, self.newest) = (Instant::now(), time as u32);
+        self.changes += 1;
         self.begun.get_or_insert(self.sent);
     }
 
@@ -120,6 +127,9 @@ impl Shed {
         if self.keyframe && self.newest > 0 && self.sent.elapsed() >= Duration::from_millis(80) {
             self.change();
         }
+        while let Some((_, packet, to)) = self.travelling.pop_front_if(|(at, ..)| *at <= Instant::now()) {
+            self.socket.send_to(&packet, to).unwrap();
+        }
         let timeout = match self.rtc.poll_output().unwrap() {
             Output::Timeout(at) => at,
             Output::Transmit(packet) => {
@@ -127,7 +137,7 @@ impl Shed {
                 let video = packet.contents[0] >> 6 == 2 && !(200..208).contains(&packet.contents[1]);
                 let lost = video && std::mem::take(&mut self.lose_next_video);
                 if !self.offline && !lost {
-                    self.socket.send_to(&packet.contents, packet.destination).unwrap();
+                    self.travelling.push_back((Instant::now() + self.travel, packet.contents.to_vec(), packet.destination));
                 }
                 return;
             }
@@ -172,14 +182,17 @@ impl Shed {
         }
     }
 
-    fn moving(&mut self, time: Duration) {
-        let start = Instant::now();
+    /// Returns how many frames it sent: a slow machine manages fewer.
+    fn moving(&mut self, time: Duration) -> usize {
+        let (start, mut frames) = (Instant::now(), 0);
         while start.elapsed() < time {
             if self.sent.elapsed() >= FRAME_EVERY {
                 self.change();
+                frames += 1;
             }
             self.step();
         }
+        frames
     }
 
     /// Runs until the phone shows what the shed last sent, and says how long that took.
@@ -199,6 +212,25 @@ impl Drop for Shed {
     fn drop(&mut self) {
         unsafe { sb_client_free(self.client) };
     }
+}
+
+/// More gets lost than can be repaired: the phone needs a keyframe, and must not sit on it.
+#[test]
+fn a_moving_page_is_back_soon_after_an_outage() {
+    let mut shed = Shed::start();
+    shed.moving(Duration::from_millis(500));
+    shed.offline = true;
+    shed.moving(Duration::from_secs(1));
+    shed.offline = false;
+    let (back, before) = (Instant::now(), shed.newest);
+    while shed.shown.lock().unwrap().last().is_none_or(|shown| *shown <= before) {
+        assert!(back.elapsed() < Duration::from_secs(5), "the picture never came back");
+        shed.moving(Duration::from_millis(5));
+    }
+    let took = back.elapsed();
+    println!("moving page: picture back {took:?} after the outage");
+    assert!(took < Duration::from_secs(1), "picture back only after {took:?}");
+    assert_eq!(shed.keyframes_asked, 1);
 }
 
 /// Nothing follows the lost change, so no gap gives it away.
@@ -239,15 +271,16 @@ fn a_change_lost_without_a_dropout_waits_for_the_next() {
 #[test]
 fn a_short_gap_is_repaired() {
     let mut shed = Shed::start();
-    shed.moving(Duration::from_millis(300));
+    let before = shed.moving(Duration::from_millis(300));
     shed.offline = true;
-    shed.moving(Duration::from_millis(60));
+    let lost = shed.moving(Duration::from_millis(60));
     shed.offline = false;
-    shed.moving(Duration::from_millis(200));
+    let after = shed.moving(Duration::from_millis(200));
     shed.until_current(Duration::from_millis(500)).expect("the repaired picture");
-    let shown = shed.shown.lock().unwrap().len();
     assert_eq!(shed.keyframes_asked, 0);
-    assert!(shown >= 30, "only {shown} frames");
+    assert!(lost > 0);
+    // And the first picture.
+    assert_eq!(shed.shown.lock().unwrap().len(), 1 + before + lost + after, "every single frame");
 }
 
 /// The very first packet names the picture's format. str0m doesn't ask for it again: for all it knows,
@@ -292,4 +325,20 @@ fn an_older_shed_is_not_asked_for_anything() {
         shed.until_current(Duration::from_millis(500)).expect("the change");
     }
     assert_eq!(shed.keyframes_asked, 0);
+}
+
+/// On a slow round trip more than 100 newer packets arrive before the repairs do. str0m only hands those
+/// out raw, so this also tells when an update of it changes that.
+#[test]
+fn late_repairs_still_count() {
+    let mut shed = Shed::start();
+    shed.travel = Duration::from_millis(300);
+    shed.moving(Duration::from_millis(500));
+    shed.offline = true;
+    shed.moving(Duration::from_millis(250));
+    shed.offline = false;
+    shed.moving(Duration::from_millis(700));
+    shed.until_current(Duration::from_secs(1)).expect("the repaired picture");
+    assert_eq!(shed.keyframes_asked, 0);
+    assert_eq!(shed.shown.lock().unwrap().len(), shed.changes, "every single frame");
 }

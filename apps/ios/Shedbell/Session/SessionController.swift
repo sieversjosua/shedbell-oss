@@ -26,7 +26,12 @@ final class SessionController: ObservableObject {
         case closed
     }
 
-    @Published private(set) var phase: Phase = .connecting
+    @Published private(set) var phase: Phase = .connecting {
+        didSet { if phase != .connecting { stopWatching() } }
+    }
+    /// Why the shed doesn't answer, in words, while `phase` is `.connecting`. The session opens by
+    /// itself once it does.
+    @Published private(set) var unreachable: String?
     @Published private(set) var request: HelpRequest?
     /// A frame from the current connection is on screen.
     @Published private(set) var hasVideo = false
@@ -70,6 +75,11 @@ final class SessionController: ObservableObject {
     /// Drops reconnect on their own; the Reconnect card only shows once these have all failed.
     private var retries = RetryBudget()
     private var retryTask: Task<Void, Never>?
+    /// Tests give it their own time.
+    var watch = ShedWatch()
+    /// Tests take their time to find out.
+    var explain: @MainActor (ShedError, String) async -> String = { await ShedReachability.explain($0, shedName: $1) }
+    private var watchTask: Task<Void, Never>?
     /// Another device opened a session on this shed: only the human reconnects, not a return to
     /// the foreground, or the two devices take the stream from each other.
     private var takenOver = false
@@ -86,6 +96,8 @@ final class SessionController: ObservableObject {
         request = route.request
         self.shed = shed
     }
+
+    deinit { watchTask?.cancel() }
 
     var key: RequestKey { RequestKey(shed: shed.id, request: requestID) }
 
@@ -136,7 +148,6 @@ final class SessionController: ObservableObject {
             self.diagnostics = diagnostics
         }
         connect()
-        Task { await refreshRequest() }
     }
 
     /// A fresh connection, asked for by the human: retries start over.
@@ -171,6 +182,38 @@ final class SessionController: ObservableObject {
         connectTask = Task { [weak self] in
             await self?.runConnect(attempt: attempt) { try await transport.open(playout: playout, onEvent: onEvent) }
         }
+        watchShed()
+    }
+
+    /// Next to the attempts, until the shed answers. Also loads the request's details.
+    private func watchShed() {
+        guard watchTask == nil else { return }
+        watchTask = Task { [weak self, watch, explain, shed, requestID] in
+            let answer = await watch.answer(about: requestID, from: shed) { error in
+                let reason = await explain(error, shed.displayName)
+                // Only while someone is there to take it back: no attempt starts until then.
+                guard !Task.isCancelled, let self, self.watchTask != nil, self.unreachable != reason else { return }
+                self.log.info("the shed doesn't answer: \(String(describing: error), privacy: .public)")
+                self.unreachable = reason
+            }
+            guard !Task.isCancelled, let self, let answer else { return }
+            self.shedAnswered(answer)
+        }
+    }
+
+    private func stopWatching() {
+        watchTask?.cancel()
+        watchTask = nil
+        if unreachable != nil { unreachable = nil }
+    }
+
+    private func shedAnswered(_ answer: ShedWatch.Answer) {
+        if unreachable != nil { retries.reset() }
+        stopWatching()
+        if let request = answer.request { update(request) }
+        // Back again: now, not after the rest of the backoff. An attempt under way may still get
+        // through, and a second one would end its session.
+        if answer.wasSilent, phase == .connecting, transport == nil { open(keepingVideo: true) }
     }
 
     /// Leaving the session. Frees the receive core (off the main thread).
@@ -254,6 +297,8 @@ final class SessionController: ObservableObject {
         journal?.lost(message)
         teardown(reconnecting: true)
         if case .ended = phase { return }
+        // `watchShed` opens the next one, once there is a shed to open it on.
+        if unreachable != nil { return }
         guard let delay = retries.nextDelay() else {
             loginFill.cancelPicker()
             phase = .disconnected(message)
@@ -263,7 +308,8 @@ final class SessionController: ObservableObject {
         let attempt = generation
         retryTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
-            guard !Task.isCancelled, let self, attempt == self.generation, self.phase == .connecting else { return }
+            guard !Task.isCancelled, let self, attempt == self.generation, self.phase == .connecting,
+                  self.unreachable == nil else { return }
             self.open(keepingVideo: true)
         }
     }
@@ -405,7 +451,10 @@ final class SessionController: ObservableObject {
         } catch ShedError.unreachable {
             guard attempt == generation else { return }
             // Often this iPhone's Tailscale, not the shed: say which, if retrying doesn't help.
-            connectionLost(await ShedReachability.explain(.unreachable, shedName: shed.displayName))
+            let reason = await explain(.unreachable, shed.displayName)
+            // Left meanwhile: trying again would never end.
+            guard attempt == generation else { return }
+            connectionLost(reason)
             await refreshRequest()
         } catch ShedError.server(422, let message?) {
             guard attempt == generation else { return }
@@ -490,6 +539,10 @@ final class SessionController: ObservableObject {
     /// Loads the request details; ends the session if the request was handled elsewhere.
     private func refreshRequest() async {
         guard let latest = try? await shed.request(id: requestID) else { return }
+        update(latest)
+    }
+
+    private func update(_ latest: HelpRequest) {
         request = latest
         let message: String? = switch latest.status {
         case .pending, .unknown: nil
