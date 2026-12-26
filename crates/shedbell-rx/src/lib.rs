@@ -188,6 +188,9 @@ fn try_create(
         // Frames are put together here (see frames.rs), from every packet (see `video_packet`).
         .set_rtp_mode(true)
         .enable_raw_packets(true)
+        // SNAP skips SCTP's own handshake, so input works two round trips sooner. Sheds answer it by
+        // themselves; one that doesn't gets the usual handshake.
+        .set_snap_enabled(true)
         .build(Instant::now());
     rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
     let mut change = rtc.sdp_api();
