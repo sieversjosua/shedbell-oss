@@ -83,6 +83,7 @@ struct EncoderState {
     keyframe_retries: u32,
     /// Most recent capture, kept to answer keyframe requests on a static window.
     last_surface: Option<(IOSurface, CMTime, Instant)>,
+    sent: SentPicture,
 }
 
 impl EncoderState {
@@ -102,6 +103,95 @@ impl EncoderState {
     }
 }
 const NAL_IDR: u8 = 5;
+
+/// The encoder sharpens an unchanged picture over many frames, with pauses in between. It is done
+/// once the frames say "nothing changed" and stay exactly the same size: this many in a row the
+/// first time, then only a few at that known size (after a caret blinked, for example).
+const SETTLED_FRAMES: u32 = 15;
+const SETTLED_AGAIN_FRAMES: u32 = 3;
+/// An unchanged picture is still sent this often (about a hundred bytes): a phone that missed the
+/// last change, during a short loss of network for example, only notices when another frame follows.
+const REPEAT_EVERY: Duration = Duration::from_millis(100);
+/// Frames that change nothing are smaller than this. Pictures are only copied and compared after
+/// such a frame, so scrolling and video cost nothing extra.
+const SMALL_FRAME: usize = 1000;
+
+/// What the viewer was sent. ScreenCaptureKit keeps delivering "complete" frames while an app
+/// redraws the same content, and encoding them again takes as long as a real change.
+#[derive(Default)]
+struct SentPicture {
+    /// The visible bytes of the last encoded picture (a copy: ScreenCaptureKit reuses its surfaces);
+    /// empty if it isn't known.
+    copy: Vec<u8>,
+    /// Size of the last encoded frame, and how many frames in a row had it.
+    size: usize,
+    repeats: u32,
+    /// Size of a frame that changes nothing, once the encoder has settled.
+    settled_size: Option<usize>,
+}
+
+impl SentPicture {
+    fn shows(&self, surface: &IOSurface) -> bool {
+        !self.copy.is_empty()
+            && with_visible_rows(surface, |rows| {
+                let mut sent = self.copy.as_slice();
+                for row in rows {
+                    match sent.strip_prefix(row) {
+                        Some(rest) => sent = rest,
+                        None => return false,
+                    }
+                }
+                sent.is_empty()
+            })
+            .unwrap_or(false)
+    }
+
+    fn is_settled(&self) -> bool {
+        self.repeats >= SETTLED_FRAMES
+            || (self.repeats >= SETTLED_AGAIN_FRAMES && self.settled_size == Some(self.size))
+    }
+
+    /// Notes an encode of `surface` that produced `size` bytes (0: dropped or failed).
+    fn encoded(&mut self, surface: &IOSurface, same: bool, size: usize) {
+        self.repeats = match size {
+            0 => 0,
+            _ if same && size == self.size => self.repeats + 1,
+            _ => 1,
+        };
+        self.size = size;
+        if !same {
+            self.copy.clear();
+        }
+        if self.copy.is_empty() && (1..SMALL_FRAME).contains(&size) {
+            let copy = &mut self.copy;
+            let _ = with_visible_rows(surface, |rows| rows.for_each(|row| copy.extend_from_slice(row)));
+        }
+        if self.repeats >= SETTLED_FRAMES {
+            self.settled_size = Some(size);
+        }
+    }
+}
+
+/// Reads a surface's visible bytes row by row, plane by plane, without the padding between rows.
+fn with_visible_rows<R>(surface: &IOSurface, read: impl FnOnce(&mut dyn Iterator<Item = &[u8]>) -> R) -> Option<R> {
+    let guard = surface.lock_read_only().ok()?;
+    let mut planes = Vec::new();
+    for plane in 0..surface.plane_count() {
+        let stride = surface.bytes_per_row_of_plane(plane);
+        // 420v: one byte per pixel of brightness, and two per pixel pair of colour.
+        let row = surface.width_of_plane(plane) * (plane + 1);
+        let height = surface.height_of_plane(plane);
+        let base = guard.base_address_of_plane(plane)?;
+        if row == 0 || row > stride || height == 0 {
+            return None;
+        }
+        // SAFETY: the plane has `height` rows of `stride` bytes, and stays mapped and locked for
+        // reading while `guard` lives, which is longer than the slices handed to `read`.
+        let bytes = unsafe { std::slice::from_raw_parts(base, stride * height) };
+        planes.push(bytes.chunks_exact(stride).map(move |line| &line[..row]));
+    }
+    Some(read(&mut planes.into_iter().flatten()))
+}
 
 /// A running capture. Dropping it stops capture and the encoder thread.
 pub struct Capture {
@@ -301,6 +391,7 @@ impl Pipeline {
                 last_encoded: None,
                 keyframe_retries: 0,
                 last_surface: None,
+                sent: SentPicture::default(),
             }),
             stats,
             frames,
@@ -352,9 +443,15 @@ impl Pipeline {
                     // Below ~1.2 Mbps, halve the frame rate so each frame keeps enough bits to stay legible.
                     let skip = state.bitrate < LOW_BITRATE
                         && state.last_encoded.is_some_and(|t| captured.duration_since(t) < HALF_RATE_INTERVAL);
-                    if !skip {
+                    let same = !skip && state.sent.shows(&surface);
+                    let repeat = state.last_encoded.is_none_or(|t| captured.duration_since(t) >= REPEAT_EVERY);
+                    let wanted = repeat || self.stats.force_keyframe.load(Ordering::Relaxed);
+                    if same && state.sent.is_settled() && !wanted {
+                        self.stats.same_pictures.fetch_add(1, Ordering::Relaxed);
+                    } else if !skip {
                         let started = Instant::now();
-                        self.encode(&mut state, &surface, pts, captured, capture_us);
+                        let size = self.encode(&mut state, &surface, pts, captured, capture_us);
+                        state.sent.encoded(&surface, same, size);
                         if started.elapsed() > SLOW_ENCODE {
                             println!("[capture] encoder stalled {:?} (another app may be using it)", started.elapsed());
                         }
@@ -371,7 +468,9 @@ impl Pipeline {
                     // Presentation times must keep increasing; advance by the wall time since capture.
                     let now = Instant::now();
                     let pts = pts.add(CMTime::from_seconds(now.duration_since(at).as_secs_f64(), 1_000_000_000));
-                    self.encode(&mut state, &surface, pts, now, 0);
+                    let same = state.sent.shows(&surface);
+                    let size = self.encode(&mut state, &surface, pts, now, 0);
+                    state.sent.encoded(&surface, same, size);
                     state.last_surface = Some((surface, pts, now));
                 }
             }
@@ -380,8 +479,15 @@ impl Pipeline {
 
     /// Encodes one surface and forwards it. Honours keyframe requests, but never more often than
     /// KEYFRAME_MIN_GAP: on a lossy link, back-to-back keyframes are the fastest way to make
-    /// things worse.
-    fn encode(&self, state: &mut EncoderState, surface: &IOSurface, pts: CMTime, captured: Instant, capture_us: u64) {
+    /// things worse. Returns the size of the frame, or 0 if there is none.
+    fn encode(
+        &self,
+        state: &mut EncoderState,
+        surface: &IOSurface,
+        pts: CMTime,
+        captured: Instant,
+        capture_us: u64,
+    ) -> usize {
         let keyframe_allowed = state.last_keyframe.is_none_or(|t| captured.duration_since(t) >= KEYFRAME_MIN_GAP);
         let force = keyframe_allowed && self.stats.force_keyframe.swap(false, Ordering::Relaxed);
         let props = FrameProperties::new().with_force_key_frame(force);
@@ -396,7 +502,7 @@ impl Pipeline {
         self.busy_since.store(0, Ordering::Relaxed);
         if self.stop.load(Ordering::Relaxed) {
             // Replaced (possibly after hanging): a late frame from this encoder would confuse the decoder.
-            return;
+            return 0;
         }
         state.last_encoded = Some(captured);
         let encode_us = captured.elapsed().as_micros() as u64;
@@ -413,19 +519,19 @@ impl Pipeline {
             Ok(_) if !state.software && self.stats.simulate_stall.load(Ordering::Relaxed) => {
                 retry_keyframe(state);
                 self.encode_failed(state, captured, false);
-                return;
+                return 0;
             }
             Ok(e) if !e.data.is_empty() => e,
             Ok(_) => {
                 retry_keyframe(state);
                 self.encode_failed(state, captured, false);
-                return;
+                return 0;
             }
             Err(e) => {
                 eprintln!("encode error: {e:?}");
                 retry_keyframe(state);
                 self.encode_failed(state, captured, true);
-                return;
+                return 0;
             }
         };
         let Some(params) = encoded
@@ -435,7 +541,7 @@ impl Pipeline {
         else {
             eprintln!("encoded frame without parameter sets");
             self.encode_failed(state, captured, true);
-            return;
+            return 0;
         };
         state.failing_since = None;
         state.failures = 0;
@@ -449,7 +555,9 @@ impl Pipeline {
             retry_keyframe(state);
         }
         self.stats.record_frame(data.len(), keyframe, encode_us, capture_us);
+        let size = data.len();
         let _ = self.frames.send(Frame { data: data.into(), keyframe, captured });
+        size
     }
 
     /// Watchdog bookkeeping for an encode that produced nothing usable.
@@ -589,6 +697,13 @@ fn mach_timebase() -> MachTimebase {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::net::UdpSocket;
+
+    use str0m::channel::ChannelId;
+    use str0m::media::{MediaTime, Mid};
+    use str0m::net::{Protocol, Receive};
+    use str0m::{Candidate, Event, Input, Output, Rtc, RtcConfig};
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::*;
@@ -722,6 +837,288 @@ mod tests {
         let hung = h.pipeline.encoder_hung().expect("hang detected");
         println!("[test] encode call hung for {hung:?}");
         assert!(hung >= HANG_AFTER);
+        h.stop();
+    }
+
+    const NV12: u32 = 0x3432_3076;
+
+    /// A page of text-like marks in the format ScreenCaptureKit delivers, with or without a caret.
+    fn page(shape: Shape, seed: u32, caret: bool) -> IOSurface {
+        use apple_cf::iosurface::PlaneProperties;
+        let (width, height) = (shape.width as usize, shape.height as usize);
+        let stride = width.next_multiple_of(64);
+        let plane = |n: usize, offset: usize| PlaneProperties {
+            width: width / n,
+            height: height / n,
+            bytes_per_row: stride,
+            bytes_per_element: n,
+            offset,
+            size: stride * height / n,
+        };
+        let planes = [plane(1, 0), plane(2, stride * height)];
+        let bytes = stride * height * 3 / 2;
+        let surface = IOSurface::create_with_properties(width, height, NV12, 1, stride, bytes, Some(&planes)).unwrap();
+        let mut guard = surface.lock_read_write().unwrap();
+        let (luma, chroma) = (guard.base_address_of_plane_mut(0).unwrap(), guard.base_address_of_plane_mut(1).unwrap());
+        // SAFETY: both planes have the sizes given above and are locked for writing.
+        let (luma, chroma) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(luma, stride * height),
+                std::slice::from_raw_parts_mut(chroma, stride * height / 2),
+            )
+        };
+        luma.fill(235);
+        chroma.fill(128);
+        for (y, row) in luma.chunks_exact_mut(stride).enumerate().filter(|(y, _)| y % 24 < 14) {
+            let mut x = seed ^ (y as u32 / 24 + 1).wrapping_mul(2_654_435_761);
+            for dot in row[40..width - 40].chunks_exact_mut(3) {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if (x ^ (y as u32 % 24).wrapping_mul(0x9e37)) & 3 == 0 {
+                    dot[0] = 30;
+                    dot[1] = 90;
+                }
+            }
+            if caret && (72..86).contains(&y) {
+                row[20..22].fill(16);
+            }
+        }
+        drop(guard);
+        surface
+    }
+
+    impl Harness {
+        /// Delivers `picture` in fresh surfaces at 60 fps, as ScreenCaptureKit does while an app
+        /// redraws the same content; returns the frames that came out.
+        fn deliver(&mut self, picture: impl Fn() -> IOSurface, times: usize) -> Vec<Frame> {
+            // Two take turns, so that no picture is recognised by its surface.
+            let surfaces = [picture(), picture()];
+            for i in 0..times {
+                *self.pipeline.slot.lock().unwrap() = Some(Pending {
+                    surface: surfaces[i % 2].clone(),
+                    pts: CMTime::new(self.next_pts, 60),
+                    captured: Instant::now(),
+                    capture_us: 0,
+                });
+                self.next_pts += 1;
+                self.pipeline.ready.notify_one();
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            std::iter::from_fn(|| self.frames.try_recv().ok()).collect()
+        }
+    }
+
+    #[test]
+    fn an_unchanged_picture_is_sharpened_and_then_rarely_encoded_again() {
+        let mut h = Harness::start();
+        let still = || page(SHAPE, 7, false);
+        assert!(h.deliver(still, 150).len() > SETTLED_FRAMES as usize, "stopped before the picture was sharp");
+        assert!((3..8).contains(&h.deliver(still, 30).len()), "not about every 100 ms");
+
+        // The smallest change goes out with the first frame that has it, and settles much sooner.
+        let caret = h.deliver(|| page(SHAPE, 7, true), 30).len();
+        assert!((4..20).contains(&caret), "{caret} frames for a caret");
+        assert!(h.deliver(|| page(SHAPE, 7, true), 10).len() < 4);
+        assert!(h.deliver(|| page(SHAPE, 8, true), 8).len() > 5, "a new page was not sent at once");
+        h.stop();
+    }
+
+    #[test]
+    fn a_keyframe_request_is_answered_and_sharpened_while_the_picture_stays_the_same() {
+        let mut h = Harness::start();
+        let still = || page(SHAPE, 7, false);
+        h.deliver(still, 150);
+        assert!(h.deliver(still, 10).len() < 4);
+        h.stats.force_keyframe.store(true, Ordering::Relaxed);
+        let frames = h.deliver(still, 150);
+        assert!(frames[0].keyframe, "no keyframe although the viewer asked");
+        assert!(frames.len() > 20, "the keyframe was never sharpened");
+        assert!(h.deliver(still, 10).len() < 4);
+
+        // Nothing arrives from ScreenCaptureKit either: the encoder thread answers by itself.
+        h.stats.force_keyframe.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(h.frames.try_recv().is_ok_and(|f| f.keyframe));
+        assert!(h.deliver(still, 60).len() > 12, "the keyframe was never sharpened");
+        h.stop();
+    }
+
+    /// A phone on loopback, with the receive core the app uses, that shows what the encoder sends.
+    struct Phone {
+        rtc: Rtc,
+        socket: UdpSocket,
+        client: *mut shedbell_rx::SbClient,
+        /// RTP times of the frames the app was given, and of those sent (with whether each is a keyframe).
+        shown: Box<Mutex<Vec<u32>>>,
+        sent: Vec<(u32, bool)>,
+        video: Option<Mid>,
+        tick: Option<ChannelId>,
+        connected: bool,
+        started: Instant,
+        last_packet: Instant,
+        offline: bool,
+    }
+
+    impl Phone {
+        fn connect() -> Self {
+            extern "C" fn on_frame(ctx: *mut c_void, _: *const u8, _: usize, _: bool, rtp_ms: f64, _: f64) {
+                // SAFETY: `ctx` is the `shown` list, which outlives the client.
+                unsafe { &*ctx.cast::<Mutex<Vec<u32>>>() }.lock().unwrap().push((rtp_ms * 90.0).round() as u32);
+            }
+            extern "C" fn on_state(_: *mut c_void, _: i32, _: *const c_char) {}
+            let shown = Box::new(Mutex::new(Vec::new()));
+            let (host, mut offer) = (CString::new("127.0.0.1").unwrap(), std::ptr::null_mut());
+            let ctx = (&raw const *shown).cast_mut().cast();
+            // SAFETY: valid strings and callbacks; the offer is copied and then freed as documented.
+            let (client, offer) = unsafe {
+                let client = shedbell_rx::sb_client_new(host.as_ptr(), ctx, on_frame, on_state, &mut offer);
+                let text = CStr::from_ptr(offer).to_string_lossy().into_owned();
+                shedbell_rx::sb_string_free(offer);
+                (client, text)
+            };
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut rtc = RtcConfig::new().clear_codecs().enable_h264(true).build(Instant::now());
+            rtc.add_local_candidate(Candidate::host(socket.local_addr().unwrap(), "udp").unwrap());
+            let answer = rtc.sdp_api().accept_offer(serde_json::from_str(&offer).unwrap()).unwrap();
+            let answer = CString::new(serde_json::to_string(&answer).unwrap()).unwrap();
+            // SAFETY: `client` was just made and `answer` is a valid string.
+            assert!(unsafe { shedbell_rx::sb_client_start(client, answer.as_ptr()) });
+            let now = Instant::now();
+            Self {
+                rtc,
+                socket,
+                client,
+                shown,
+                sent: Vec::new(),
+                video: None,
+                tick: None,
+                connected: false,
+                started: now,
+                last_packet: now,
+                offline: false,
+            }
+        }
+
+        /// Moves packets for `time`, like the session loop: frames, keyframe requests and ticks.
+        fn run(&mut self, h: &mut Harness, time: Duration) {
+            let until = Instant::now() + time;
+            while Instant::now() < until {
+                while let Some(mid) = self.video.filter(|_| self.connected) {
+                    let Ok(frame) = h.frames.try_recv() else { break };
+                    let at = MediaTime::from_90khz(self.started.elapsed().as_micros() as u64 * 9 / 100);
+                    let writer = self.rtc.writer(mid).unwrap();
+                    let mut formats = writer.payload_params();
+                    let pt = formats.find(|p| p.spec().format.packetization_mode == Some(1)).unwrap().pt();
+                    drop(formats);
+                    writer.write(pt, Instant::now(), at, frame.data).unwrap();
+                    self.sent.push((at.numer() as u32, frame.keyframe));
+                    self.last_packet = Instant::now();
+                }
+                if self.last_packet.elapsed() >= Duration::from_millis(30) {
+                    self.last_packet = Instant::now();
+                    if let Some(mut tick) = self.tick.and_then(|id| self.rtc.channel(id)) {
+                        let _ = tick.write(true, &[0]);
+                    }
+                }
+                let wake = match self.rtc.poll_output().unwrap() {
+                    Output::Timeout(at) => at,
+                    Output::Transmit(packet) => {
+                        if !self.offline {
+                            self.socket.send_to(&packet.contents, packet.destination).unwrap();
+                        }
+                        continue;
+                    }
+                    Output::Event(event) => {
+                        match event {
+                            Event::MediaAdded(media) => self.video = Some(media.mid),
+                            Event::Connected => self.connected = true,
+                            Event::ChannelOpen(id, label) if label == "tick" => self.tick = Some(id),
+                            Event::KeyframeRequest(_) => h.stats.force_keyframe.store(true, Ordering::Relaxed),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                };
+                let wait = wake.saturating_duration_since(Instant::now());
+                let wait = wait.clamp(Duration::from_micros(100), Duration::from_millis(1));
+                self.socket.set_read_timeout(Some(wait)).unwrap();
+                let mut buf = [0; 2000];
+                let input = match self.socket.recv_from(&mut buf) {
+                    Ok(_) if self.offline => continue,
+                    Ok((n, source)) => Input::Receive(Instant::now(), Receive {
+                        proto: Protocol::Udp,
+                        source,
+                        destination: self.socket.local_addr().unwrap(),
+                        contents: buf[..n].try_into().unwrap(),
+                    }),
+                    Err(_) => Input::Timeout(Instant::now()),
+                };
+                let _ = self.rtc.handle_input(input);
+            }
+        }
+
+        /// The app has the frame sent at position `n` or a newer one, and every frame that one builds on.
+        fn has(&self, n: usize) -> bool {
+            let shown = self.shown.lock().unwrap();
+            let Some(last) = shown.last().and_then(|last| self.sent.iter().rposition(|(at, _)| at == last)) else {
+                return false;
+            };
+            let Some(key) = self.sent[..=last].iter().rposition(|(_, keyframe)| *keyframe) else { return false };
+            last >= n && self.sent[key..=last].iter().all(|(at, _)| shown.contains(at))
+        }
+    }
+
+    impl Drop for Phone {
+        fn drop(&mut self) {
+            // SAFETY: made by `sb_client_new` and freed once.
+            unsafe { shedbell_rx::sb_client_free(self.client) };
+        }
+    }
+
+    impl Harness {
+        /// The app redraws `picture` at 60 fps for `time`, while `phone` watches.
+        fn redraw(&mut self, phone: &mut Phone, picture: &[IOSurface; 2], time: Duration) {
+            let until = Instant::now() + time;
+            while Instant::now() < until {
+                *self.pipeline.slot.lock().unwrap() = Some(Pending {
+                    surface: picture[self.next_pts as usize % 2].clone(),
+                    pts: CMTime::new(self.next_pts, 60),
+                    captured: Instant::now(),
+                    capture_us: 0,
+                });
+                self.next_pts += 1;
+                self.pipeline.ready.notify_one();
+                phone.run(self, Duration::from_millis(16));
+            }
+        }
+    }
+
+    /// The last change gets lost, and the page stands still by the time the network is back. Phones
+    /// notice only because the unchanged picture still comes now and then.
+    #[test]
+    fn a_change_lost_in_an_outage_shows_although_the_picture_stays_the_same() {
+        let ms = Duration::from_millis;
+        let mut h = Harness::start();
+        let mut phone = Phone::connect();
+        h.stats.force_keyframe.store(true, Ordering::Relaxed);
+        let [before, after] = [false, true].map(|caret| [(); 2].map(|()| page(SHAPE, 7, caret)));
+        h.redraw(&mut phone, &before, ms(2500));
+        assert!(phone.has(0), "no first picture");
+
+        phone.offline = true;
+        h.redraw(&mut phone, &before, ms(50));
+        let change = phone.sent.len();
+        h.redraw(&mut phone, &after, ms(950));
+        assert!(phone.sent.len() - change < 30, "the picture was not settled when the network came back");
+        phone.offline = false;
+        let back = Instant::now();
+        while !phone.has(change) {
+            assert!(back.elapsed() < ms(1000), "the phone still shows the old picture");
+            h.redraw(&mut phone, &after, ms(16));
+        }
+        println!("[test] lost change shown {:?} after the outage", back.elapsed());
         h.stop();
     }
 }
