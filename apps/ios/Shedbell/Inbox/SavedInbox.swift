@@ -80,10 +80,13 @@ final class SavedInbox {
         return entries[shedID].map { ($0.asOf, $0.cards.map(\.request)) }
     }
 
-    /// A shed's answer at `asOf`. Sessions the human started themselves are no use later.
+    /// A shed's answer at `asOf`. Sessions the human started themselves are no use later, and neither are
+    /// approvals (1Password, sudo): the shed forgets those when it restarts.
     func save(_ requests: [HelpRequest], on shedID: String, asOf: Date) {
         if isLocked { load() }
-        let cards = requests.filter { $0.status == .pending && !$0.isRemote }.map(Card.init)
+        let cards = requests.filter {
+            $0.status == .pending && !$0.isRemote && !ApprovalView.shows($0.id) && !SudoView.shows($0.id)
+        }.map(Card.init)
         let old = entries[shedID]
         let isFresh = old.map { asOf.timeIntervalSince($0.asOf) < Self.renewAfter } ?? true
         if cards == old?.cards ?? [], isFresh, !isBehind { return }

@@ -69,10 +69,10 @@ final class SavedInboxTests: XCTestCase {
             ask: "secret question", answer: "secret answer")
         await lastRun([
             request, HelpRequest(id: "r_remote", kind: .remote, status: .pending, reason: "Remote session"),
-            closed("r_closed", at: 3),
+            closed("r_closed", at: 3), pending("r_op1", at: 4), pending("r_su1", at: 5),
         ])
         let text = try String(contentsOf: url, encoding: .utf8)
-        for hidden in ["secret", "r_remote", "r_closed"] { XCTAssertFalse(text.contains(hidden), hidden) }
+        for hidden in ["secret", "r_remote", "r_closed", "r_op1", "r_su1"] { XCTAssertFalse(text.contains(hidden), hidden) }
         XCTAssertEqual(try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
 
         let card = try XCTUnwrap(SavedInbox(url: url).requests(on: host)?.requests.first)
