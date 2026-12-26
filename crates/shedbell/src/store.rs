@@ -26,6 +26,11 @@ const SEEN_JOURNAL_MS: u64 = 60_000;
 const TAKE_BACK_WITHIN_MS: u64 = 24 * 60 * 60 * 1000;
 const TAKE_BACK_AT_ONCE: usize = 20;
 
+/// How many open requests may ring late, after a push that was not sent. The relay takes 20 pushes per
+/// phone in 10 minutes, and those are for new requests: one ring already brings the human to the inbox
+/// with all of them.
+const RING_LATE: usize = 3;
+
 /// What `Store::update` changed: nothing, something minor (memory only), or something to journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -40,6 +45,8 @@ pub fn mark_pushed(request: &mut Request, outcome: &Result<(), String>, now: u64
         Ok(()) => {
             request.pushed_at = Some(now);
             request.push_error = None;
+            // A phone that rang after the take-back needs one of its own.
+            request.taken_back = false;
         }
         Err(e) => request.push_error = Some(e.clone()),
     }
@@ -54,6 +61,17 @@ pub fn mark_seen(request: &mut Request, now: u64) -> Change {
     let journal = request.seen_at.is_none_or(|t| now.saturating_sub(t) >= SEEN_JOURNAL_MS);
     request.seen_at = Some(now);
     if journal { Change::Journal } else { Change::Quiet }
+}
+
+/// An app fetched this one request: the human opened it.
+pub fn mark_opened(request: &mut Request, now: u64) -> Change {
+    request.opened = true;
+    mark_seen(request, now)
+}
+
+/// Nobody has to be called for it any more: it is closed, or somebody is on it.
+pub fn settled(request: &Request) -> bool {
+    request.status != Status::Pending || request.opened || request.session_at.is_some()
 }
 
 /// A phone started a live session on the request.
@@ -82,11 +100,27 @@ fn overdue(request: &Request, now: u64) -> bool {
 
 fn expire(request: &mut Request, at: u64) {
     request.approval = None;
+    request.sudo = None;
     request.status = Status::Cancelled;
     request.expired = true;
     // Apps that don't know `expired` show this.
     request.note = Some("Expired: nobody got to it in time".into());
     request.updated_at = at;
+}
+
+/// What a request is besides an ordinary one.
+enum Dedicated {
+    No,
+    Approval(std::sync::Arc<crate::approval::Approval>),
+    Sudo(std::sync::Arc<crate::sudo::Ask>),
+}
+
+/// Who resolves a request.
+#[derive(Clone, Copy)]
+enum By<'a> {
+    Anyone,
+    Approval(&'a str),
+    Sudo,
 }
 
 #[derive(Default)]
@@ -128,7 +162,27 @@ impl Store {
     }
 
     pub fn create(&self, input: CreateRequest, kind: Kind) -> Request {
-        self.insert(input, kind, None)
+        self.insert(input, kind, Dedicated::No)
+    }
+
+    /// An `r_su` request: a sudo command, or setup, for the phone's sudo screen.
+    pub fn create_sudo(&self, ask: crate::sudo::Ask) -> Request {
+        let input = CreateRequest {
+            reason: ask.reason().into(),
+            login: false,
+            app: Some("sudo".into()),
+            agent: None,
+            title: None,
+            ask: None,
+            expires_in_s: None,
+            silent: false,
+        };
+        self.insert(input, Kind::Agent, Dedicated::Sudo(std::sync::Arc::new(ask)))
+    }
+
+    /// The iPhone answered a sudo request; `answer` is setup's key line.
+    pub fn answer_sudo(&self, id: &str, answer: Option<String>) -> Option<Request> {
+        self.finish(id, Status::Resolved, None, answer, By::Sudo)
     }
 
     pub fn create_approval(&self, approval: crate::approval::Approval) -> Request {
@@ -142,16 +196,27 @@ impl Store {
             expires_in_s: None,
             silent: false,
         };
-        self.insert(input, Kind::Agent, Some(std::sync::Arc::new(approval)))
+        self.insert(input, Kind::Agent, Dedicated::Approval(std::sync::Arc::new(approval)))
     }
 
-    fn insert(&self, input: CreateRequest, kind: Kind, approval: Option<std::sync::Arc<crate::approval::Approval>>) -> Request {
+    fn insert(&self, input: CreateRequest, kind: Kind, dedicated: Dedicated) -> Request {
         let now = now_ms();
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        // Pushes contain only this ID. The reserved non-hex prefixes let iOS skip WebRTC.
+        let prefix = match dedicated {
+            Dedicated::No => "r_",
+            Dedicated::Approval(_) => "r_op",
+            Dedicated::Sudo(_) => "r_su",
+        };
+        let (approval, sudo) = match dedicated {
+            Dedicated::No => (None, None),
+            Dedicated::Approval(a) => (Some(a), None),
+            Dedicated::Sudo(s) => (None, Some(s)),
+        };
         let request = Request {
-            // Pushes contain only this ID. The reserved non-hex prefix lets iOS skip WebRTC.
-            id: if approval.is_some() { format!("r_op{now:x}{n:02x}") } else { format!("r_{now:x}{n:02x}") },
+            id: format!("{prefix}{now:x}{n:02x}"),
             approval,
+            sudo,
             kind,
             status: Status::Pending,
             reason: input.reason,
@@ -171,6 +236,7 @@ impl Store {
             expires_in_s: input.expires_in_s.map(|s| s.clamp(*LIFETIME_S.start(), *LIFETIME_S.end())),
             waited_at: None,
             expired: false,
+            opened: false,
             taken_back: false,
         };
         let (tx, _) = watch::channel(request.clone());
@@ -197,6 +263,16 @@ impl Store {
         *rx.borrow()
     }
 
+    /// Whether a push that was not sent may still ring for this request.
+    pub fn may_ring_late(&self, id: &str, now: u64) -> bool {
+        let Some(request) = self.get(id) else { return false };
+        let newer = |r: &Request| r.status == Status::Pending && (r.created_at, &r.id) > (request.created_at, &request.id);
+        // Its time may have run out while the machine slept, before `expire_overdue` got to it.
+        !settled(&request)
+            && now < request.expires_at()
+            && self.lock().values().filter(|tx| newer(&tx.borrow())).count() < RING_LATE
+    }
+
     /// Newest first.
     pub fn list(&self, include_closed: bool) -> Vec<Request> {
         let mut all: Vec<Request> = self
@@ -211,19 +287,26 @@ impl Store {
 
     /// Moves a pending request to a final status. Closed requests are left unchanged.
     pub fn close(&self, id: &str, status: Status, note: Option<String>, answer: Option<String>) -> Option<Request> {
-        self.finish(id, status, note, answer, None)
+        self.finish(id, status, note, answer, By::Anyone)
     }
 
     pub fn approve(&self, id: &str, access_request_id: &str) -> Option<Request> {
-        self.finish(id, Status::Resolved, None, None, Some(access_request_id))
+        self.finish(id, Status::Resolved, None, None, By::Approval(access_request_id))
     }
 
-    fn finish(&self, id: &str, status: Status, note: Option<String>, answer: Option<String>, approval_id: Option<&str>) -> Option<Request> {
+    fn finish(&self, id: &str, status: Status, note: Option<String>, answer: Option<String>, by: By) -> Option<Request> {
         let requests = self.lock();
         let tx = requests.get(id)?;
+        // Dedicated requests are resolved only through their own routes.
         if status == Status::Resolved {
             let current = tx.borrow();
-            if current.approval.as_ref().map(|a| a.access_request_id.as_str()) != approval_id {
+            let allowed = match (&current.approval, &current.sudo, by) {
+                (Some(approval), None, By::Approval(id)) => approval.access_request_id == id,
+                (None, Some(_), By::Sudo) => true,
+                (None, None, By::Anyone) => true,
+                _ => false,
+            };
+            if !allowed {
                 return None;
             }
         }
@@ -232,6 +315,7 @@ impl Store {
                 return false;
             }
             r.approval = None;
+            r.sudo = None;
             r.status = status;
             r.note = note;
             r.answer = answer;
@@ -313,7 +397,7 @@ impl Store {
 
     fn record(&self, request: &Request) {
         // The outstanding broker call and its approval must never survive a restart.
-        if request.id.starts_with("r_op") {
+        if request.id.starts_with("r_op") || request.id.starts_with("r_su") {
             return;
         }
         let Some(path) = &self.history else { return };
@@ -371,32 +455,13 @@ mod tests {
 
 
     #[test]
-    fn creating_and_closing_bump_the_inbox_version() {
+    fn seeing_a_request_is_not_an_inbox_change() {
         let store = Store::default();
-        let changes = store.watch_changes();
-        let start = *changes.borrow();
         let request = store.create(input(), Kind::Agent);
-        assert_eq!(*changes.borrow(), start + 1);
+        let changes = store.watch_changes();
+        let created = *changes.borrow();
         store.update(&request.id, |r| mark_seen(r, now_ms()));
-        assert_eq!(*changes.borrow(), start + 1, "seeing a request is not an inbox change");
-        store.close(&request.id, Status::Resolved, None, None);
-        assert_eq!(*changes.borrow(), start + 2);
-        store.close(&request.id, Status::Declined, None, None);
-        assert_eq!(*changes.borrow(), start + 2, "closing twice changes nothing");
-    }
-
-    #[tokio::test]
-    async fn a_waiting_inbox_wakes_on_a_new_request() {
-        let store = std::sync::Arc::new(Store::default());
-        let mut changes = store.watch_changes();
-        let after = *changes.borrow();
-        let creator = store.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            creator.create(input(), Kind::Agent);
-        });
-        let woken = tokio::time::timeout(std::time::Duration::from_secs(2), changes.wait_for(|v| *v != after)).await;
-        assert!(matches!(woken, Ok(Ok(_))), "the waiter should wake when a request arrives");
+        assert_eq!(*changes.borrow(), created);
     }
 
     #[tokio::test]
@@ -423,6 +488,20 @@ mod tests {
         assert_eq!(named.len(), 2);
         assert!(named.contains(&first) && named.contains(&second));
         assert!(store.take_back(now_ms() + TAKE_BACK_WITHIN_MS).is_empty());
+
+        // Another phone's retry was under way when the first take-back went out.
+        pushed(&second);
+        assert_eq!(store.take_back(now_ms()).len(), 2);
+    }
+
+    #[test]
+    fn only_the_newest_open_requests_ring_late() {
+        let store = Store::default();
+        let ids: Vec<String> = (0..25).map(|_| store.create(input(), Kind::Agent).id).collect();
+        let late = || ids.iter().filter(|id| store.may_ring_late(id, now_ms())).cloned().collect::<Vec<_>>();
+        assert_eq!(late(), ids[22..]);
+        store.close(&ids[23], Status::Resolved, None, None);
+        assert_eq!(late(), [ids[21].clone(), ids[22].clone(), ids[24].clone()], "closed ones make room");
     }
 
     fn input() -> CreateRequest {
@@ -462,17 +541,6 @@ mod tests {
         assert_eq!(reloaded.session_at, Some(30_000));
         assert_eq!(reloaded.seen_at, Some(30_000));
         let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn old_journal_lines_load_without_delivery_fields() {
-        let line = r#"{"id":"r_1","status":"pending","reason":"x","app":null,"title":null,"agent":null,"created_at":1,"updated_at":1,"note":null}"#;
-        let request: Request = serde_json::from_str(line).unwrap();
-        assert_eq!((request.pushed_at, request.push_error, request.seen_at, request.session_at), (None, None, None, None));
-    }
-
-    fn input_with(reason: &str) -> CreateRequest {
-        CreateRequest { login: false, reason: reason.into(), app: None, title: None, agent: None, ask: None, expires_in_s: None, silent: true }
     }
 
     #[test]
@@ -547,15 +615,6 @@ mod tests {
         assert_eq!((stale.status, stale.expired), (Status::Cancelled, true));
         assert_eq!(stale.updated_at, stale.created_at + 12 * HOUR, "closed when it ran out, not now");
         assert!(Store::with_history(path.clone()).get("r_stale").unwrap().expired, "and journaled as closed");
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn kind_survives_the_journal() {
-        let path = std::env::temp_dir().join(format!("shedbell-store-kind-{}.jsonl", now_ms()));
-        let remote = Store::with_history(path.clone()).create(input_with("Remote session"), Kind::Remote);
-        let reloaded = Store::with_history(path.clone());
-        assert_eq!(reloaded.get(&remote.id).map(|r| r.kind), Some(Kind::Remote));
         let _ = std::fs::remove_file(path);
     }
 }

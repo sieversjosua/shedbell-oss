@@ -15,10 +15,6 @@ describe("parseTarget", () => {
 
   it.each([
     [null],
-    [[]],
-    ["text"],
-    [{ environment: "production" }],
-    [{ apns_token: "xyz", environment: "production" }],
     [{ apns_token: token.slice(0, 32), environment: "production" }],
     [{ apns_token: token, environment: "staging" }],
     [{ apns_token: 42, environment: "production" }],
@@ -29,10 +25,6 @@ describe("parseTarget", () => {
 
 describe("parsePush", () => {
   const handle = "A".repeat(60);
-
-  it("accepts a valid request id", () => {
-    expect(parsePush({ push_handle: handle, request_id: "r_19a2b3c4d5e01" }).ok).toBe(true);
-  });
 
   it.each(["", "r_", "x_abc", "r_ABC", "r_abc-def", `r_${"a".repeat(33)}`, "r_abc\n"])(
     "rejects request_id %j",

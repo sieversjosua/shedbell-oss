@@ -24,7 +24,7 @@ final class PasskeyStore {
         passkeys.filter { $0.site == site && (credentials.isEmpty || credentials.contains($0.id)) }
     }
 
-    /// Replaces the account's older passkey, like any authenticator.
+    /// Replaces a website account's older passkey. Only root can retire a sudo key on the shed.
     func save(_ passkey: Passkey) throws {
         var item = query(passkey.id)
         item[kSecValueData] = try JSONEncoder().encode(passkey)
@@ -33,7 +33,9 @@ final class PasskeyStore {
         guard status == errSecSuccess else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
-        for old in passkeys where old.site == passkey.site && old.user == passkey.user { remove(old) }
+        if passkey.sudoHost == nil {
+            for old in passkeys where old.site == passkey.site && old.user == passkey.user { remove(old) }
+        }
         passkeys.insert(passkey, at: 0)
     }
 

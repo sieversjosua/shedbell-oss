@@ -98,6 +98,15 @@ the shed's browser can answer with its own.
 The shed needs write access to `/dev/uhid`. `scripts/install-linux.sh` prints the command, and
 `shedbell doctor` checks it. Macs don't support this yet.
 
+## Approve sudo commands on your iPhone
+
+On a Linux shed, you can review each command, its arguments and the accounts involved before
+approving it with Face ID or Touch ID. Each approval works once. The agent never needs your
+sudo password.
+
+The regular installer leaves sudo alone. Read the [setup and recovery instructions](apps/linux/README.md#sudo-on-the-iphone)
+before enabling the plugin. Keep another way to administer the shed if the phone is unavailable.
+
 ## What leaves the host
 
 The Rust daemon checks the Tailscale login of incoming devices. A paired phone can view and
@@ -123,7 +132,8 @@ PATH="$PWD/scripts/swiftpm:$PATH" cargo test --locked --workspace
 ```
 
 Pull requests run these tests, the app unit tests and the relay tests on GitHub
-(`.github/workflows/checks.yml`), so there is no need to repeat the full set locally. One exception:
+(`.github/workflows/checks.yml`), so there is no need to repeat the full set locally. A pull request
+runs the Mac and iPhone jobs only if it changes what they build; `main` always runs them. One exception:
 GitHub's virtual Macs skip a video encoder test, so run the command above on a real Mac when you
 change `crates/shedbell/src/capture.rs`.
 

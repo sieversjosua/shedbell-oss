@@ -65,17 +65,32 @@ struct AgentConnector {
 
     private func claudeStatus() -> AgentStatus {
         guard claudeExecutable() != nil else { return .notInstalled }
-        let file = home.appending(path: ".claude.json")
-        guard let data = try? Data(contentsOf: file),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let servers = json["mcpServers"] as? [String: Any],
-              let shedbell = servers["shedbell"] as? [String: Any] else { return .notConnected }
-        let command = shedbell["command"] as? String ?? ""
+        guard let command = claudeCommand() else { return .notConnected }
         guard command == mcpExecutable else { return .outdated(command) }
         var missing: [String] = []
         if !ClaudeHooks.isPresent(in: readJSON(claudeSettings) ?? [:], executable: mcpExecutable) { missing.append("hooks") }
         if !AgentRule.isPresent(in: readText(claudeRules)) { missing.append("the rule in CLAUDE.md") }
         return missing.isEmpty ? .connected : .incomplete(missing.joined(separator: " and "))
+    }
+
+    private static let parsedLock = NSLock()
+    nonisolated(unsafe) private static var parsed: [String: (modified: Date, size: Int, command: String?)] = [:]
+
+    /// The Shedbell command in ~/.claude.json, nil if there is none. Claude Code keeps its history in
+    /// that file and it grows to many megabytes, so it is only parsed again once it changed.
+    private func claudeCommand() -> String? {
+        let path = home.appending(path: ".claude.json").resolvingSymlinksInPath().path
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+              let modified = attributes[.modificationDate] as? Date, let size = attributes[.size] as? Int else { return nil }
+        Self.parsedLock.lock()
+        defer { Self.parsedLock.unlock() }
+        if let last = Self.parsed[path], last.modified == modified, last.size == size { return last.command }
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let shedbell = (json?["mcpServers"] as? [String: Any])?["shedbell"] as? [String: Any]
+        let command = shedbell.map { $0["command"] as? String ?? "" }
+        Self.parsed[path] = (modified, size, command)
+        return command
     }
 
     private func codexStatus() -> AgentStatus {
