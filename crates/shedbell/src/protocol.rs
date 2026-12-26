@@ -72,6 +72,10 @@ pub struct Request {
     /// Closed (`cancelled`) because its time ran out, not because the agent withdrew it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
+    /// An app fetched it by itself, which they do once the human opened it. (`seen_at` also counts
+    /// lists, which apps poll with nobody looking.)
+    #[serde(skip)]
+    pub opened: bool,
     /// The phones were told to take its notification away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken_back: bool,

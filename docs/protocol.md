@@ -401,6 +401,14 @@ input coordinates map to the region shown.
 The payload carries no request details (they would pass through Apple). The app fetches the request over
 the tailnet after the tap. A Notification Service Extension can enrich the alert later.
 
+A push that was not sent, because there was no connection (network, DNS, TCP or TLS; 5 s at most), is tried
+again after 1, 2, 4, 8 and 15 s, for each phone on its own. Once a push reached the relay or APNs it is never
+repeated, whatever the answer (an error counts towards the relay's limits, and a 502 or no answer within 10 s
+may hide a push that rang). A late push rings only for the machine's 3 newest open requests, so that an outage
+leaves the relay's limit to new ones, and not at all once the request is closed or past its time, or an app
+fetched it (`GET /v1/requests/{id}` or `/1password`) or started a session. That is checked when the connection
+stands, just before the push is handed over.
+
 Once a request that rang is closed, half a second later every phone gets a **take-back**, a silent background
 push (`apns-push-type: background`, priority 5), and the app removes those notifications:
 
@@ -410,7 +418,8 @@ push (`apns-push-type: background`, priority 5), and the app removes those notif
 
 It names all requests that rang and closed within the last 24 hours, latest first, at most 20. iOS delivers
 background pushes as it sees fit, a few an hour at worst, and never to an app the user swiped away in the app
-switcher; repeating the latest ones lets the next push make up for a lost one.
+switcher; repeating the latest ones lets the next push make up for a lost one. A phone whose retry was already
+under way when the request closed gets another take-back once it rang.
 
 ### Push relay (`https://push.shedbell.com`)
 
