@@ -228,21 +228,27 @@ final class SudoApproval {
     private let shed: any ShedService
     private let store: PasskeyStore
     private let keys: any PasskeyKeys
+    private let watch: ShedWatch
     private static let log = Logger(subsystem: "com.shedbell.app", category: "sudo")
 
     init(requestID: String, shed: any ShedService, store: PasskeyStore,
-         keys: any PasskeyKeys = EnclaveKeys(biometricsOnly: true)) {
+         keys: any PasskeyKeys = EnclaveKeys(biometricsOnly: true), watch: ShedWatch = ShedWatch()) {
         self.requestID = requestID
         self.shed = shed
         self.store = store
         self.keys = keys
+        self.watch = watch
     }
 
+    /// Goes on when the shed is back, also after it said that the shed can't be reached.
     func load() async {
         phase = .loading
         problem = nil
         do {
-            let request = try await shed.sudo(requestID: requestID)
+            let request = try await watch.load(requestID, from: shed) { self.notLoaded($0) } _: {
+                try await self.shed.sudo(requestID: self.requestID)
+            }
+            problem = nil
             if case .command(let statement, let credentials) = request, key(for: statement, credentials) == nil {
                 phase = .missingKey(host: request.host)
             } else {
@@ -250,9 +256,13 @@ final class SudoApproval {
             }
         } catch is CancellationError {
         } catch {
-            failed(error)
-            if phase == .loading { phase = .failed }
+            notLoaded(error)
         }
+    }
+
+    private func notLoaded(_ error: Error) {
+        failed(error)
+        if phase == .loading { phase = .failed }
     }
 
     /// The person agreed: Face ID, then the signature goes to the shed.

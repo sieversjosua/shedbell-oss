@@ -62,6 +62,70 @@ final class ShedWatchTests: XCTestCase {
         }
     }
 
+    /// The sudo and 1Password screens: opened from a push while the network wakes up, or the shed is away.
+    func testAScreenLoadsByItselfOnceTheShedIsBack() async throws {
+        for (back, news) in [(Duration.zero, false), (.milliseconds(200), false), (.seconds(3), false), (.seconds(30), true)] {
+            let time = SkippedTime()
+            let shed = AwayShed(time, until: back)
+            var reports = 0
+            let request = try await time.watch.load("r_1", from: shed) {
+                XCTAssertEqual($0, .unreachable)
+                reports += 1
+            } _: {
+                try await shed.request(id: "r_1")
+            }
+            XCTAssertEqual(request.id, "r_1")
+            XCTAssertEqual(reports > 0, news, "back after \(back)")
+            XCTAssertLessThanOrEqual(time.elapsed, back + .seconds(4))
+        }
+    }
+
+    /// The network drops again between the shed's answer and the loading.
+    func testAScreenWaitsAgainWhenTheConnectionDropsAgain() async throws {
+        for (drops, news) in [(2, false), (20, true)] {
+            let time = SkippedTime()
+            let shed = AwayShed(time, until: .zero)
+            var loads = 0, reports = 0
+            let request = try await time.watch.load("r_1", from: shed) { _ in reports += 1 } _: {
+                loads += 1
+                if loads <= drops { throw ShedError.unreachable }
+                return try await shed.request(id: "r_1")
+            }
+            XCTAssertEqual(request.id, "r_1")
+            XCTAssertEqual(loads, drops + 1)
+            XCTAssertEqual(reports > 0, news, "\(drops) drops")
+            XCTAssertGreaterThanOrEqual(time.elapsed, ShedWatch.interval * (drops - 1), "not in a tight loop")
+        }
+    }
+
+    func testAScreenThatIsGoneStopsAsking() async throws {
+        let shed = FakeShed("a", failure: .unreachable)
+        let time = SkippedTime(second: .milliseconds(5))
+        let loading = Task {
+            try await time.watch.load("r_1", from: shed) { _ in } _: { try await shed.request(id: "r_1") }
+        }
+        try await waitUntil { shed.lookups > 3 }
+        loading.cancel()
+        let result = await loading.result
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+        let asked = shed.lookups
+        try await Task.sleep(for: .milliseconds(100)) // 20 s for the watch
+        XCTAssertLessThanOrEqual(shed.lookups, asked + 1, "one may have been on its way")
+    }
+
+    func testAScreenShowsTheShedsErrorAtOnce() async {
+        for error in [ShedError.notFound, .server(status: 410, message: nil), .forbidden] {
+            let time = SkippedTime()
+            let shed = FakeShed("a", failure: error)
+            do {
+                _ = try await time.watch.load("r_1", from: shed) { _ in XCTFail("\(error)") } _: { try await shed.request(id: "r_1") }
+                XCTFail("loaded")
+            } catch {
+                XCTAssertEqual(shed.lookups, 1)
+            }
+        }
+    }
+
     func testAsksLessOftenAfterAMinute() async {
         for timeout in [Duration.zero, ShedWatch.timeout] {
             let time = SkippedTime(second: .milliseconds(4))
@@ -318,8 +382,10 @@ final class UnreachableSessionTests: XCTestCase {
             session.stop()
         }
     }
+}
 
-    private func waitUntil(timeout: TimeInterval = 5, _ condition: @MainActor () -> Bool) async throws {
+private extension XCTestCase {
+    @MainActor func waitUntil(timeout: TimeInterval = 5, _ condition: @MainActor () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() {
             guard Date() < deadline else { return XCTFail("timed out") }

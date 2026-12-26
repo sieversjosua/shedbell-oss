@@ -11,6 +11,8 @@ struct SudoView: View {
     @State private var commandEnd: CGFloat?
     @State private var buttonsTop: CGFloat?
     @State private var hasSeenAll = false
+    /// Loads again when it changes.
+    @State private var attempt = 0
     @State private var biometry = OwnerCheck.biometrics
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
@@ -55,7 +57,7 @@ struct SudoView: View {
         .animation(.easeInOut(duration: 0.2), value: hasSeenAll)
         .foregroundStyle(.black)
         .preferredColorScheme(.light)
-        .task { await approval.load() }
+        .task(id: attempt) { await approval.load() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { biometry = OwnerCheck.biometrics }
         }
@@ -215,7 +217,7 @@ struct SudoView: View {
         case .loading:
             EmptyView()
         case .failed:
-            Button("Try Again") { Task { await approval.load() } }
+            Button("Try Again") { attempt += 1 }
                 .buttonStyle(PrimaryButtonStyle())
         case .asking(let request):
             // Side by side where height is short.
