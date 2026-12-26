@@ -40,7 +40,8 @@ change it first, then the code.
 
 Every request is checked with `tailscale whois <remote ip>`: the caller's `UserProfile.LoginName` must
 equal the shed owner's. Others get 403. The shed remembers a login for 5 minutes. When `whois` fails or
-names nobody (Tailscale is restarting), the caller gets 403 too, and the shed asks again after a second.
+names nobody (Tailscale is restarting), the caller gets 403 too. A request a second later asks again;
+if lookups keep failing, the pause grows to three seconds.
 
 | method | path | body | response |
 |---|---|---|---|
