@@ -338,6 +338,8 @@ Sheds must not hold the app's APNs key, so pushes go through a small stateless r
   (`request_id` must match `^r_[0-9a-z]{1,32}$`).
 - Rate limits: 20 pushes per phone (all handles of one APNs token) per 10 minutes, 120 pushes per client
   IP (IPv6: per /64) per 10 minutes, the same again for take-backs, 60 `/v1/handles` calls per client IP per 10 minutes.
+  The phone and IP limits are checked at once, so a push or take-back refused for its client IP still
+  counts against the phone.
 - "Token gone" (410) = APNs 410, or reason `BadDeviceToken`, `DeviceTokenNotForTopic`, `ExpiredToken`.
 - Shed config: `~/.shedbell/push.json` `{"relay": "https://push.shedbell.com"}` (default). A shed with
   `~/.shedbell/apns.json` keeps pushing directly (developer and self-hosting mode).

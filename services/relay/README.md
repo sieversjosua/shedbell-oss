@@ -27,7 +27,10 @@ How it works:
   its last hit. Logs show only the last 6 characters of tokens and handles.
 
 **Rate limits** (per 10 minutes): 20 pushes per phone, 120 pushes per client IP, 60 handle requests per
-client IP. Why a Durable Object and not the Workers Rate Limiting binding: the binding only offers 10 s
+client IP. The phone and IP limits are checked at once to save a round trip, so a push refused for its
+client IP still counts against the phone.
+
+Why a Durable Object and not the Workers Rate Limiting binding: the binding only offers 10 s
 or 60 s periods and counts per Cloudflare location (eventually consistent), while the contract asks for
 exact 10-minute windows. A SQLite-backed Durable Object is one strongly consistent counter per key,
 works on the free plan, and costs one extra subrequest per check.
