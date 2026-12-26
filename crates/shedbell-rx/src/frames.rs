@@ -72,7 +72,8 @@ impl Frames {
             let time = last_time + i64::from(packet.time.wrapping_sub(last_time as u32) as i32);
             self.newest = Some((seq, time));
         }
-        if self.next.is_some_and(|next| seq < next) {
+        // A repeat brings nothing new and must not look like it: the shed also sends those to measure the link.
+        if self.next.is_some_and(|next| seq < next) || self.waiting.contains_key(&seq) {
             return;
         }
         self.arrived = Some(packet.arrived);
@@ -342,5 +343,34 @@ mod tests {
         assert!(!line.frames.missed(900, line.at(450)) && line.frames.missed(900, line.at(600)), "the network was gone");
         assert_eq!(line.arrive(610, 3, 10, DELTA, true), [10]);
         assert!(!line.frames.missed(20 * 90, line.at(1200)), "and is back");
+    }
+
+    /// The shed measures the link by sending packets again: one that waits comes every 30 ms. Returns
+    /// when `noticed` first holds.
+    fn repeated(line: &mut Line, packet: (u16, u32, &[u8], bool), noticed: fn(&mut Line, u64) -> bool) -> Option<u64> {
+        let (seq, time, payload, last) = packet;
+        (10..10_000).step_by(30).find(|&ms| {
+            line.arrive(ms, seq, time, payload, last);
+            noticed(line, ms)
+        })
+    }
+
+    #[test]
+    fn repeats_do_not_hide_a_lost_end() {
+        let missed = repeated(&mut line(), (3, 10, DELTA, false), |line, ms| line.frames.missed(900, line.at(ms)));
+        assert!(missed.is_some_and(|ms| (2010..2100).contains(&ms)), "{missed:?}");
+    }
+
+    #[test]
+    fn repeats_do_not_hide_a_gap() {
+        let stuck = repeated(&mut line(), (4, 20, DELTA, true), Line::stuck);
+        assert!(stuck.is_some_and(|ms| (1010..1100).contains(&ms)), "{stuck:?}");
+    }
+
+    #[test]
+    fn repeats_do_not_hide_a_lost_start() {
+        let mut line = Line { frames: Frames::default(), start: Instant::now() };
+        let stuck = repeated(&mut line, (2, 0, IDR, false), Line::stuck);
+        assert!(stuck.is_some_and(|ms| (50..100).contains(&ms)), "{stuck:?}");
     }
 }
