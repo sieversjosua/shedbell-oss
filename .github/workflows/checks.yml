@@ -86,6 +86,7 @@ jobs:
       - run: command -v xcodegen || brew install xcodegen
       # TakeBackTests needs notification permission, which this simulator never has. It waited up to
       # 5 minutes for the notification service, only to be skipped.
+      # After a failed test Xcode would spend 10 minutes or more on simulator diagnostics nobody keeps.
       - name: Unit tests
         working-directory: apps/ios
         run: |
@@ -93,7 +94,8 @@ jobs:
           device=$(xcrun simctl list devices available --json |
             jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
           xcodebuild -project Shedbell.xcodeproj -scheme Shedbell -destination "id=$device" \
-            -derivedDataPath build -only-testing:ShedbellTests -skip-testing:ShedbellTests/TakeBackTests test
+            -derivedDataPath build -only-testing:ShedbellTests -skip-testing:ShedbellTests/TakeBackTests \
+            -collect-test-diagnostics never test
 
   relay:
     name: Push relay
