@@ -2669,6 +2669,7 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "p256",
  "rcgen",
  "reqwest",
  "rustls",
@@ -2677,6 +2678,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shedbell-rx",
+ "shedbell-sudo",
  "socket2",
  "str0m",
  "tokio",
@@ -2696,6 +2698,18 @@ dependencies = [
  "libc",
  "serde_json",
  "str0m",
+]
+
+[[package]]
+name = "shedbell-sudo"
+version = "0.2.1"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "p256",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

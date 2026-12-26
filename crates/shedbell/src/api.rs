@@ -59,6 +59,8 @@ pub fn local(app: Arc<App>) -> Router {
     let router = Router::new()
         .route("/v1/requests", post(create).get(list))
         .route("/v1/1password", post(request_approval))
+        .route("/v1/sudo", post(sudo_command))
+        .route("/v1/sudo/setup", post(sudo_setup))
         .route("/v1/requests/{id}/wait", get(wait))
         .route("/v1/requests/{id}/cancel", post(cancel))
         .route("/v1/status", get(status))
@@ -110,6 +112,7 @@ fn phone_routes() -> Router<Arc<App>> {
         .route("/v1/requests/{id}/clipboard", get(clipboard))
         .route("/v1/requests/{id}/target", post(target))
         .route("/v1/requests/{id}/report", post(report))
+        .route("/v1/requests/{id}/sudo", get(sudo_payload).post(sudo_answer))
         .route("/v1/devices", post(register))
         .route("/v1/time", get(time))
         .route("/v1/lan", get(lan_info))
@@ -452,8 +455,9 @@ async fn session(
         crate::window::prefer_viewport(width, height, viewport.density);
     }
     let request = app.store.get(&id).ok_or(not_found())?;
-    if request.approval.is_some() {
-        return Err((StatusCode::CONFLICT, "This request only supports 1Password approval.".into()));
+    if request.dedicated() {
+        let what = if request.sudo.is_some() { "sudo approval" } else { "1Password approval" };
+        return Err((StatusCode::CONFLICT, format!("This request only supports {what}. Update Shedbell on this iPhone.")));
     }
     if request.status != Status::Pending {
         return Err((StatusCode::CONFLICT, format!("request is {:?}", request.status)));
@@ -531,7 +535,7 @@ async fn register(State(app): Shared, Json(device): Json<Device>) -> Result<Stat
 /// The shed's clipboard as plain text, for the phone's answer field. Never logged.
 async fn clipboard(State(app): Shared, Path(id): Path<String>) -> Result<Response, (StatusCode, String)> {
     let request = app.store.get(&id).ok_or(not_found())?;
-    if request.approval.is_some() || request.status != Status::Pending {
+    if request.dedicated() || request.status != Status::Pending {
         return Err((StatusCode::NOT_FOUND, "request is not pending".into()));
     }
     let copied = tokio::task::spawn_blocking(crate::clipboard::read)
@@ -663,6 +667,96 @@ async fn approve(State(app): Shared, Path(id): Path<String>, Json(body): Json<De
     }
     app.awake.set(!app.store.list(false).is_empty());
     StatusCode::NO_CONTENT
+}
+
+/// Sudo with Face ID (docs/protocol.md): the plugin's connection, held until the iPhone answers.
+#[derive(Deserialize)]
+struct SudoInput {
+    statement: String,
+    #[serde(default)]
+    credentials: Vec<String>,
+}
+
+async fn sudo_command(State(app): Shared, headers: axum::http::HeaderMap, Json(input): Json<SudoInput>) -> Response {
+    // Only the plugin calls this; a page in a browser must not ring the phone.
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(ask) = crate::sudo::Ask::command(input.statement, input.credentials) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let request = app.store.create_sudo(ask);
+    let Some(ask) = &request.sudo else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+    println!("[sudo] {}: pending", request.id);
+    let _guard = PendingApproval(app.clone(), request.id.clone());
+    let Some(mut rx) = app.store.subscribe(&request.id) else {
+        return StatusCode::GONE.into_response();
+    };
+    app.awake.set(true);
+    let pushed = (app.clone(), request.clone());
+    tokio::spawn(async move {
+        let (app, request) = pushed;
+        let outcome = app.push.notify(&request).await;
+        if let Err(e) = &outcome {
+            println!("[push] {}: nobody notified: {e}", request.id);
+        }
+        app.store.update(&request.id, |r| store::mark_pushed(r, &outcome, now_ms()));
+    });
+    let outcome = tokio::time::timeout(Duration::from_secs(290), rx.wait_for(|r| r.status != Status::Pending)).await;
+    let status = match outcome {
+        Ok(Ok(result)) => result.status,
+        _ => return (StatusCode::REQUEST_TIMEOUT, Json(serde_json::json!({ "status": "unanswered" }))).into_response(),
+    };
+    println!("[sudo] {} → {status:?}", request.id);
+    match (status, ask.signed()) {
+        (Status::Resolved, Some(signed)) => Json(signed).into_response(),
+        _ => (StatusCode::FORBIDDEN, Json(serde_json::json!({ "status": status }))).into_response(),
+    }
+}
+
+/// `shedbell sudo setup`: asks the iPhone to save a key for sudo on this machine.
+async fn sudo_setup(State(app): Shared, headers: axum::http::HeaderMap) -> ApiResult<Request> {
+    if headers.contains_key(axum::http::header::ORIGIN) {
+        return Err((StatusCode::FORBIDDEN, "not from a browser".into()));
+    }
+    let (Some(user), Some(host)) = (crate::sudo::user(), shedbell_sudo::hostname()) else {
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, "can't read the user or host name".into()));
+    };
+    let request = app.store.create_sudo(crate::sudo::Ask::setup(user, host));
+    println!("[sudo] {}: setup", request.id);
+    app.awake.set(true);
+    let pushed = (app.clone(), request.clone());
+    tokio::spawn(async move {
+        let (app, request) = pushed;
+        let outcome = app.push.notify(&request).await;
+        app.store.update(&request.id, |r| store::mark_pushed(r, &outcome, now_ms()));
+    });
+    Ok(Json(request))
+}
+
+async fn sudo_payload(State(app): Shared, Path(id): Path<String>) -> Response {
+    let Some(ask) = app.store.update(&id, |r| store::mark_seen(r, now_ms())).and_then(|r| r.sudo) else {
+        return StatusCode::GONE.into_response();
+    };
+    ([("cache-control", "no-store")], Json(ask.payload())).into_response()
+}
+
+async fn sudo_answer(
+    State(app): Shared,
+    Path(id): Path<String>,
+    Json(answer): Json<crate::protocol::PasskeyAnswer>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let gone = || (StatusCode::GONE, "request is closed".to_string());
+    let ask = app.store.get(&id).and_then(|r| r.sudo).ok_or_else(gone)?;
+    if answer.signature.is_none() {
+        let _ = close(&app, &id, Status::Declined, Finish::default())?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let line = ask.take(&answer).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+    app.store.answer_sudo(&id, line).ok_or_else(gone)?;
+    app.awake.set(!app.store.list(false).is_empty());
+    println!("[sudo] {id}: answered");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The local network API end to end: a real TLS listener on loopback, a client that pins the

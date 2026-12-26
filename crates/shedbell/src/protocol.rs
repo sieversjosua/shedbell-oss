@@ -27,6 +27,9 @@ pub struct Request {
     // Served only on the owner-only approval endpoint. Never in the journal, list, wait or push.
     #[serde(skip)]
     pub approval: Option<std::sync::Arc<crate::approval::Approval>>,
+    // Sudo with Face ID: served only on `/v1/requests/{id}/sudo`, never journaled.
+    #[serde(skip)]
+    pub sudo: Option<std::sync::Arc<crate::sudo::Ask>>,
     /// Journals from before remote sessions have no kind: those are agent requests.
     #[serde(default)]
     pub kind: Kind,
@@ -81,6 +84,11 @@ pub const DEFAULT_LIFETIME_S: u64 = 12 * 60 * 60;
 pub const LIFETIME_S: std::ops::RangeInclusive<u64> = 60..=3 * 24 * 60 * 60;
 
 impl Request {
+    /// A 1Password approval or a sudo command: its own screen on the phone, never a window.
+    pub fn dedicated(&self) -> bool {
+        self.approval.is_some() || self.sudo.is_some()
+    }
+
     /// When it ends by itself. Every wait renews the default; a time the agent chose stands, since
     /// waiting doesn't keep a sign-in code valid.
     pub fn expires_at(&self) -> u64 {
@@ -200,7 +208,6 @@ pub enum InputMessage {
 /// The iPhone's answer to a passkey question; binary fields are base64. Only the `id`: no passkey.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub struct PasskeyAnswer {
     pub id: u64,
     pub credential: Option<String>,

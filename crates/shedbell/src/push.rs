@@ -421,6 +421,7 @@ mod tests {
         Request {
             id: id.into(),
             approval: None,
+            sudo: None,
             kind: crate::protocol::Kind::Agent,
             status: Status::Pending,
             reason: "test".into(),

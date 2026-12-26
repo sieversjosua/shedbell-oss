@@ -60,6 +60,9 @@ struct InboxView: View {
                     if ApprovalView.shows(route.id) {
                         ApprovalView(requestID: route.id, shed: shed)
                             .id(RequestKey(shed: shed.id, request: route.id))
+                    } else if SudoView.shows(route.id) {
+                        SudoView(requestID: route.id, shed: shed)
+                            .id(RequestKey(shed: shed.id, request: route.id))
                     } else {
                         SessionView(session: model.session(for: route, shed: shed))
                     }

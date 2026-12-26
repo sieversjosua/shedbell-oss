@@ -1,4 +1,5 @@
 import AVFoundation
+import notify
 import XCTest
 
 /// Drives the demo end to end like a reviewer: Try the Demo, both requests, the trackpad, the
@@ -54,6 +55,89 @@ final class DemoFlowUITests: XCTestCase {
         try checkApprovalLabel(sample)
         app.buttons["Decline"].tap()
         XCTAssertTrue(sample.waitForNonExistence(timeout: 4))
+    }
+
+    func testSudoWithoutBiometricsCannotFallBackToPasscode() {
+        Self.biometrics("com.apple.BiometricKit.enrollmentChanged", state: 0)
+        app.terminate()
+        app.launchArguments = ["-demoMode", "YES", "-demoSudo", "YES", "-openRequest", "r_susetup"]
+        app.launch()
+        let unavailable = row("Biometrics unavailable")
+        XCTAssertTrue(unavailable.waitForExistence(timeout: 8))
+        XCTAssertFalse(unavailable.isEnabled)
+        XCTAssertFalse(row("Passcode").exists)
+        XCTAssertTrue(app.buttons["Decline"].isEnabled)
+    }
+
+    /// Saves the key with biometrics, approves a command with it and declines another.
+    func testSudo() {
+        Self.biometrics("com.apple.BiometricKit.enrollmentChanged", state: 1)
+        defer { Self.biometrics("com.apple.BiometricKit.enrollmentChanged", state: 0) }
+        for (request, button) in [("r_susetup", "Save with"), ("r_sudemo", "Run with")] {
+            app.terminate()
+            app.launchArguments = ["-demoMode", "YES", "-demoSudo", "YES", "-openRequest", request]
+            if request == "r_susetup" { app.launchArguments += ["-demoNoKey", "YES"] }
+            app.launch()
+            let approve = row(button)
+            XCTAssertTrue(approve.waitForExistence(timeout: 8))
+            XCTAssertTrue(approve.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+            XCTAssertFalse(approve.label.contains("Passcode"))
+            XCTAssertFalse(app.buttons["Show keyboard"].exists)
+            if request == "r_sudemo" {
+                XCTAssertEqual(app.textViews["Accounts"].value as? String, "alex → root")
+            }
+            screenshot("demo-\(request)")
+            // The simulated finger or face, whichever this iPhone has, sent while the tap still waits for
+            // the app to go idle: the system sheet keeps it busy until a match arrives.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) {
+                Self.biometrics("com.apple.BiometricKit_Sim.fingerTouch.match")
+                Self.biometrics("com.apple.BiometricKit_Sim.pearl.match")
+            }
+            approve.tap()
+            if request == "r_susetup" {
+                let fingerprint = app.textViews["Key fingerprint"]
+                XCTAssertTrue(fingerprint.waitForExistence(timeout: 8))
+                XCTAssertEqual((fingerprint.value as? String)?.count, 64)
+            } else {
+                XCTAssertTrue(app.buttons["Decline"].waitForNonExistence(timeout: 8))
+            }
+        }
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.textViews["Command"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.textViews["Command"].value as? String, "pacman -Syu")
+        app.buttons["Decline"].tap()
+        XCTAssertTrue(app.buttons["Decline"].waitForNonExistence(timeout: 4))
+
+        // A command longer than the screen has to be read to its end first.
+        app.terminate()
+        app.launchArguments += ["-demoEnv", "(\"TZ=UTC\",\"LD_PRELOAD=/tmp/x.so\")"]
+        app.launch()
+        let flagged = app.textViews["Environment, can load other code"]
+        XCTAssertTrue(flagged.waitForExistence(timeout: 5))
+        XCTAssertEqual(flagged.value as? String, "LD_PRELOAD=/tmp/x.so")
+        app.terminate()
+        app.launchArguments += ["-demoScript", String(repeating: "echo one more line && ", count: 60) + "true"]
+        app.launch()
+        let run = row("Run with")
+        XCTAssertTrue(run.waitForExistence(timeout: 5))
+        pause(1)
+        XCTAssertFalse(run.isEnabled)
+        for _ in 0..<8 where !run.isEnabled {
+            app.swipeUp()
+            pause(0.5)
+        }
+        XCTAssertTrue(run.isEnabled)
+    }
+
+    private static func biometrics(_ name: String, state: UInt64? = nil) {
+        if let state {
+            var token: Int32 = 0
+            notify_register_check(name, &token)
+            notify_set_state(token, state)
+            notify_cancel(token)
+        }
+        notify_post(name)
     }
 
     // Accessibility still exposes the label when SwiftUI paints it white on white.

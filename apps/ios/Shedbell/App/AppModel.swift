@@ -295,7 +295,7 @@ final class AppModel: ObservableObject {
     }
 
     private func connectEarly(_ route: SessionRoute) {
-        guard let shed = route.shed, !ApprovalView.shows(route.id) else { return }
+        guard let shed = route.shed, !ApprovalView.shows(route.id), !SudoView.shows(route.id) else { return }
         dropOpening()
         let session = SessionController(route: route, shed: shed)
         session.startEarly()
