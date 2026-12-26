@@ -584,8 +584,9 @@ verifies the matching grant with 1Password before attempting a fill.
 ## MCP tools
 
 - `request_human({reason, app?, title?, ask?, login?, expires_minutes?, wait_seconds?})` → creates a request, waits up to `wait_seconds`
-  (default 300, max 600), returns `{id, status, note, answer}`. While still `pending`, the text tells the agent to
-  call `wait_for_human`.
+  (default 300, max 600), returns `{id, status, note, answer}`. While still `pending`, the text gives the agent a
+  `shedbell wait ID` command to run in the background, so it can work on or end its turn, and names `wait_for_human`
+  for agents without background commands.
 - Guidance in the tool descriptions and results (lessons from the 2026-10-15 Claude Code test):
   - Set `ask` only when the flow will visibly show a code the agent must type back, and phrase it with what to do
     if none appears ("… leave empty if no code appears"). Flows that finish via redirect or localhost callback
@@ -594,7 +595,7 @@ verifies the matching grant with 1Password before attempting a fill.
     that it looks right and that the blocked process is still waiting; after any outcome it verifies the result
     itself (e.g. the CLI's auth status). Resolved without an answer to an `ask` → "probably finished without a code".
   - CLIs that store credentials in the macOS keychain must run in the GUI session, not over SSH.
-- `wait_for_human({id, wait_seconds?})` → waits again, same result shape.
+- `wait_for_human({id, wait_seconds?})` → waits again and blocks the agent, same result shape.
 - `cancel_human_request({id})` → withdraws it, or says that the human was faster.
 - `list_human_requests({})` → what is still open on this machine, also from earlier sessions. `request_human` lists
   this session's older open requests in its result, so the agent cleans up after itself.

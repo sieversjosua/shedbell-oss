@@ -41,7 +41,8 @@ stdio MCP server with the same helper and the single argument `mcp`. The availab
 `request_human`, `wait_for_human`, `cancel_human_request` and `list_human_requests`.
 
 A request stays on the iPhone until you answer it or the agent withdraws it (`shedbell cancel ID`, see
-`shedbell list`). It ends by itself 12 hours after the agent last waited for it, or after `--expires MINUTES`.
+`shedbell list`). `shedbell wait ID` waits on it again, for example as an agent's background
+command. A request ends by itself 12 hours after the agent last waited for it, or after `--expires MINUTES`.
 
 ## Approve a browser login with 1Password
 
