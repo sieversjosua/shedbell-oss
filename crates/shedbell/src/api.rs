@@ -407,23 +407,14 @@ async fn changes(State(app): Shared, Query(q): Query<ChangesQuery>) -> Json<serd
     Json(serde_json::json!({ "version": version }))
 }
 
-/// The phone's list: like the local one (agent requests only), but the pending requests in it
-/// count as seen.
+/// The phone's list: like the local one (agent requests only), plus the long poll. Listing a request
+/// doesn't mark it seen: Mac apps poll this around the clock with nobody looking.
 async fn phone_list(State(app): Shared, Query(q): Query<ListQuery>) -> impl IntoResponse {
     let revision = app.store.revision_after(q.since).await;
-    let now = now_ms();
-    let requests = app.store.list(q.all == Some(1));
-    let requests = requests
-        .into_iter()
-        .filter(|r| r.kind == Kind::Agent)
-        .map(|r| match r.status {
-            Status::Pending => app.store.update(&r.id, |r| store::mark_seen(r, now)).unwrap_or(r),
-            _ => r,
-        })
-        .collect::<Vec<_>>();
-    ([("x-shedbell-revision", revision.to_string())], Json(requests))
+    ([("x-shedbell-revision", revision.to_string())], list(State(app), Query(q)).await)
 }
 
+/// The apps fetch a single request only once the human opened it, so this marks it seen.
 async fn fetch(State(app): Shared, Path(id): Path<String>) -> ApiResult<Request> {
     app.store.update(&id, |r| store::mark_seen(r, now_ms())).map(Json).ok_or(not_found())
 }
@@ -733,20 +724,52 @@ mod lan_tests {
         reqwest::Client::builder().tls_backend_preconfigured(config).build().unwrap()
     }
 
+    fn test_app(store: Store, lan: Arc<Lan>, home: &std::path::Path) -> Arc<App> {
+        Arc::new(App {
+            store,
+            sessions: Sessions::new(crate::window::WindowWatcher::idle()),
+            push: Push::load_from(home),
+            awake: crate::power::StayAwake::default(),
+            tailscale: Tailscale::new(),
+            lan,
+            phone: Mutex::default(),
+        })
+    }
+
+    /// The Mac app polls every machine's list around the clock.
+    #[tokio::test]
+    async fn an_open_inbox_neither_sees_requests_nor_fills_the_journal() {
+        let home = std::env::temp_dir().join(format!("shedbell-inbox-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&home).unwrap();
+        let journal = home.join("requests.jsonl");
+        let lines = || std::fs::read_to_string(&journal).unwrap().lines().count();
+        let app = test_app(Store::with_history(journal.clone()), Arc::new(Lan::load(home.join("lan"), 0)), &home);
+        let input = serde_json::from_value::<CreateRequest>(serde_json::json!({"reason": "GitHub sign-in"})).unwrap();
+        let id = app.store.create(input, Kind::Agent).id;
+        assert_eq!(lines(), 1, "its creation");
+
+        // Ten fetches, a minute apart: `seen_at`, if set, is moved back instead of waiting.
+        for _ in 0..10 {
+            let _ = phone_list(State(app.clone()), Query(ListQuery { all: Some(1), since: None })).await;
+            app.store.update(&id, |r| {
+                r.seen_at = r.seen_at.map(|t| t - 60_000);
+                store::Change::Quiet
+            });
+        }
+        assert_eq!((lines(), app.store.get(&id).unwrap().seen_at), (1, None));
+
+        let Json(opened) = fetch(State(app.clone()), Path(id)).await.unwrap();
+        assert!(opened.seen_at.is_some());
+        assert_eq!(lines(), 2, "opening it is journaled");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[tokio::test]
     async fn enroll_with_a_pairing_code_then_use_the_token() {
         let home = std::env::temp_dir().join(format!("shedbell-lan-api-{}-{}", std::process::id(), now_ms()));
         let lan = Arc::new(Lan::load(home.join("lan"), 0));
         lan.set_listening(true, None);
-        let app = Arc::new(App {
-            store: Store::default(),
-            sessions: Sessions::new(crate::window::WindowWatcher::idle()),
-            push: Push::load_from(&home),
-            awake: crate::power::StayAwake::default(),
-            tailscale: Tailscale::new(),
-            lan: lan.clone(),
-            phone: Mutex::default(),
-        });
+        let app = test_app(Store::default(), lan.clone(), &home);
         let pending = app
             .store
             .create(serde_json::from_value::<CreateRequest>(serde_json::json!({"reason": "GitHub sign-in"})).unwrap(), Kind::Agent);
@@ -806,7 +829,9 @@ mod lan_tests {
         let requests: Vec<Request> = listed.json().await.unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].id, pending.id);
-        assert!(requests[0].seen_at.is_some(), "the phone's list marks pending requests seen");
+        assert_eq!(requests[0].seen_at, None, "an inbox polling the list is nobody looking at it");
+        let opened = client.get(format!("{base}/v1/requests/{}", pending.id)).bearer_auth(&token).send().await.unwrap();
+        assert!(opened.json::<Request>().await.unwrap().seen_at.is_some(), "opening the request marks it seen");
         let info: serde_json::Value =
             client.get(format!("{base}/v1/lan")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
         assert_eq!(info["sid"], identity.sid.as_str());
