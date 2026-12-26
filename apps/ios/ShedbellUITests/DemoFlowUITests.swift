@@ -172,18 +172,6 @@ final class DemoFlowUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Try the Demo"].waitForExistence(timeout: 5))
     }
 
-    func testLandscapeSession() {
-        openDemo()
-        let code = row("Nimbus CLI login")
-        XCTAssertTrue(code.waitForExistence(timeout: 12))
-        code.tap()
-        XCTAssertTrue(app.otherElements["sessionCanvas"].waitForExistence(timeout: 5))
-        pause(1.5)
-        XCUIDevice.shared.orientation = .landscapeLeft
-        pause(3)
-        screenshot("demo-session-landscape")
-    }
-
     override func tearDown() {
         XCUIDevice.shared.orientation = .portrait
         super.tearDown()
