@@ -23,9 +23,10 @@
   // Each loop (the hero, and the code story further down) exists in four variants (desktop
   // 2400×1000 and portrait 1080×1350, light and dark, so the video's background equals the page's)
   // as H.264 and VP9. Sources are chosen here rather than with <source media>, so the browser
-  // fetches exactly one file; without script the poster stands in. With reduced motion nothing
+  // fetches exactly one file; without script the picture stands in. With reduced motion nothing
   // plays and the poster shows the key moment. The hero starts at once; a loop further down loads
   // when it comes near the viewport and plays only while it's visible.
+  // index.html shows the same posters before this runs: keep names, breakpoint and version the same there.
   // Bumped with every re-render so caches don't serve the previous loop.
   var version = '?v=4';
   var mobile = matchMedia('(max-width: 700px)');
