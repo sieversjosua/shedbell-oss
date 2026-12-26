@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -175,24 +176,9 @@ impl Push {
         let mut gone = Vec::new();
         let mut sent = false;
         let mut failure = None;
-        for device in devices {
-            let delivery = match &self.mode {
-                Mode::Off => return Err("pushes are turned off on this machine".into()),
-                Mode::Relay { url } => match &device.push_handle {
-                    Some(handle) => self.via_relay(url, handle, message).await,
-                    None => {
-                        println!("[push] {} has no push handle (update the app); skipped", device.name);
-                        Delivery::Failed(format!("{} needs an app update to get notifications", device.name))
-                    }
-                },
-                Mode::Direct { .. } => match &device.apns_token {
-                    Some(token) => self.direct(token, device.environment, message).await,
-                    None => {
-                        println!("[push] {} has no APNs token for direct mode; skipped", device.name);
-                        Delivery::Failed(format!("{} has no APNs token for direct mode", device.name))
-                    }
-                },
-            };
+        // All at once: no phone waits for another one's round trip, or its timeout.
+        let deliveries = join_all(devices.iter().map(|device| self.deliver(device, message))).await;
+        for (device, delivery) in devices.into_iter().zip(deliveries) {
             match delivery {
                 Delivery::Sent => sent = true,
                 Delivery::Gone => {
@@ -213,6 +199,26 @@ impl Push {
             self.save(&devices);
         }
         if sent { Ok(()) } else { Err(failure.unwrap_or_else(|| "the push did not go out".into())) }
+    }
+
+    async fn deliver(&self, device: &Device, message: Message<'_>) -> Delivery {
+        match &self.mode {
+            Mode::Off => Delivery::Failed("pushes are turned off on this machine".into()),
+            Mode::Relay { url } => match &device.push_handle {
+                Some(handle) => self.via_relay(url, handle, message).await,
+                None => {
+                    println!("[push] {} has no push handle (update the app); skipped", device.name);
+                    Delivery::Failed(format!("{} needs an app update to get notifications", device.name))
+                }
+            },
+            Mode::Direct { .. } => match &device.apns_token {
+                Some(token) => self.direct(token, device.environment, message).await,
+                None => {
+                    println!("[push] {} has no APNs token for direct mode; skipped", device.name);
+                    Delivery::Failed(format!("{} has no APNs token for direct mode", device.name))
+                }
+            },
+        }
     }
 
     async fn via_relay(&self, relay: &str, handle: &str, message: Message<'_>) -> Delivery {
@@ -549,11 +555,45 @@ mod tests {
 
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 2, "devices without a handle are skipped in relay mode");
-        assert_eq!(seen[0], json!({"push_handle": "good-handle", "request_id": "r_abc123"}));
+        assert!(seen.contains(&json!({"push_handle": "good-handle", "request_id": "r_abc123"})));
         let names: Vec<String> = push.lock().iter().map(|d| d.name.clone()).collect();
         assert_eq!(names, ["Kept", "Old app"]);
         let saved = std::fs::read_to_string(dir.join("devices.json")).unwrap();
         assert!(!saved.contains("gone-handle"));
+    }
+
+    #[tokio::test]
+    async fn all_phones_are_pushed_at_once() {
+        // The relay answers nobody until every phone's push has arrived and another phone has
+        // registered. One push after another, the first would only time out and its phone stay.
+        let everyone = Arc::new(tokio::sync::Barrier::new(4));
+        let relay = everyone.clone();
+        let app = axum::Router::new().route("/v1/push", post(move || async move {
+            relay.wait().await; // all arrived
+            relay.wait().await; // the new phone is registered
+            HttpStatus::GONE
+        }));
+        let addr = serve(app).await;
+        let dir = temp_dir("at-once");
+        std::fs::write(dir.join("push.json"), format!(r#"{{"relay": "http://{addr}"}}"#)).unwrap();
+        let push = Arc::new(Push::load_from(&dir));
+        for name in ["First", "Second", "Third"] {
+            push.register(device(name, Some(name), None));
+        }
+        let registering = push.clone();
+        tokio::spawn(async move {
+            everyone.wait().await;
+            registering.register(device("New", Some("New"), None));
+            everyone.wait().await;
+        });
+
+        let outcome = push.notify(&request("r_1")).await;
+
+        assert_eq!(outcome, Err("Third is no longer registered for notifications".into()), "the last phone's failure");
+        let names = |devices: &[Device]| devices.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&push.lock()), ["New"], "each phone got its answer, and the new one is kept");
+        let saved = std::fs::read_to_string(dir.join("devices.json")).unwrap();
+        assert_eq!(names(&serde_json::from_str::<Vec<Device>>(&saved).unwrap()), ["New"]);
     }
 
     #[tokio::test]
@@ -641,8 +681,7 @@ mod tests {
         assert_eq!(token, &live_token);
         assert_eq!((&headers["apns-push-type"], &headers["apns-priority"]), (&"background".parse().unwrap(), &"5".parse().unwrap()));
         assert_eq!(body, &json!({"aps": {"content-available": 1}, "closed_request_ids": ["r_e2e1", "r_e2e0"]}));
-        let (token, headers, body) = &seen[0];
-        assert_eq!(token, &live_token);
+        let (_, headers, body) = seen[..2].iter().find(|(token, ..)| token == &live_token).expect("the live phone's alert");
         assert_eq!(headers["apns-topic"], "com.shedbell.app");
         assert_eq!(headers["apns-push-type"], "alert");
         assert_eq!(headers["apns-priority"], "10");

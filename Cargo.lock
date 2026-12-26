@@ -2663,6 +2663,7 @@ dependencies = [
  "ciborium",
  "core-foundation",
  "core-graphics",
+ "futures-util",
  "getrandom 0.3.4",
  "jsonwebtoken",
  "libc",
