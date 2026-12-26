@@ -17,6 +17,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Mac runners are scarce: pull requests waited up to 48 minutes for one. So a pull request starts the
+  # Mac jobs only if it touches what they build. Every commit on main runs all of them.
+  changes:
+    name: What changed
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      mac: ${{ steps.paths.outputs.mac }}
+      ios: ${{ steps.paths.outputs.ios }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # the merge commit and its first parent, the base branch
+      - id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then git diff --name-only --no-renames HEAD^1 HEAD > files.txt; cat files.txt; fi
+          touches() { [ "$EVENT" != pull_request ] || grep -qE "$1" files.txt && echo true || echo false; }
+          # The Mac app compiles some of the iPhone app's sources. The iPhone app needs only the receive core.
+          shared='^Cargo\.(toml|lock)$|^\.github/workflows/|^crates/shedbell-rx/'
+          echo "mac=$(touches "$shared|^crates/|^apps/mac/|^apps/ios/Shedbell/|^scripts/swiftpm/")" >> "$GITHUB_OUTPUT"
+          echo "ios=$(touches "$shared|^apps/ios/")" >> "$GITHUB_OUTPUT"
+
   linux:
     name: Linux host
     runs-on: ubuntu-26.04
@@ -24,14 +48,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install --yes libva-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked --workspace
 
   mac:
     name: Mac host and app
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
     runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: command -v xcodegen || brew install xcodegen
       # The skipped test expects frames from the video encoder within half a second, and this virtual
       # Mac delivered none. It still runs on a real one.
@@ -46,12 +74,18 @@ jobs:
 
   ios:
     name: iPhone app
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
     runs-on: xcode-27
-    timeout-minutes: 45
+    # A green run takes at most 20 minutes. Sometimes the runner image hangs (actions/runner-images#15553).
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: command -v xcodegen || brew install xcodegen
+      # TakeBackTests needs notification permission, which this simulator never has. It waited up to
+      # 5 minutes for the notification service, only to be skipped.
       # After a failed test Xcode would spend 10 minutes or more on simulator diagnostics nobody keeps.
       - name: Unit tests
         working-directory: apps/ios
@@ -60,7 +94,8 @@ jobs:
           device=$(xcrun simctl list devices available --json |
             jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
           xcodebuild -project Shedbell.xcodeproj -scheme Shedbell -destination "id=$device" \
-            -derivedDataPath build -only-testing:ShedbellTests -collect-test-diagnostics never test
+            -derivedDataPath build -only-testing:ShedbellTests -skip-testing:ShedbellTests/TakeBackTests \
+            -collect-test-diagnostics never test
 
   relay:
     name: Push relay

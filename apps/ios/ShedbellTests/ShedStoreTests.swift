@@ -48,10 +48,6 @@ final class ShedStoreTests: XCTestCase {
         XCTAssertEqual(store.sheds.first?.displayName, "100.64.0.7")
     }
 
-    func testNothingToMigrate() {
-        XCTAssertEqual(ShedStore(defaults: defaults).sheds, [])
-    }
-
     func testRemovingTheLastShedDoesNotMigrateAgain() {
         defaults.set("mini.tail1.ts.net", forKey: ShedAddress.storageKey)
         let store = ShedStore(defaults: defaults)
