@@ -128,9 +128,10 @@ final class PlayoutBuffer: @unchecked Sendable {
     }
 
     /// The longest delay the queue can hold: with more, frames would be dropped before they are due
-    /// and the picture would stand still. A full queue's oldest frame is always due.
+    /// and the picture would stand still. A full queue's oldest frame is always due. Only a nearly
+    /// full queue has a limit; a few frames close together say little about how fast it fills.
     private var roomInQueue: Double {
-        guard let first = queue.first, let last = queue.last, queue.count > 1 else { return .infinity }
+        guard queue.count >= maxQueued - 2, let first = queue.first, let last = queue.last else { return .infinity }
         let interval = (last.rtpMs - first.rtpMs) / Double(queue.count - 1)
         let late = queue.map { $0.decodedMs - $0.rtpMs - base }.min() ?? 0
         return late + interval * Double(maxQueued - 1)
