@@ -41,6 +41,7 @@ const BROWSER_MIN_WIDTH: f64 = 500.0;
 const SHAPE_FIT: f64 = 0.94;
 /// How long a browser gets to take on the new size before capture starts.
 const SHAPE_SETTLE: Duration = Duration::from_millis(400);
+const REDRAW: Duration = Duration::from_secs(4);
 /// Words in the window classes of browsers, which hide their tabs and toolbar when told they are
 /// fullscreen: `google-chrome`, `chromium`, `org.mozilla.firefox`, `brave-browser`, `microsoft-edge`, `zen`.
 const BROWSERS: [&str; 8] = ["chrome", "chromium", "firefox", "brave", "vivaldi", "edge", "librewolf", "zen"];
@@ -775,6 +776,9 @@ fn shape(c: &Client, monitors: Option<&[Monitor]>) -> Result<(), String> {
         let now = clients()?.into_iter().find(|n| n.address == c.address).ok_or("window is gone")?;
         if fits(&now) {
             println!("[window] shaped to {width}x{height} for the viewer");
+            if browser {
+                wait_for_redraw(&now, width, height);
+            }
             return Ok(());
         }
         if started.elapsed() >= SHAPE_SETTLE {
@@ -790,6 +794,30 @@ fn shape(c: &Client, monitors: Option<&[Monitor]>) -> Result<(), String> {
             return Ok(());
         }
     }
+}
+
+/// Hyprland stretches what a window last showed until the app has drawn the new size, and a busy browser can
+/// take seconds. The viewer waits for the real picture that long instead of seeing a squeezed one.
+fn wait_for_redraw(c: &Client, width: f64, height: f64) {
+    use crate::atspi::OwnSize;
+    let started = Instant::now();
+    let mut answered: Option<Instant> = None;
+    loop {
+        match crate::atspi::own_size(c.pid, &c.title) {
+            OwnSize::Unknown => return,
+            OwnSize::Is(w, h) if (f64::from(w) - width).abs() <= 1.0 && (f64::from(h) - height).abs() <= 1.0 => break,
+            // It counts its size differently, or keeps its own.
+            OwnSize::Is(..) if answered.get_or_insert_with(Instant::now).elapsed() >= SHAPE_SETTLE => return,
+            OwnSize::Is(..) => {}
+            OwnSize::Busy => answered = None,
+        }
+        if started.elapsed() >= REDRAW {
+            println!("[window] the browser is busy and hasn't drawn the new size yet");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("[window] drawn after {} ms", started.elapsed().as_millis());
 }
 
 /// Puts the shaped window back as it was, if one is shaped, and removes the stage.
