@@ -370,6 +370,23 @@ mod tests {
     }
 
 
+    /// The iPhone app sends Done again when it didn't hear back.
+    #[test]
+    fn closing_again_changes_nothing() {
+        let store = Store::default();
+        let id = store.create(input(), Kind::Agent).id;
+        let closed = store.close(&id, Status::Resolved, None, Some("123456".into())).unwrap();
+        let revision = *store.watch_changes().borrow();
+
+        for (status, answer) in [(Status::Resolved, Some("123456".into())), (Status::Resolved, None), (Status::Declined, None)] {
+            let again = store.close(&id, status, None, answer).expect("still an answer, not a 404");
+            assert_eq!(again.status, Status::Resolved);
+            assert_eq!(again.answer.as_deref(), Some("123456"));
+            assert_eq!(again.updated_at, closed.updated_at);
+        }
+        assert_eq!(*store.watch_changes().borrow(), revision, "no inbox wakes up for it");
+    }
+
     #[test]
     fn creating_and_closing_bump_the_inbox_version() {
         let store = Store::default();

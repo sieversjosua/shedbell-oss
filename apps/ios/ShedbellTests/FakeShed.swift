@@ -11,6 +11,9 @@ final class FakeShed: ShedService, @unchecked Sendable {
     private var failure: ShedError?
     private var delay: Duration
     private var _resolved: [String] = []
+    private var _declined: [String] = []
+    private var _finishAttempts = 0
+    private var _finishFailures: [ShedError] = []
     private var _remoteStarts = 0
     private var _lookups = 0
     private var _stream: [StreamEvent]?
@@ -34,11 +37,19 @@ final class FakeShed: ShedService, @unchecked Sendable {
     }
 
     var resolved: [String] { lock.withLock { _resolved } }
+    var declined: [String] { lock.withLock { _declined } }
+    /// How often Done / Can't fix was sent, failures included.
+    var finishAttempts: Int { lock.withLock { _finishAttempts } }
     var lookups: Int { lock.withLock { _lookups } }
     var remoteStarts: Int { lock.withLock { _remoteStarts } }
 
     func fail(with error: ShedError?) {
         lock.withLock { failure = error }
+    }
+
+    /// The next Done / Can't fix fail like this, one error each; after that they get through.
+    func failFinishes(with errors: ShedError...) {
+        lock.withLock { _finishFailures = errors }
     }
 
     /// Session connections open and then deliver `events`.
@@ -99,11 +110,24 @@ final class FakeShed: ShedService, @unchecked Sendable {
     }
 
     func resolve(requestID: String, note: String?, answer: String?) async throws {
-        _ = try await self.answer()
+        try await attemptFinish()
         lock.withLock { _resolved.append(requestID) }
     }
 
-    func decline(requestID: String, note: String?) async throws {}
+    func decline(requestID: String, note: String?) async throws {
+        try await attemptFinish()
+        lock.withLock { _declined.append(requestID) }
+    }
+
+    private func attemptFinish() async throws {
+        let failure = lock.withLock {
+            _finishAttempts += 1
+            return _finishFailures.isEmpty ? nil : _finishFailures.removeFirst()
+        }
+        if let failure { throw failure }
+        _ = try await answer()
+    }
+
     func clipboard(requestID: String) async throws -> String? {
         let (copied, failure) = lock.withLock { (_copied, self.failure) }
         if let failure { throw failure }
