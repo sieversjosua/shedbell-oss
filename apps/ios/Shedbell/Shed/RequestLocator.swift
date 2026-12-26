@@ -11,7 +11,7 @@ enum RequestLocator {
         case missing(unanswered: [any ShedService], errors: [ShedError])
     }
 
-    private enum Answer: Sendable {
+    enum Answer: Sendable {
         case found(HelpRequest)
         case unknown
         case failed(ShedError)
@@ -42,7 +42,7 @@ enum RequestLocator {
         }
     }
 
-    private static func ask(_ shed: any ShedService, for requestID: String, timeout: Duration) async -> Answer {
+    static func ask(_ shed: any ShedService, for requestID: String, timeout: Duration) async -> Answer {
         await withTaskGroup(of: Answer.self) { race in
             race.addTask {
                 do {

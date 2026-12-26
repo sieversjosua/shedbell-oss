@@ -111,6 +111,7 @@ struct SessionView: View {
         .statusBarHidden(barsFloat)
         .persistentSystemOverlays(.hidden)
         .animation(.easeInOut(duration: 0.2), value: session.phase)
+        .animation(.easeInOut(duration: 0.2), value: session.unreachable)
         .animation(.easeInOut(duration: 0.2), value: isZoomed)
         .animation(.spring(duration: 0.3), value: showsDeadEnd)
         .animation(.spring(duration: 0.3), value: session.passkeys.isShown)
@@ -276,7 +277,8 @@ struct SessionView: View {
                     // Connected but without a picture isn't live to the human yet.
                     ConnectionBadge(
                         phase: session.phase == .live && !session.hasVideo ? .connecting : session.phase,
-                        isStale: session.isStale)
+                        isStale: session.isStale,
+                        isUnreachable: session.unreachable != nil)
                 }
             }
             .modifier(TitlePill())
@@ -619,6 +621,15 @@ struct SessionView: View {
     @ViewBuilder
     private var statusOverlay: some View {
         switch session.phase {
+        case .connecting where session.unreachable != nil:
+            StatusCard(symbol: "wifi.exclamationmark", message: session.unreachable ?? "") {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small).tint(.black)
+                    Text("Still trying. The session opens by itself.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.muted)
+                }
+            }
         case .connecting where !session.hasVideo, .live where !session.hasVideo:
             VStack(spacing: 14) {
                 ProgressView().tint(.black)
@@ -842,10 +853,12 @@ private struct ConnectionBadge: View {
     let phase: SessionController.Phase
     /// The picture is old: say so instead of "Live".
     let isStale: Bool
+    /// Connecting, but the shed doesn't answer.
+    let isUnreachable: Bool
 
     var body: some View {
         HStack(spacing: 6) {
-            if phase == .connecting || isStale {
+            if (phase == .connecting || isStale) && !isUnreachable {
                 dot.phaseAnimator([1.0, 0.35]) { dot, opacity in
                     dot.opacity(opacity)
                 } animation: { _ in .easeInOut(duration: 0.8) }
@@ -870,7 +883,7 @@ private struct ConnectionBadge: View {
         switch phase {
         case .live where isStale: Theme.waiting
         case .live: Theme.done
-        case .connecting: Theme.waiting
+        case .connecting: isUnreachable ? Theme.decline : Theme.waiting
         case .disconnected: Theme.decline
         case .shedNeedsAttention: Theme.waiting
         case .ended, .closed: Theme.muted
@@ -881,6 +894,7 @@ private struct ConnectionBadge: View {
         switch phase {
         case .live where isStale: "No signal"
         case .live: "Live"
+        case .connecting where isUnreachable: "Offline"
         case .connecting: isStale ? "Reconnecting" : "Connecting"
         case .disconnected: "Offline"
         case .shedNeedsAttention: "Needs a Hand"
