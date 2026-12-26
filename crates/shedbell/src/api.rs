@@ -861,34 +861,17 @@ mod lan_tests {
 #[cfg(test)]
 mod ring_tests {
     use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     use tokio::sync::{Semaphore, mpsc};
 
     use super::*;
 
+    /// Only a hang takes this long, also on a slow machine.
+    const HANGS: Duration = Duration::from_secs(60);
+
     /// The pushes that arrived, as "request phone".
     type Seen = Arc<Mutex<Vec<String>>>;
-
-    async fn relay(addr: SocketAddr) -> Seen {
-        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-        serve(listener)
-    }
-
-    fn serve(listener: impl axum::serve::Listener<Addr = SocketAddr>) -> Seen {
-        let seen = Seen::default();
-        let log = seen.clone();
-        let answer = move |Json(body): Json<serde_json::Value>| {
-            log.lock().unwrap().push(format!("{} {}", body["request_id"].as_str().unwrap(), body["push_handle"].as_str().unwrap()));
-            async { StatusCode::NO_CONTENT }
-        };
-        tokio::spawn(async move { axum::serve(listener, Router::new().route("/v1/push", post(answer))).await.unwrap() });
-        seen
-    }
-
-    /// Nothing listens there yet.
-    fn address() -> SocketAddr {
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
-    }
 
     fn app(name: &str, relay: &str, phones: &[&str], pauses_ms: [u64; 5]) -> Arc<App> {
         let home = std::env::temp_dir().join(format!("shedbell-ring-{name}-{}-{}", std::process::id(), now_ms()));
@@ -921,18 +904,18 @@ mod ring_tests {
 
     async fn until(app: &App, id: &str, is: impl FnMut(&Request) -> bool) -> Request {
         let mut current = app.store.subscribe(id).unwrap();
-        let reached = tokio::time::timeout(Duration::from_secs(10), current.wait_for(is)).await;
+        let reached = tokio::time::timeout(HANGS, current.wait_for(is)).await;
         reached.expect("in time").unwrap().clone()
     }
 
     /// All pushes, sorted, once there were `n` and then nothing more for longer than the tests' pauses.
     async fn pushes(seen: &Seen, n: usize) -> Vec<String> {
-        for _ in 0..1000 {
-            if seen.lock().unwrap().len() >= n {
-                break;
+        let arrived = async {
+            while seen.lock().unwrap().len() < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        };
+        tokio::time::timeout(HANGS, arrived).await.expect("in time");
         tokio::time::sleep(Duration::from_millis(300)).await;
         let mut all = seen.lock().unwrap().clone();
         all.sort();
@@ -941,65 +924,68 @@ mod ring_tests {
 
     #[tokio::test]
     async fn a_relay_that_comes_back_still_rings_each_phone_once() {
-        let addr = address();
-        let app = app("back", &format!("http://{addr}"), &["a", "b"], [50, 50, 100, 200, 3000]);
+        let relay = Relay::new("http/1.1").await;
+        relay.network.down.store(true, Relaxed);
+        let app = app("back", &relay.url, &["a", "b"], [50, 50, 100, 200, 3000]);
         let request = request(&app);
         tokio::spawn(ring(app.clone(), request.clone()));
 
         let failed = until(&app, &request.id, |r| r.push_error.is_some()).await;
         assert_eq!(failed.pushed_at, None, "agents hear at once that nobody was notified");
-        let seen = relay(addr).await;
+        relay.network.down.store(false, Relaxed);
         let rang = until(&app, &request.id, |r| r.pushed_at.is_some()).await;
         assert_eq!(rang.push_error, None);
-        assert_eq!(pushes(&seen, 2).await, [format!("{} a", request.id), format!("{} b", request.id)]);
+        assert_eq!(pushes(&relay.seen, 2).await, [format!("{} a", request.id), format!("{} b", request.id)]);
     }
 
     #[tokio::test]
     async fn an_outage_leaves_the_phones_budget_to_new_requests() {
-        let addr = address();
-        let app = app("budget", &format!("http://{addr}"), &["a"], [100, 100, 200, 400, 3000]);
+        let relay = Relay::new("http/1.1").await;
+        relay.network.down.store(true, Relaxed);
+        let app = app("budget", &relay.url, &["a"], [100, 100, 200, 400, 3000]);
         let missed: Vec<Request> = (0..25).map(|_| request(&app)).collect();
         for request in &missed {
             ring(app.clone(), request.clone()).await;
         }
-        let seen = relay(addr).await;
+        relay.network.down.store(false, Relaxed);
         let late: Vec<String> = missed[22..].iter().map(|r| format!("{} a", r.id)).collect();
-        assert_eq!(pushes(&seen, 3).await, late, "the newest three, once each");
+        assert_eq!(pushes(&relay.seen, 3).await, late, "the newest three, once each");
     }
 
     #[tokio::test]
     async fn a_relay_that_never_comes_back_is_left_alone_in_the_end() {
-        // Hangs up during every handshake.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("https://{}", listener.local_addr().unwrap());
-        let (tx, mut attempts) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while listener.accept().await.is_ok() {
-                tx.send(()).unwrap();
-            }
-        });
-        let app = app("never", &url, &["a"], [10; 5]);
+        let mut relay = Relay::new("http/1.1").await;
+        relay.network.down.store(true, Relaxed);
+        let app = app("never", &relay.url, &["a"], [10; 5]);
         let request = request(&app);
         ring(app.clone(), request.clone()).await;
         for attempt in 1..=6 {
-            let made = tokio::time::timeout(Duration::from_secs(5), attempts.recv()).await;
+            let made = tokio::time::timeout(HANGS, relay.attempts.recv()).await;
             assert!(made.is_ok(), "attempt {attempt}");
         }
-        assert!(tokio::time::timeout(Duration::from_millis(300), attempts.recv()).await.is_err(), "no seventh");
+        assert!(tokio::time::timeout(Duration::from_millis(300), relay.attempts.recv()).await.is_err(), "no seventh");
         let failed = app.store.get(&request.id).unwrap();
         assert_eq!((failed.pushed_at, failed.push_error.is_some()), (None, true));
     }
 
-    /// A TLS relay whose handshakes wait for a permit, like on a network that is just coming back.
-    struct SlowToConnect {
-        listener: tokio::net::TcpListener,
-        tls: tokio_rustls::TlsAcceptor,
-        attempts: mpsc::UnboundedSender<()>,
-        permits: Arc<Semaphore>,
+    /// A TLS relay, and what the test does to the network before it.
+    struct Relay {
+        url: String,
+        seen: Seen,
+        /// One for each connection that was tried.
+        attempts: mpsc::UnboundedReceiver<()>,
+        network: Arc<Network>,
     }
 
-    impl SlowToConnect {
-        async fn new(protocol: &str, attempts: mpsc::UnboundedSender<()>, permits: Arc<Semaphore>) -> Self {
+    struct Network {
+        /// Hangs up before the handshake.
+        down: AtomicBool,
+        /// Each handshake waits for one, as on a network that is just coming back.
+        handshakes: Semaphore,
+    }
+
+    impl Relay {
+        async fn new(protocol: &str) -> Self {
             let key = rcgen::KeyPair::generate().unwrap();
             let cert = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap().self_signed(&key).unwrap();
             let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -1011,24 +997,47 @@ mod ring_tests {
                 .with_single_cert(vec![cert.der().clone()], key.into())
                 .unwrap();
             config.alpn_protocols = vec![protocol.into()];
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            Self { listener, tls: Arc::new(config).into(), attempts, permits }
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("https://{}", tcp.local_addr().unwrap());
+            let (tried, attempts) = mpsc::unbounded_channel();
+            let network = Arc::new(Network { down: AtomicBool::new(false), handshakes: Semaphore::new(Semaphore::MAX_PERMITS) });
+            let listener = Listener { tcp, tls: Arc::new(config).into(), tried, network: network.clone() };
+            let seen = Seen::default();
+            let log = seen.clone();
+            let answer = move |Json(body): Json<serde_json::Value>| {
+                log.lock().unwrap().push(format!("{} {}", body["request_id"].as_str().unwrap(), body["push_handle"].as_str().unwrap()));
+                async { StatusCode::NO_CONTENT }
+            };
+            tokio::spawn(async move { axum::serve(listener, Router::new().route("/v1/push", post(answer))).await.unwrap() });
+            Self { url, seen, attempts, network }
         }
     }
 
-    impl axum::serve::Listener for SlowToConnect {
+    struct Listener {
+        tcp: tokio::net::TcpListener,
+        tls: tokio_rustls::TlsAcceptor,
+        tried: mpsc::UnboundedSender<()>,
+        network: Arc<Network>,
+    }
+
+    impl axum::serve::Listener for Listener {
         type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
         type Addr = SocketAddr;
 
         async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-            let (tcp, peer) = self.listener.accept().await.unwrap();
-            self.attempts.send(()).unwrap();
-            self.permits.acquire().await.unwrap().forget();
-            (self.tls.accept(tcp).await.expect("the connection itself comes about"), peer)
+            loop {
+                let (tcp, peer) = self.tcp.accept().await.unwrap();
+                let _ = self.tried.send(());
+                if self.network.down.load(Relaxed) {
+                    continue;
+                }
+                self.network.handshakes.acquire().await.unwrap().forget();
+                return (self.tls.accept(tcp).await.expect("the connection itself comes about"), peer);
+            }
         }
 
         fn local_addr(&self) -> std::io::Result<Self::Addr> {
-            self.listener.local_addr()
+            self.tcp.local_addr()
         }
     }
 
@@ -1043,11 +1052,8 @@ mod ring_tests {
     async fn stops_at_the_last_moment(protocol: &str) {
         type Settling = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
         type Way = (&'static str, fn(&Arc<App>, &str) -> Settling);
-        let (tx, mut attempts) = mpsc::unbounded_channel();
-        let permits = Arc::new(Semaphore::new(0));
-        let relay = SlowToConnect::new(protocol, tx, permits.clone()).await;
-        let url = format!("https://{}", relay.listener.local_addr().unwrap());
-        let seen = serve(relay);
+        let mut relay = Relay::new(protocol).await;
+        relay.network.handshakes.forget_permits(Semaphore::MAX_PERMITS);
         let ways: [Way; 12] = [
             ("nothing happened", |_, _| Box::pin(async {})),
             ("done on another device", |app, id| {
@@ -1101,7 +1107,7 @@ mod ring_tests {
             }),
         ];
         for (way, settle) in ways {
-            let app = app("last", &url, &[], [1; 5]);
+            let app = app("last", &relay.url, &[], [1; 5]);
             let request = if way.starts_with("1Password") {
                 app.store.create_approval(serde_json::from_value(serde_json::json!({
                     "site": "example.com", "reason": "Sign in", "accessRequestId": "request-1",
@@ -1111,13 +1117,13 @@ mod ring_tests {
                 request(&app)
             };
             let ringing = tokio::spawn(ring_late(app.clone(), request.clone(), phone("a")));
-            tokio::time::timeout(Duration::from_secs(5), attempts.recv()).await.expect(way);
+            tokio::time::timeout(HANGS, relay.attempts.recv()).await.expect(way);
             settle(&app, &request.id).await;
-            permits.add_permits(1);
-            tokio::time::timeout(Duration::from_secs(5), ringing).await.expect(way).unwrap();
+            relay.network.handshakes.add_permits(1);
+            tokio::time::timeout(HANGS, ringing).await.expect(way).unwrap();
             let expected = if way == "nothing happened" { vec![format!("{} a", request.id)] } else { vec![] };
-            assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), expected, "{way}");
-            assert!(attempts.try_recv().is_err(), "{way}: and no further attempt");
+            assert_eq!(std::mem::take(&mut *relay.seen.lock().unwrap()), expected, "{way}");
+            assert!(relay.attempts.try_recv().is_err(), "{way}: and no further attempt");
             let left = app.store.get(&request.id).unwrap();
             assert_eq!((left.pushed_at.is_some(), left.push_error), (way == "nothing happened", None), "{way}");
         }

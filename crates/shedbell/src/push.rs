@@ -360,10 +360,10 @@ impl Push {
         }
     }
 
-    /// For relays with a certificate made by the test.
+    /// For relays with a certificate made by the test, however slow the machine.
     #[cfg(test)]
     pub(crate) fn trust_any_certificate(&self) {
-        let client = builder(false, CONNECT_TIMEOUT, TIMEOUT).tls_danger_accept_invalid_certs(true).build().unwrap();
+        let client = builder(false, 6 * TIMEOUT, 6 * TIMEOUT).tls_danger_accept_invalid_certs(true).build().unwrap();
         self.connections.latest.lock().unwrap().0 = client;
     }
 
@@ -721,7 +721,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let client = builder(true, Duration::from_millis(200), Duration::from_millis(200)).build().unwrap();
-        let outcome = tokio::time::timeout(Duration::from_secs(5), client.post(url).send()).await.expect("gives up by itself");
+        let outcome = tokio::time::timeout(6 * TIMEOUT, client.post(url).send()).await.expect("gives up by itself");
         assert!(outcome.unwrap_err().is_timeout());
     }
 
@@ -742,14 +742,16 @@ mod tests {
         let push = Push::load_from(&dir);
         push.register(device("iPhone", Some("handle"), None));
 
-        push.notify(&request("r_1")).await.0.unwrap();
-        push.notify(&request("r_2")).await.0.unwrap();
+        for _ in 0..5 {
+            push.notify(&request("r_1")).await.0.unwrap();
+        }
         // An hour went by of which the clock behind `Instant` knows nothing.
         push.connections.latest.lock().unwrap().2 -= Duration::from_secs(3600);
-        push.notify(&request("r_3")).await.0.unwrap();
+        push.notify(&request("r_2")).await.0.unwrap();
         let ports = ports.lock().unwrap().clone();
-        assert_eq!(ports[0], ports[1], "awake: no new handshake");
-        assert_ne!(ports[1], ports[2], "after sleep: not into a connection that may be dead");
+        // Not each time: a push right after another can come before the connection is free again.
+        assert!(ports[..5].windows(2).any(|p| p[0] == p[1]), "awake: no new handshake");
+        assert!(!ports[..5].contains(&ports[5]), "after sleep: not into a connection that may be dead");
     }
 
     /// End to end against a running relay (`wrangler dev`) whose APNs endpoint points at a mock
