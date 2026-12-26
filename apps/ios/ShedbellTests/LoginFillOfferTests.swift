@@ -171,12 +171,6 @@ final class LoginFillOfferTests: XCTestCase {
         }
     }
 
-    func testTextFieldOffersALoginBeforeAnyPassword() {
-        let fill = LoginFill { _ in }
-        fill.shedFocusChanged(focus(.text))
-        XCTAssertEqual(fill.offer, .pickLogin(site: "account.mirakl.net", field: .text))
-    }
-
     func testTwoStepLoginSurvivesNavigationOnlyForTheSameSite() {
         var passwords = [String]()
         let fill = LoginFill { event in

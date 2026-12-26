@@ -79,12 +79,24 @@ final class Windows {
     static let shared = Windows()
     private var windows: [Kind: NSWindow] = [:]
 
+    /// Asks the windows themselves: SwiftUI never calls `onDisappear` for a closed window that is
+    /// kept for reuse. A minimised one counts as open, so it is up to date when it comes back.
+    var isAnyOpen: Bool { windows.values.contains { $0.isVisible || $0.isMiniaturized } }
+
     func show(_ kind: Kind) {
-        let window = windows[kind] ?? make(kind)
-        windows[kind] = window
+        let window = self.window(kind)
+        AppDelegate.model.windowWillOpen()
         if !window.isVisible { window.center() }
         window.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    /// The window of this kind, created on first use.
+    func window(_ kind: Kind) -> NSWindow {
+        if let window = windows[kind] { return window }
+        let window = make(kind)
+        windows[kind] = window
+        return window
     }
 
     private func make(_ kind: Kind) -> NSWindow {
