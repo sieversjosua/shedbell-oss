@@ -123,7 +123,8 @@ PATH="$PWD/scripts/swiftpm:$PATH" cargo test --locked --workspace
 ```
 
 Pull requests run these tests, the app unit tests and the relay tests on GitHub
-(`.github/workflows/checks.yml`), so there is no need to repeat the full set locally. One exception:
+(`.github/workflows/checks.yml`), so there is no need to repeat the full set locally. A pull request
+runs the Mac and iPhone jobs only if it changes what they build; `main` always runs them. One exception:
 GitHub's virtual Macs skip a video encoder test, so run the command above on a real Mac when you
 change `crates/shedbell/src/capture.rs`.
 
