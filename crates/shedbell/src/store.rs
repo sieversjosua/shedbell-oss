@@ -82,11 +82,27 @@ fn overdue(request: &Request, now: u64) -> bool {
 
 fn expire(request: &mut Request, at: u64) {
     request.approval = None;
+    request.sudo = None;
     request.status = Status::Cancelled;
     request.expired = true;
     // Apps that don't know `expired` show this.
     request.note = Some("Expired: nobody got to it in time".into());
     request.updated_at = at;
+}
+
+/// What a request is besides an ordinary one.
+enum Dedicated {
+    No,
+    Approval(std::sync::Arc<crate::approval::Approval>),
+    Sudo(std::sync::Arc<crate::sudo::Ask>),
+}
+
+/// Who resolves a request.
+#[derive(Clone, Copy)]
+enum By<'a> {
+    Anyone,
+    Approval(&'a str),
+    Sudo,
 }
 
 #[derive(Default)]
@@ -128,7 +144,27 @@ impl Store {
     }
 
     pub fn create(&self, input: CreateRequest, kind: Kind) -> Request {
-        self.insert(input, kind, None)
+        self.insert(input, kind, Dedicated::No)
+    }
+
+    /// An `r_su` request: a sudo command, or setup, for the phone's sudo screen.
+    pub fn create_sudo(&self, ask: crate::sudo::Ask) -> Request {
+        let input = CreateRequest {
+            reason: ask.reason().into(),
+            login: false,
+            app: Some("sudo".into()),
+            agent: None,
+            title: None,
+            ask: None,
+            expires_in_s: None,
+            silent: false,
+        };
+        self.insert(input, Kind::Agent, Dedicated::Sudo(std::sync::Arc::new(ask)))
+    }
+
+    /// The iPhone answered a sudo request; `answer` is setup's key line.
+    pub fn answer_sudo(&self, id: &str, answer: Option<String>) -> Option<Request> {
+        self.finish(id, Status::Resolved, None, answer, By::Sudo)
     }
 
     pub fn create_approval(&self, approval: crate::approval::Approval) -> Request {
@@ -142,16 +178,27 @@ impl Store {
             expires_in_s: None,
             silent: false,
         };
-        self.insert(input, Kind::Agent, Some(std::sync::Arc::new(approval)))
+        self.insert(input, Kind::Agent, Dedicated::Approval(std::sync::Arc::new(approval)))
     }
 
-    fn insert(&self, input: CreateRequest, kind: Kind, approval: Option<std::sync::Arc<crate::approval::Approval>>) -> Request {
+    fn insert(&self, input: CreateRequest, kind: Kind, dedicated: Dedicated) -> Request {
         let now = now_ms();
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        // Pushes contain only this ID. The reserved non-hex prefixes let iOS skip WebRTC.
+        let prefix = match dedicated {
+            Dedicated::No => "r_",
+            Dedicated::Approval(_) => "r_op",
+            Dedicated::Sudo(_) => "r_su",
+        };
+        let (approval, sudo) = match dedicated {
+            Dedicated::No => (None, None),
+            Dedicated::Approval(a) => (Some(a), None),
+            Dedicated::Sudo(s) => (None, Some(s)),
+        };
         let request = Request {
-            // Pushes contain only this ID. The reserved non-hex prefix lets iOS skip WebRTC.
-            id: if approval.is_some() { format!("r_op{now:x}{n:02x}") } else { format!("r_{now:x}{n:02x}") },
+            id: format!("{prefix}{now:x}{n:02x}"),
             approval,
+            sudo,
             kind,
             status: Status::Pending,
             reason: input.reason,
@@ -211,19 +258,26 @@ impl Store {
 
     /// Moves a pending request to a final status. Closed requests are left unchanged.
     pub fn close(&self, id: &str, status: Status, note: Option<String>, answer: Option<String>) -> Option<Request> {
-        self.finish(id, status, note, answer, None)
+        self.finish(id, status, note, answer, By::Anyone)
     }
 
     pub fn approve(&self, id: &str, access_request_id: &str) -> Option<Request> {
-        self.finish(id, Status::Resolved, None, None, Some(access_request_id))
+        self.finish(id, Status::Resolved, None, None, By::Approval(access_request_id))
     }
 
-    fn finish(&self, id: &str, status: Status, note: Option<String>, answer: Option<String>, approval_id: Option<&str>) -> Option<Request> {
+    fn finish(&self, id: &str, status: Status, note: Option<String>, answer: Option<String>, by: By) -> Option<Request> {
         let requests = self.lock();
         let tx = requests.get(id)?;
+        // Dedicated requests are resolved only through their own routes.
         if status == Status::Resolved {
             let current = tx.borrow();
-            if current.approval.as_ref().map(|a| a.access_request_id.as_str()) != approval_id {
+            let allowed = match (&current.approval, &current.sudo, by) {
+                (Some(approval), None, By::Approval(id)) => approval.access_request_id == id,
+                (None, Some(_), By::Sudo) => true,
+                (None, None, By::Anyone) => true,
+                _ => false,
+            };
+            if !allowed {
                 return None;
             }
         }
@@ -232,6 +286,7 @@ impl Store {
                 return false;
             }
             r.approval = None;
+            r.sudo = None;
             r.status = status;
             r.note = note;
             r.answer = answer;
@@ -313,7 +368,7 @@ impl Store {
 
     fn record(&self, request: &Request) {
         // The outstanding broker call and its approval must never survive a restart.
-        if request.id.starts_with("r_op") {
+        if request.id.starts_with("r_op") || request.id.starts_with("r_su") {
             return;
         }
         let Some(path) = &self.history else { return };

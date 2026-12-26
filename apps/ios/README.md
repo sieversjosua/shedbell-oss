@@ -16,6 +16,12 @@ tailnet session video; for screenshots, Debug builds accept `-mockCamera YES [-m
 stands in for the paired sheds for that launch; empty means none). Several sheds: `-mockSheds YES`
 (Mac mini + MacBook Pro, in memory), `-mockShedOffline YES` (adds an unreachable Mac Studio),
 `-openSettings YES`, `-openRequest r_gone` (no shed knows it).
+For sudo, enroll Face ID or Touch ID in the simulator, then launch with
+`-demoMode YES -demoSudo YES -openRequest r_susetup`. Save the demo key and reopen with
+`-demoMode YES -demoSudo YES -openRequest r_sudemo`. The demo uses that same key across launches.
+Use `-demoScript <text>` for a long command, `-demoEnv '("HOME=/tmp/h")'` to display an environment
+variable, or `-demoNoKey YES` to clear just the demo keys. See [Linux setup](../linux/README.md#sudo-on-the-iphone)
+for a real shed.
 
 ## Demo mode
 

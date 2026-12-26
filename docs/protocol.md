@@ -262,6 +262,94 @@ site's own "add a passkey" page, in a session). Passkeys kept by iOS or a passwo
 - The app builds `authData` itself from the site it showed, so a signature is good for that site only.
   Signature counters stay 0 and the backup flags are off: these passkeys exist on one iPhone.
 
+### Sudo with Face ID or Touch ID (Linux sheds)
+
+An agent runs a noninteractive command such as `sudo id -u </dev/null`. The owner reviews the invocation
+on the iPhone and approves it once with Face ID or Touch ID. No sudo password passes through the agent.
+See [Linux setup and recovery](../apps/linux/README.md#sudo-on-the-iphone).
+
+- **Parts.** The approval plugin (`crates/shedbell-sudo`, installed by root at
+  `/usr/local/lib/shedbell/shedbell_sudo.so`) checks each signature against `/etc/shedbell/sudo-keys`.
+  The daemon carries messages. The installer configures `Defaults:<user> !authenticate` for one account,
+  which must also be in the plugin's `users=` list. Existing sudoers permissions still apply.
+- **Scope.** Before requesting a signature the plugin requires standard input to be the null device.
+  It rejects files, pipes and terminals, even empty ones. The program and key list must be regular files
+  controlled by root. The plugin checks ownership and write permissions along the paths, including the
+  directories containing symbolic links and the targets of those links. For sh, bash, dash, ksh, zsh,
+  fish, Python and PyPy, it accepts an absolute root-controlled script path or a single `-c` command.
+  Perl, Ruby, Node and Lua use `-e` for the inline form. Only `--help` and `--version` are otherwise
+  accepted for those interpreter names. Other programs may also interpret files. A signature covers the
+  invocation. It cannot freeze the contents of files, configuration, downloads or programs it may use.
+  Treat an interpreter, a package installer or a command that starts other programs as authority to run
+  further code. Never approve an action whose inputs you do not trust.
+- **The statement.** sudo hands the plugin the command it is about to run. The plugin writes it down as compact JSON,
+  in this field order: `{"v":1,"host","user","runas","cwd","command","argv","env","nonce","at"}`. The fields:
+  - `command`: the resolved path;
+  - `argv`: the arguments as sudo will run them;
+  - `env`: environment entries as `NAME=value`. The plugin omits expected user and sudo values, an absolute
+    `XAUTHORITY`, and display and locale values without a `/` (`TERM`, `LANG`, `LC_*`, `DISPLAY` and the like).
+    It shows `PATH` and overrides such as `sudo HOME=… cmd` that can change which code a program loads.
+  - `nonce`: 32 random bytes in base64;
+  - `at`: epoch ms.
+
+  These exact bytes are the statement. A command, argument or variable that isn't valid UTF-8 is refused, since
+  replacing its bytes would make two commands read the same. The app refuses a statement with fields it
+  doesn't know. sudo options the statement can't carry are refused before the phone rings: `sudoedit` (it runs
+  an "editor" as the user and copies its file back as root), `-g` (`runas_group`), `chroot`, and SELinux or
+  AppArmor options. The plugin prints every refusal reason to the terminal, since sudo itself shows it only to
+  audit plugins.
+- **The signature.** The iPhone signs `authData ‖ SHA-256(statement)`, where `authData` =
+  `SHA-256("sudo://" + host) ‖ 0x05 ‖ 00 00 00 00` (user present and verified, counter 0), with ES256 (DER). The
+  app computes the hash itself, from the statement it shows, and never takes a hash from the shed. The plugin
+  accepts the answer only if:
+  - `authData` is exactly those 37 bytes;
+  - the credential is one listed for the invoking user;
+  - the signature checks out against that key, over its own statement.
+
+  A changed command, a replayed answer or a forged daemon therefore all fail.
+- **The key list**, one key per line: `<user> <credential id> <public key x‖y>` (standard base64). The file must be
+  owned by root and writable by nobody else, otherwise the plugin refuses every command. A user with no line is
+  let through, since sudoers authenticated them as usual, unless the plugin's `users=` option names them: their
+  sudoers entry skips the password, so a lost last key must not leave passwordless root. A user may have several
+  lines, one per iPhone.
+- **Plugin ↔ daemon.** `POST /v1/sudo` on loopback with `{statement, credentials}`. The connection is held until the
+  human answers, at most 290 s: `200 {credential, authData, signature}`, or `403 {status}` for declined or
+  cancelled. If the plugin disconnects, the request is cancelled. The plugin prints
+  "Approve on your iPhone (Shedbell)…" to stderr first. Without an answer, or without a daemon, the command is
+  refused. sudo.conf: `Plugin shedbell_approval /usr/local/lib/shedbell/shedbell_sudo.so users=<name>[,…]`, with
+  the options `port=` (8641) and `keys=`. sudo loads its default plugins on its own, so this is the only line
+  needed.
+- **The request.** Its id starts with `r_su`. It never enters the Shedbell history file. The inbox and
+  general APIs use a generic reason. Shedbell records only the request ID and status in its service log.
+  The system's own sudo audit logging is independent. A sudo request cannot open a video session, read
+  the clipboard or be resolved through `/resolve`.
+- `GET /v1/requests/{id}/sudo` (both phone APIs, `Cache-Control: no-store`) returns `{statement, credentials}` for a
+  command, or `{question}` for setup. `credentials` are those root listed for the user. The app signs with one of
+  them. If it holds none, it says so and leaves the request open, because another iPhone may hold one. With no
+  `credentials`, it uses its newest key for the site. `question` is a passkey `make` question (see "Passkeys") for site `sudo://<host>`
+  with `credentials: []`, and `user.id` is random for each setup. Once the request is closed, the route returns 410.
+- `POST /v1/requests/{id}/sudo` takes `{credential, authData, signature}` (base64), plus `id` for setup, and
+  returns 204. It returns 410 if the request is closed. An answer without a signature counts as a decline. The
+  app declines with `/decline`.
+- **The app's rules.**
+  - The sudo screen signs only `sudo://` sites.
+  - The passkey prompt of a session never offers or signs a site that contains `://`, so a session can't get a
+    statement signed.
+  - The app shows `host`, invoking `user`, target `runas`, `cwd`, the resolved program, shell-quoted
+    `argv` and the listed environment variables. It escapes control and bidi characters.
+  - Sudo keys require the current biometric enrollment in the Secure Enclave. The device passcode
+    cannot authorize signing. Website passkeys retain their existing policy.
+  - Only a key for the host and invoking account is eligible. An iPhone without a matching key leaves
+    the request open for other phones.
+- **Setup.** `shedbell sudo setup` posts `POST /v1/sudo/setup` on loopback and waits. The daemon checks
+  the new key's signature over the registration data and this request's random challenge before returning
+  the key line in `answer`. An interrupted response may mean the shed already has the public key. The
+  iPhone keeps its local key in that case. The CLI and iPhone show the same SHA-256 fingerprint of the
+  raw public key (`x ‖ y`, lowercase hex). The owner compares them before starting the root installer.
+  The installer tests the proposed configuration with the installed sudo in a private mount namespace.
+  It checks for rejection without a key and requires a signed `/usr/bin/id -u` with the new key.
+  The password exemption is installed last and removed first during recovery.
+
 ### Popups (macOS sheds)
 
 A window session captures the bare window. While a popup is up (checked every 120 ms, kept 2 s after it
