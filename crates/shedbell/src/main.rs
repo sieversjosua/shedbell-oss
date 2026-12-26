@@ -58,7 +58,10 @@ mod sharpness;
 mod stats;
 mod status;
 mod store;
+mod sudo;
 mod tailscale;
+#[cfg(any(target_os = "linux", test))]
+mod tool;
 #[cfg(target_os = "linux")]
 #[path = "linux/vaapi.rs"]
 mod vaapi;
@@ -86,6 +89,8 @@ const USAGE: &str = "shedbell: ring the owner's iPhone when an agent needs a hum
   shedbell doctor       Linux only: what works on this shed, and how to fix what doesn't
   shedbell tailscale    this machine's tailnet address as the daemon sees it (exit 1 if none)
   shedbell lan reset    new certificate for the local network path; every iPhone enrolls again
+  shedbell sudo setup   save an iPhone key for sudo with Face ID or Touch ID and print the
+                        remaining setup steps for the Linux host (apps/linux/README.md)
   shedbell daemon       the background service (started by Shedbell.app)
 
 Development: SHEDBELL_HOME (instead of ~/.shedbell), SHEDBELL_LOCAL_PORT (8641),
@@ -120,6 +125,7 @@ async fn main() {
         Some("cancel") => cancel_requests(&args[1..]).await,
         Some("hook") => hook::run(&args[1..]).await,
         Some("lan") => lan_command(&args[1..]).await,
+        Some("sudo") => sudo_command(&args[1..]).await,
         // A fresh process sees permission changes; a running one keeps what it had at launch.
         Some("permissions") => println!("{}", serde_json::to_string(&status::permissions()).unwrap_or_default()),
         #[cfg(target_os = "linux")]
@@ -409,6 +415,64 @@ async fn cancel_requests(ids: &[String]) {
     }
     if failed {
         std::process::exit(1);
+    }
+}
+
+/// `shedbell sudo setup`: the iPhone saves a key for sudo here; the human then runs the printed root steps.
+async fn sudo_command(args: &[String]) {
+    if args.first().map(String::as_str) != Some("setup") {
+        eprintln!("usage: shedbell sudo setup");
+        std::process::exit(2);
+    }
+    let client = reqwest::Client::builder().no_proxy().build().expect("local client");
+    let port = net::local_port();
+    let base = format!("http://127.0.0.1:{port}/v1");
+    let created: serde_json::Value = match client.post(format!("{base}/sudo/setup")).send().await {
+        Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+        Ok(r) => {
+            eprintln!("the daemon refused: {}", r.text().await.unwrap_or_default());
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("daemon not reachable: {e}");
+            std::process::exit(1);
+        }
+    };
+    let id = created["id"].as_str().unwrap_or_default();
+    println!("Open Shedbell on your iPhone and save the key with Face ID or Touch ID…");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let done: serde_json::Value = loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
+        if remaining == 0 {
+            let _ = client.post(format!("{base}/requests/{id}/cancel")).send().await;
+            eprintln!("No answer from the iPhone in 10 minutes.");
+            std::process::exit(1);
+        }
+        match client.get(format!("{base}/requests/{id}/wait?timeout_s={remaining}")).send().await {
+            Ok(response) => {
+                let request: serde_json::Value = response.json().await.unwrap_or_default();
+                if request["status"] != "pending" {
+                    break request;
+                }
+            }
+            Err(e) => {
+                eprintln!("daemon not reachable: {e}");
+                std::process::exit(1);
+            }
+        }
+    };
+    match (done["status"].as_str(), done["answer"].as_str(), sudo::user()) {
+        (Some("resolved"), Some(line), Some(user)) => match sudo::instructions(line, &user, port) {
+            Some(text) => println!("{text}"),
+            None => {
+                eprintln!("Not set up: the daemon's key line isn't one key for {user}.");
+                std::process::exit(1);
+            }
+        },
+        (status, ..) => {
+            eprintln!("Not set up: the request was {}.", status.unwrap_or("lost"));
+            std::process::exit(1);
+        }
     }
 }
 

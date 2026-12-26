@@ -41,9 +41,9 @@ struct FocusCard: View {
 
                 if request.ask != nil { WantsAnswerTag() }
 
-                WindowPanel(app: request.app, title: request.title)
+                if !isSudo { WindowPanel(app: request.app, title: request.title) }
 
-                Text("Open the window")
+                Text(isSudo ? "Review" : "Open the window")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, minHeight: 56)
@@ -57,9 +57,12 @@ struct FocusCard: View {
         .buttonStyle(PressableStyle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityText)
-        .accessibilityHint("Opens the window")
+        .accessibilityHint(isSudo ? "Opens the request" : "Opens the window")
         .accessibilityAddTraits(.isButton)
     }
+
+    /// Approved on its own screen: there is no window to open.
+    private var isSudo: Bool { SudoView.shows(request.id) }
 
     private var accessibilityText: String {
         var parts = [request.reason]

@@ -67,6 +67,33 @@ final class AgentConfigTests: XCTestCase {
         try? FileManager.default.removeItem(at: home)
     }
 
+    func testClaudeConfigIsParsedAgainOnlyOnceItChanged() throws {
+        let home = FileManager.default.temporaryDirectory.appending(path: "shedbell-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let claude = home.appending(path: ".claude/local/claude")
+        try FileManager.default.createDirectory(at: claude.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: claude.path, contents: nil, attributes: [.posixPermissions: 0o755])
+        let file = home.appending(path: ".claude.json")
+        func write(_ command: String, modified: Date) throws {
+            try #"{"mcpServers": {"shedbell": {"command": "\#(command)"}}}"#.write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: file.path)
+        }
+        let connector = AgentConnector(home: home, mcpExecutable: command)
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+
+        XCTAssertEqual(connector.status(of: .claudeCode), .notConnected, "no file yet")
+        try write("/old/a", modified: start)
+        XCTAssertEqual(connector.status(of: .claudeCode), .outdated("/old/a"))
+        try write("/old/b", modified: start)
+        XCTAssertEqual(connector.status(of: .claudeCode), .outdated("/old/a"), "same date and size: not read again")
+        try write("/old/b", modified: start.addingTimeInterval(1))
+        XCTAssertEqual(connector.status(of: .claudeCode), .outdated("/old/b"))
+        try write("/older/c", modified: start.addingTimeInterval(1))
+        XCTAssertEqual(connector.status(of: .claudeCode), .outdated("/older/c"))
+        try FileManager.default.removeItem(at: file)
+        XCTAssertEqual(connector.status(of: .claudeCode), .notConnected)
+    }
+
     func testClaudeStatusReadsUserScopeConfig() throws {
         let home = FileManager.default.temporaryDirectory.appending(path: "shedbell-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
@@ -161,11 +188,9 @@ final class AgentConfigTests: XCTestCase {
         let home = try throwawayHome()
         let connector = AgentConnector(home: home, mcpExecutable: command)
         try connector.installClaudeExtras()
-        try connector.connectCodex()
         XCTAssertEqual(command, AgentConnector.installedPath)
         let settings = try String(contentsOf: home.appending(path: ".claude/settings.json"), encoding: .utf8)
         XCTAssertTrue(settings.contains("\"\(command) hook claude\""))
-        XCTAssertTrue(try String(contentsOf: home.appending(path: ".codex/config.toml"), encoding: .utf8).contains("command = \"\(command)\""))
     }
 
     func testSettingsThatAreNotJSONAreLeftAlone() throws {

@@ -121,6 +121,9 @@ final class AppModel: ObservableObject {
 
     static let demoKey = "demoMode"
     private static let demoNotificationID = "demo-arrival"
+    /// Removing a notification waits for the system's answer, which can take minutes on a simulator that
+    /// just started, so never on the main thread. In order, so leaving can't remove the next demo's notification.
+    private static let demoNotifications = DispatchQueue(label: "demo-notifications")
     private var demoArrival: Task<Void, Never>?
 
     init(
@@ -208,9 +211,12 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(false, forKey: Self.demoKey)
         demoArrival?.cancel()
         demoArrival = nil
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [Self.demoNotificationID])
-        center.removeDeliveredNotifications(withIdentifiers: [Self.demoNotificationID])
+        let id = Self.demoNotificationID
+        Self.demoNotifications.async {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: [id])
+            center.removeDeliveredNotifications(withIdentifiers: [id])
+        }
         refreshInbox()
     }
 
@@ -220,15 +226,18 @@ final class AppModel: ObservableObject {
         case .authorized, .provisional, .ephemeral: break
         default: return
         }
-        let content = UNMutableNotificationContent()
-        content.title = "Shedbell Demo"
-        content.body = "An agent needs you"
-        content.sound = .default
-        content.threadIdentifier = "shedbell"
-        content.userInfo = ["request_id": DemoShed.codeID]
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: DemoShed.arrivalDelay, repeats: false)
-        center.removePendingNotificationRequests(withIdentifiers: [demoNotificationID])
-        try? await center.add(UNNotificationRequest(identifier: demoNotificationID, content: content, trigger: trigger))
+        let (id, requestID, delay) = (demoNotificationID, DemoShed.codeID, DemoShed.arrivalDelay)
+        demoNotifications.async {
+            let content = UNMutableNotificationContent()
+            content.title = "Shedbell Demo"
+            content.body = "An agent needs you"
+            content.sound = .default
+            content.threadIdentifier = "shedbell"
+            content.userInfo = ["request_id": requestID]
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
+            // Replaces a pending one.
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
+        }
     }
 
     // MARK: - Sessions
@@ -303,7 +312,7 @@ final class AppModel: ObservableObject {
     }
 
     private func connectEarly(_ route: SessionRoute) {
-        guard let shed = route.shed, !ApprovalView.shows(route.id) else { return }
+        guard let shed = route.shed, !ApprovalView.shows(route.id), !SudoView.shows(route.id) else { return }
         dropOpening()
         let session = SessionController(route: route, shed: shed)
         session.startEarly()

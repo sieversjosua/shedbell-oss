@@ -258,6 +258,8 @@ final class MacSession: ObservableObject {
             isQuiet = quiet
         case .inputReady, .focus, .filled, .clipboardTooLong:
             break
+        case .passkey:
+            break // Sheds only ask apps that sent `.passkeys`; only the iPhone answers them.
         case .clipboard:
             Task { await takeCopiedText() }
         case .notice(let text):
