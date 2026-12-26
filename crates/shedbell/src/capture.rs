@@ -109,8 +109,8 @@ const NAL_IDR: u8 = 5;
 /// first time, then only a few at that known size (after a caret blinked, for example).
 const SETTLED_FRAMES: u32 = 15;
 const SETTLED_AGAIN_FRAMES: u32 = 3;
-/// An unchanged picture is still sent this often (about a hundred bytes): a phone that missed the
-/// last change, during a short loss of network for example, only notices when another frame follows.
+/// An unchanged picture is still sent this often (about a hundred bytes): a phone whose app doesn't
+/// read the last frame's time from the ticks yet only notices a missed change when another frame follows.
 const REPEAT_EVERY: Duration = Duration::from_millis(100);
 /// Frames that change nothing are smaller than this. Pictures are only copied and compared after
 /// such a frame, so scrolling and video cost nothing extra.
@@ -1096,7 +1096,8 @@ mod tests {
     }
 
     /// The last change gets lost, and the page stands still by the time the network is back. Phones
-    /// notice only because the unchanged picture still comes now and then.
+    /// with an older app, for which the ticks here say nothing, notice only because the unchanged
+    /// picture still comes now and then.
     #[test]
     fn a_change_lost_in_an_outage_shows_although_the_picture_stays_the_same() {
         let ms = Duration::from_millis;
