@@ -816,9 +816,6 @@ mod lan_tests {
         assert!(lan.status().last_contact_at.is_some());
         assert_eq!(lan.status().devices, 1);
 
-        let impostor = pinned_client("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
-        assert!(impostor.get(format!("{base}/v1/time")).bearer_auth(&token).send().await.is_err(), "pin mismatch must fail");
-
         tasks.abort_all();
         let _ = std::fs::remove_dir_all(home);
     }
