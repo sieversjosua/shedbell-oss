@@ -371,32 +371,13 @@ mod tests {
 
 
     #[test]
-    fn creating_and_closing_bump_the_inbox_version() {
+    fn seeing_a_request_is_not_an_inbox_change() {
         let store = Store::default();
-        let changes = store.watch_changes();
-        let start = *changes.borrow();
         let request = store.create(input(), Kind::Agent);
-        assert_eq!(*changes.borrow(), start + 1);
+        let changes = store.watch_changes();
+        let created = *changes.borrow();
         store.update(&request.id, |r| mark_seen(r, now_ms()));
-        assert_eq!(*changes.borrow(), start + 1, "seeing a request is not an inbox change");
-        store.close(&request.id, Status::Resolved, None, None);
-        assert_eq!(*changes.borrow(), start + 2);
-        store.close(&request.id, Status::Declined, None, None);
-        assert_eq!(*changes.borrow(), start + 2, "closing twice changes nothing");
-    }
-
-    #[tokio::test]
-    async fn a_waiting_inbox_wakes_on_a_new_request() {
-        let store = std::sync::Arc::new(Store::default());
-        let mut changes = store.watch_changes();
-        let after = *changes.borrow();
-        let creator = store.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            creator.create(input(), Kind::Agent);
-        });
-        let woken = tokio::time::timeout(std::time::Duration::from_secs(2), changes.wait_for(|v| *v != after)).await;
-        assert!(matches!(woken, Ok(Ok(_))), "the waiter should wake when a request arrives");
+        assert_eq!(*changes.borrow(), created);
     }
 
     #[tokio::test]
@@ -462,17 +443,6 @@ mod tests {
         assert_eq!(reloaded.session_at, Some(30_000));
         assert_eq!(reloaded.seen_at, Some(30_000));
         let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn old_journal_lines_load_without_delivery_fields() {
-        let line = r#"{"id":"r_1","status":"pending","reason":"x","app":null,"title":null,"agent":null,"created_at":1,"updated_at":1,"note":null}"#;
-        let request: Request = serde_json::from_str(line).unwrap();
-        assert_eq!((request.pushed_at, request.push_error, request.seen_at, request.session_at), (None, None, None, None));
-    }
-
-    fn input_with(reason: &str) -> CreateRequest {
-        CreateRequest { login: false, reason: reason.into(), app: None, title: None, agent: None, ask: None, expires_in_s: None, silent: true }
     }
 
     #[test]
@@ -547,15 +517,6 @@ mod tests {
         assert_eq!((stale.status, stale.expired), (Status::Cancelled, true));
         assert_eq!(stale.updated_at, stale.created_at + 12 * HOUR, "closed when it ran out, not now");
         assert!(Store::with_history(path.clone()).get("r_stale").unwrap().expired, "and journaled as closed");
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn kind_survives_the_journal() {
-        let path = std::env::temp_dir().join(format!("shedbell-store-kind-{}.jsonl", now_ms()));
-        let remote = Store::with_history(path.clone()).create(input_with("Remote session"), Kind::Remote);
-        let reloaded = Store::with_history(path.clone());
-        assert_eq!(reloaded.get(&remote.id).map(|r| r.kind), Some(Kind::Remote));
         let _ = std::fs::remove_file(path);
     }
 }

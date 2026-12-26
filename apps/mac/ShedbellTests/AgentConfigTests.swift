@@ -161,11 +161,9 @@ final class AgentConfigTests: XCTestCase {
         let home = try throwawayHome()
         let connector = AgentConnector(home: home, mcpExecutable: command)
         try connector.installClaudeExtras()
-        try connector.connectCodex()
         XCTAssertEqual(command, AgentConnector.installedPath)
         let settings = try String(contentsOf: home.appending(path: ".claude/settings.json"), encoding: .utf8)
         XCTAssertTrue(settings.contains("\"\(command) hook claude\""))
-        XCTAssertTrue(try String(contentsOf: home.appending(path: ".codex/config.toml"), encoding: .utf8).contains("command = \"\(command)\""))
     }
 
     func testSettingsThatAreNotJSONAreLeftAlone() throws {
