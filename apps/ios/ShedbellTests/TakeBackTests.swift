@@ -3,7 +3,7 @@ import XCTest
 @testable import Shedbell
 
 /// The shed's silent push after a request closed on another device. Needs notification permission,
-/// which only a tap can give: skipped on a fresh simulator.
+/// which only a tap can give: skipped on a fresh simulator, and left out of the checks on GitHub.
 @MainActor
 final class TakeBackTests: XCTestCase {
     private let center = UNUserNotificationCenter.current()
