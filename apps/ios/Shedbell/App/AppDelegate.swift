@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]
     ) async -> UIBackgroundFetchResult {
         guard let closed = userInfo["closed_request_ids"] as? [String] else { return .noData }
+        model.inbox.takeBack(Set(closed))
         return await AppModel.clearNotifications(ofRequests: Set(closed)) ? .newData : .noData
     }
 }

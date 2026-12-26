@@ -111,7 +111,8 @@ final class AppModel: ObservableObject {
     private var finishTask: Task<Void, Never>?
 
     let push = PushRegistrar()
-    let inbox = InboxModel()
+    let inbox: InboxModel
+    private let savedInbox: SavedInbox?
     let store: ShedStore
     /// The client for a paired shed (a fake one in tests and screenshots).
     private let client: (PairedShed) -> any ShedService
@@ -125,7 +126,9 @@ final class AppModel: ObservableObject {
     private static let demoNotifications = DispatchQueue(label: "demo-notifications")
     private var demoArrival: Task<Void, Never>?
 
-    init(store: ShedStore? = nil, client: ((PairedShed) -> any ShedService)? = nil) {
+    init(
+        store: ShedStore? = nil, client: ((PairedShed) -> any ShedService)? = nil, savedInbox: SavedInbox? = nil
+    ) {
         var store = store
         var client = client
         #if DEBUG
@@ -134,11 +137,16 @@ final class AppModel: ObservableObject {
             client = MockSheds.service
         }
         #endif
+        // Only the app's own list of sheds goes with what it saved.
+        let savedInbox = savedInbox ?? (store == nil ? SavedInbox() : nil)
+        self.savedInbox = savedInbox
+        inbox = InboxModel(saved: savedInbox)
         self.store = store ?? ShedStore()
         self.client = client ?? { ShedClient($0) }
         closedRequests = inbox.$history.sink { Self.clearNotifications(of: $0) }
         // The demo survives a relaunch (reviewers may switch apps), starting over fresh.
         if UserDefaults.standard.bool(forKey: Self.demoKey) { demo = DemoShed() }
+        inbox.use(sheds) // so the first frame already has the saved requests
         #if DEBUG
         if DemoCapture.enabled, demo != nil {
             // Captures ring the phone with `simctl push`, which needs permission; the demo itself never asks.
@@ -159,13 +167,21 @@ final class AppModel: ObservableObject {
         store.pair(host: host, link: link)
         push.shedPaired(host)
         leaveDemo()
+        shedsChanged()
         refreshInbox()
     }
 
     func unpair(host: String) {
         store.remove(host: host)
         if activeSession?.shed?.id == host { activeSession = nil }
+        shedsChanged()
         refreshInbox()
+    }
+
+    /// Right away: an answer still under way from a removed shed must not be saved again.
+    private func shedsChanged() {
+        inbox.use(sheds)
+        savedInbox?.keep(only: store.hosts)
     }
 
     // MARK: - Demo
@@ -226,10 +242,11 @@ final class AppModel: ObservableObject {
 
     // MARK: - Sessions
 
-    /// A request from the inbox: its shed is known.
+    /// A request from the inbox: its shed is known. A saved one may be closed by now, so its details
+    /// come from the shed, as after a push.
     func openSession(_ item: ShedRequest) {
         guard let shed = sheds.first(where: { $0.id == item.shedID }) else { return }
-        open(SessionRoute(id: item.request.id, shed: shed, request: item.request))
+        open(SessionRoute(id: item.request.id, shed: shed, request: item.isConfirmed ? item.request : nil))
     }
 
     /// A request from a push (or `-openRequest`): the shed the inbox saw it on, the only shed, or
@@ -409,6 +426,7 @@ final class AppModel: ObservableObject {
                     try await shed.resolve(requestID: finish.requestID, note: note, answer: answer)
                 case .decline(let note): try await shed.decline(requestID: finish.requestID, note: note)
                 }
+                self?.inbox.remove(finish.key)
             } catch {
                 self?.finishError = "Couldn't tell \(shed.displayName) about \"\(finish.reason)\": \(error.localizedDescription)"
             }

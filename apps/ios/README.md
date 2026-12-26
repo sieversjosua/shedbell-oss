@@ -8,6 +8,10 @@ merges their requests. It polls older hosts every three seconds. A push contains
 request ID. If the inbox already knows which host sent it, the app opens that session directly.
 Otherwise, `RequestLocator` asks the paired hosts in parallel, allowing three seconds each.
 
+`SavedInbox` keeps what was waiting for the next start, so the inbox shows it before a host answers:
+only what a card shows, in Caches with complete file protection, for a day at most. Until its host
+answers, such a request is marked as not confirmed and opens like one from a push.
+
 The WebRTC receive path is the Rust static library `crates/shedbell-rx`; a prebuild script compiles it
 (`cargo build --release --target aarch64-apple-ios -p shedbell-rx`, or `aarch64-apple-ios-sim` for the
 simulator), so a Rust toolchain with those targets is required. The simulator has no camera and no

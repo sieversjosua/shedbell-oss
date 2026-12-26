@@ -163,15 +163,15 @@ struct InboxView: View {
     private func waiting(first: ShedRequest) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 6) {
-                Circle().fill(Theme.waiting).frame(width: 8, height: 8)
-                Text(inbox.requests.count == 1 ? "1 agent is waiting" : "\(inbox.requests.count) agents are waiting")
+                Circle().fill(anyConfirmed ? Theme.waiting : Theme.line).frame(width: 8, height: 8)
+                Text(waitingTitle)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.black)
             }
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
 
-            FocusCard(request: first.request, shedName: shedName(first)) { model.openSession(first) }
+            FocusCard(request: first.request, shedName: shedName(first), isConfirmed: first.isConfirmed) { model.openSession(first) }
                 .id(first.id)
                 .transition(.asymmetric(insertion: .scale(scale: 0.96).combined(with: .opacity), removal: .opacity))
 
@@ -180,7 +180,7 @@ struct InboxView: View {
                 sectionTitle("Then")
                     .padding(.top, 6)
                 ForEach(rest) { item in
-                    ThenRow(request: item.request, shedName: shedName(item)) { model.openSession(item) }
+                    ThenRow(request: item.request, shedName: shedName(item), isConfirmed: item.isConfirmed) { model.openSession(item) }
                 }
             }
         }
@@ -304,6 +304,15 @@ struct InboxView: View {
 
     /// Oldest first: the card on top stays put while new requests ring in behind it.
     private var queue: [ShedRequest] { inbox.requests.reversed() }
+
+    private var anyConfirmed: Bool { inbox.requests.contains(where: \.isConfirmed) }
+
+    /// Says "is" only of what a shed has confirmed since the app started.
+    private var waitingTitle: String {
+        let confirmed = inbox.requests.filter(\.isConfirmed).count
+        if confirmed > 0 { return confirmed == 1 ? "1 agent is waiting" : "\(confirmed) agents are waiting" }
+        return inbox.requests.count == 1 ? "1 agent was waiting" : "\(inbox.requests.count) agents were waiting"
+    }
 
     private func shedName(_ item: ShedRequest) -> String? {
         inbox.showsShedNames ? item.shedName : nil

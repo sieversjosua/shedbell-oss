@@ -37,11 +37,20 @@ final class InboxModel: ObservableObject {
     @Published private(set) var showsShedNames = false
 
     private let historyLimit = 20
+    private let saved: SavedInbox?
+
+    /// Without `saved`, nothing is kept for the next start.
+    init(saved: SavedInbox? = nil) {
+        self.saved = saved
+    }
 
     /// One shed's part of the inbox.
     private final class Source {
         var shed: any ShedService
         var requests: [HelpRequest] = []
+        /// When the shed sent `requests`; `confirmed` once that was in this run, not read from disk.
+        var asOf: Date?
+        var confirmed = false
         var loaded = false
         /// The last refresh failed: why, and how this iPhone's Tailscale looked then.
         var failure: (error: ShedError, tunnel: ShedReachability.Tunnel)?
@@ -63,7 +72,7 @@ final class InboxModel: ObservableObject {
         if ids == sources.map(\.shed.id) {
             let renamed = zip(sheds, sources).contains { $0.displayName != $1.shed.displayName }
             for (shed, source) in zip(sheds, sources) { source.shed = shed }
-            if renamed { publish() }
+            if fillIn() || renamed { publish() }
             return
         }
         var kept: [String: Source] = [:]
@@ -79,7 +88,22 @@ final class InboxModel: ObservableObject {
             source.shed = shed
             return source
         }
+        fillIn()
         publish()
+    }
+
+    /// Saved requests for the sheds that haven't answered. Tried again whenever the inbox opens:
+    /// iOS may have started the app while the phone was locked.
+    @discardableResult
+    private func fillIn() -> Bool {
+        var filled = false
+        for source in sources where source.asOf == nil {
+            guard let saved = saved?.requests(on: source.shed.id) else { continue }
+            source.asOf = saved.asOf
+            source.requests = saved.requests
+            filled = true
+        }
+        return filled
     }
 
     /// Refreshes every shed in parallel.
@@ -110,13 +134,27 @@ final class InboxModel: ObservableObject {
         }
     }
 
+    /// The request was closed from this phone.
     func remove(_ key: RequestKey) {
-        requests.removeAll { $0.id == key }
+        remove([key.request], from: sources.filter { $0.shed.id == key.shed })
+    }
+
+    /// A push says these were closed; it doesn't say on which shed.
+    func takeBack(_ ids: Set<String>) {
+        remove(ids, from: sources)
+    }
+
+    private func remove(_ ids: Set<String>, from sources: [Source]) {
+        saved?.remove(ids) // also for a shed that hasn't answered, or isn't shown during the demo
+        for source in sources {
+            source.requests.removeAll { ids.contains($0.id) && $0.status == .pending }
+        }
+        publish()
     }
 
     /// The shed that has `requestID`, if the inbox has seen it there.
     func shedID(for requestID: String) -> String? {
-        sources.first { $0.requests.contains { $0.id == requestID } }?.shed.id
+        sources.first { $0.confirmed && $0.requests.contains { $0.id == requestID } }?.shed.id
     }
 
     /// Whether the shed presses any key. Shedbell for Mac 0.2.0 only knows a few (no ⌘R, no ⌘Space)
@@ -172,6 +210,8 @@ final class InboxModel: ObservableObject {
         switch result {
         case .success(let requests):
             source.requests = requests
+            source.asOf = .now
+            source.confirmed = true
             source.failure = nil
         case .failure(let error):
             // Another shed answering already proves the tunnel works; no need to probe.
@@ -188,8 +228,13 @@ final class InboxModel: ObservableObject {
     // MARK: - Merging
 
     private func publish() {
+        save()
         let all = sources.flatMap { source in
-            source.requests.map { ShedRequest(shedID: source.shed.id, shedName: source.shed.displayName, request: $0) }
+            source.requests.map {
+                ShedRequest(
+                    shedID: source.shed.id, shedName: source.shed.displayName, request: $0,
+                    isConfirmed: source.confirmed)
+            }
         }
         let pending = Self.newestFirst(all.filter { $0.request.status == .pending && !hidden.contains($0.id) }) {
             $0.createdAt
@@ -223,6 +268,21 @@ final class InboxModel: ObservableObject {
         if loaded != hasLoaded { hasLoaded = loaded }
         let names = sources.count > 1
         if names != showsShedNames { showsShedNames = names }
+    }
+
+    /// Keeps what the sheds said for the next start, and drops what has been waiting too long for them.
+    private func save() {
+        guard let saved else { return }
+        for source in sources {
+            guard let asOf = source.asOf, !(source.shed is DemoShed) else { continue }
+            if !saved.isCurrent(asOf) {
+                saved.save([], on: source.shed.id, asOf: asOf)
+                if !source.confirmed { source.requests = [] }
+            } else if source.confirmed {
+                let shown = source.requests.filter { !hidden.contains(RequestKey(shed: source.shed.id, request: $0.id)) }
+                saved.save(shown, on: source.shed.id, asOf: asOf)
+            }
+        }
     }
 
     private var anyReachable: Bool {
