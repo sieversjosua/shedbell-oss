@@ -64,6 +64,7 @@ final class PlayoutBuffer: @unchecked Sendable {
     /// Connection setup produces unrepresentative jitter; ignore it.
     private let warmupMs = 1_000.0
     private let maxDelay = 150.0
+    /// Each holds a picture from the decoder. At 60 fps that is 117 ms of delay, at 120 fps 58 ms.
     private let maxQueued = 8
     private let smallSample = 50
 
@@ -91,7 +92,8 @@ final class PlayoutBuffer: @unchecked Sendable {
             delay = min(delay, maxDelay)
 
             queue.append(frame)
-            if queue.count > maxQueued { queue.removeFirst(queue.count - 1) }
+            // Only the surplus goes: the rest is still to be shown.
+            if queue.count > maxQueued { queue.removeFirst(queue.count - maxQueued) }
             return self.onArrival
         }
         onArrival?()
@@ -125,10 +127,20 @@ final class PlayoutBuffer: @unchecked Sendable {
         lock.withLock { steeredUntil = now + steerMs }
     }
 
+    /// The longest delay the queue can hold: with more, frames would be dropped before they are due
+    /// and the picture would stand still. A full queue's oldest frame is always due.
+    private var roomInQueue: Double {
+        guard let first = queue.first, let last = queue.last, queue.count > 1 else { return .infinity }
+        let interval = (last.rtpMs - first.rtpMs) / Double(queue.count - 1)
+        let late = queue.map { $0.decodedMs - $0.rtpMs - base }.min() ?? 0
+        return late + interval * Double(maxQueued - 1)
+    }
+
     /// The newest frame scheduled at or before `deadlineMs`; older due frames are skipped.
     func take(dueBy deadlineMs: Double) -> DecodedFrame? {
         lock.withLock {
-            let delay = deadlineMs < hurriedUntil ? 0 : deadlineMs < steeredUntil ? min(delay, steeredDelay) : delay
+            let delay = deadlineMs < hurriedUntil ? 0
+                : min(delay, deadlineMs < steeredUntil ? steeredDelay : roomInQueue)
             var due: DecodedFrame?
             while let first = queue.first, first.rtpMs + base + delay <= deadlineMs {
                 due = queue.removeFirst()
