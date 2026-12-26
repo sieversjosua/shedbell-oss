@@ -172,14 +172,17 @@ impl Shed {
         }
     }
 
-    fn moving(&mut self, time: Duration) {
-        let start = Instant::now();
+    /// Returns how many frames it sent: a slow machine manages fewer.
+    fn moving(&mut self, time: Duration) -> usize {
+        let (start, mut frames) = (Instant::now(), 0);
         while start.elapsed() < time {
             if self.sent.elapsed() >= FRAME_EVERY {
                 self.change();
+                frames += 1;
             }
             self.step();
         }
+        frames
     }
 
     /// Runs until the phone shows what the shed last sent, and says how long that took.
@@ -239,15 +242,16 @@ fn a_change_lost_without_a_dropout_waits_for_the_next() {
 #[test]
 fn a_short_gap_is_repaired() {
     let mut shed = Shed::start();
-    shed.moving(Duration::from_millis(300));
+    let before = shed.moving(Duration::from_millis(300));
     shed.offline = true;
-    shed.moving(Duration::from_millis(60));
+    let lost = shed.moving(Duration::from_millis(60));
     shed.offline = false;
-    shed.moving(Duration::from_millis(200));
+    let after = shed.moving(Duration::from_millis(200));
     shed.until_current(Duration::from_millis(500)).expect("the repaired picture");
-    let shown = shed.shown.lock().unwrap().len();
     assert_eq!(shed.keyframes_asked, 0);
-    assert!(shown >= 30, "only {shown} frames");
+    assert!(lost > 0);
+    // And the first picture.
+    assert_eq!(shed.shown.lock().unwrap().len(), 1 + before + lost + after, "every single frame");
 }
 
 /// The very first packet names the picture's format. str0m doesn't ask for it again: for all it knows,
