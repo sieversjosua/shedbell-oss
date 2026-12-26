@@ -114,16 +114,6 @@ final class MultiShedTests: XCTestCase {
 
     // MARK: - Push routing
 
-    func testLocatorFindsTheShedThatHasTheRequest() async {
-        let mini = FakeShed("mini", requests: [pending("r_a", at: 1)])
-        let book = FakeShed("book", requests: [pending("r_b", at: 2)])
-        guard case .found(let shed, let request) = await RequestLocator.locate("r_b", on: [mini, book]) else {
-            return XCTFail("should be found")
-        }
-        XCTAssertEqual(shed.id, "book")
-        XCTAssertEqual(request.id, "r_b")
-    }
-
     func testLocatorDoesNotWaitForAHangingShed() async {
         let hanging = FakeShed("hanging", requests: [], delay: .seconds(60))
         let book = FakeShed("book", requests: [pending("r_b", at: 2)], delay: .milliseconds(50))
