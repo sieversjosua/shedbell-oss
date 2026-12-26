@@ -277,10 +277,13 @@ impl WindowWatcher {
         let watcher = Arc::new(Self { seen: Mutex::new(HashMap::new()) });
         let polling = watcher.clone();
         std::thread::spawn(move || {
-            let mut first = true;
+            let (mut first, mut granted) = (true, false);
             loop {
-                if let Ok(windows) = real_windows() {
-                    polling.update(&windows, first);
+                // Without the grant there are no titles, and every window would seem renamed once it comes.
+                // Asked only until then: the answer takes far longer than the look itself.
+                granted = granted || crate::status::permissions().screen_recording;
+                if granted {
+                    polling.update(&watched(shown_windows()), first);
                     first = false;
                 }
                 std::thread::sleep(WATCH_INTERVAL);
@@ -289,21 +292,20 @@ impl WindowWatcher {
         watcher
     }
 
-    fn update(&self, windows: &[SCWindow], initial: bool) {
+    fn update(&self, windows: &[Shown], initial: bool) {
         let now = crate::protocol::now_ms();
         let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let live: HashSet<u32> = windows.iter().map(SCWindow::window_id).collect();
+        let live: HashSet<u32> = windows.iter().map(|w| w.id).collect();
         seen.retain(|id, _| live.contains(id));
         for w in windows {
-            let title = w.title().unwrap_or_default();
-            match seen.get_mut(&w.window_id()) {
-                Some(entry) if entry.title != title => {
-                    entry.title = title;
+            match seen.get_mut(&w.id) {
+                Some(entry) if entry.title != w.title => {
+                    entry.title = w.title.clone();
                     entry.changed = now;
                 }
                 Some(_) => {}
                 None => {
-                    seen.insert(w.window_id(), Seen { title, changed: if initial { 0 } else { now } });
+                    seen.insert(w.id, Seen { title: w.title.clone(), changed: if initial { 0 } else { now } });
                 }
             }
         }
@@ -535,6 +537,8 @@ pub struct Shown {
     id: u32,
     pid: i32,
     owner: String,
+    /// Empty without the Screen Recording grant.
+    title: String,
     layer: i64,
     alpha: f64,
     frame: Rect,
@@ -549,6 +553,9 @@ fn shown_windows() -> Vec<Shown> {
     let number = |d: &CFDictionary<CFString, CFType>, k: &str| {
         d.find(&key(k)).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64())
     };
+    let text = |d: &CFDictionary<CFString, CFType>, k: &str| {
+        d.find(&key(k)).and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default()
+    };
     info.get_all_values()
         .into_iter()
         .filter_map(|raw| {
@@ -562,11 +569,8 @@ fn shown_windows() -> Vec<Shown> {
             Some(Shown {
                 id: number(&dict, "kCGWindowNumber")? as u32,
                 pid: number(&dict, "kCGWindowOwnerPID")? as i32,
-                owner: dict
-                    .find(&key("kCGWindowOwnerName"))
-                    .and_then(|v| v.downcast::<CFString>())
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
+                owner: text(&dict, "kCGWindowOwnerName"),
+                title: text(&dict, "kCGWindowName"),
                 layer: number(&dict, "kCGWindowLayer").unwrap_or(0.0) as i64,
                 alpha: number(&dict, "kCGWindowAlpha").unwrap_or(1.0),
                 frame: Rect {
@@ -578,6 +582,14 @@ fn shown_windows() -> Vec<Shown> {
             })
         })
         .collect()
+}
+
+/// The windows `real_windows` offers for a session, from the window server's own list. The watcher
+/// looks every two seconds for as long as the daemon runs, and `SCShareableContent` has other
+/// processes describe every window, app and display each time.
+fn watched(mut windows: Vec<Shown>) -> Vec<Shown> {
+    windows.retain(|w| w.layer == 0 && w.frame.width >= MIN_WINDOW_WIDTH && w.frame.height >= MIN_WINDOW_HEIGHT);
+    windows
 }
 
 /// Windows that float over everything all the time (menu bar, Dock, dictation and agent overlays).
@@ -725,7 +737,7 @@ mod tests {
 
     fn window(id: u32, pid: i32, layer: i64, frame: (f64, f64, f64, f64)) -> Shown {
         let (x, y, width, height) = frame;
-        Shown { id, pid, owner: format!("app{pid}"), layer, alpha: 1.0, frame: Rect { x, y, width, height } }
+        Shown { id, pid, owner: format!("app{pid}"), title: format!("window {id}"), layer, alpha: 1.0, frame: Rect { x, y, width, height } }
     }
 
     fn found(windows: &[Shown], overlays: &[u32]) -> Vec<u32> {
@@ -746,6 +758,35 @@ mod tests {
         assert!(!autofill_front(std::slice::from_ref(&helper), 7, 100));
         assert!(!autofill_front(&[foreign, target.clone()], 7, 100));
         assert!(!autofill_front(&[helper, other_tab_window, target], 7, 100));
+    }
+
+    #[test]
+    fn the_watcher_reports_new_and_renamed_windows_newest_first() {
+        let watcher = WindowWatcher::idle();
+        let big = (0.0, 0.0, 800.0, 600.0);
+        let (old, mut page) = (window(1, 7, 0, big), window(2, 7, 0, big));
+        let small_or_floating = [window(3, 7, 0, (0.0, 0.0, 300.0, 200.0)), window(4, 7, 3, big)];
+        let list = |shown: &[Shown]| watched([shown, &small_or_floating].concat());
+        watcher.update(&list(&[old.clone(), page.clone()]), true);
+        assert_eq!(watcher.changed_since(0), Vec::<u32>::new(), "there before the watcher");
+        page.title = "Sign in".into();
+        watcher.update(&list(&[old.clone(), page.clone()]), false);
+        assert_eq!(watcher.changed_since(0), [2]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        watcher.update(&list(&[old.clone(), page, window(5, 8, 0, big)]), false);
+        assert_eq!(watcher.changed_since(0), [5, 2]);
+        watcher.update(&list(&[old]), false);
+        assert_eq!(watcher.changed_since(0), Vec::<u32>::new(), "closed windows are forgotten");
+    }
+
+    /// Needs the Screen Recording grant and windows that hold still: `cargo test -p shedbell -- --ignored window_server`.
+    #[test]
+    #[ignore = "looks at this Mac's real windows"]
+    fn the_window_server_and_screencapturekit_list_the_same_windows() {
+        let sorted = |mut v: Vec<(u32, String)>| { v.sort(); v };
+        let ours = sorted(watched(shown_windows()).into_iter().map(|w| (w.id, w.title)).collect());
+        let kit = real_windows().unwrap().iter().map(|w| (w.window_id(), w.title().unwrap_or_default())).collect();
+        assert_eq!(ours, sorted(kit));
     }
 
     #[test]
