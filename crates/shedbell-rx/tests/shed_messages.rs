@@ -141,11 +141,12 @@ fn last_words_reach_the_shed() {
     unsafe { sb_string_free(offer_ptr) };
     let mut shed = Shed::answer(client, serde_json::from_str(&offer).unwrap());
     let mut client = Some(client);
-    let mut heard = None;
+    let (mut input, mut heard) = (None, None);
     let deadline = Instant::now() + Duration::from_secs(10);
     while heard.is_none() && Instant::now() < deadline {
         match shed.step() {
             Some(Event::ChannelOpen(id, label)) if label == "input" => {
+                input = Some(id);
                 // The phone's end opens with this message.
                 shed.rtc.channel(id).unwrap().write(false, NOTE.as_bytes()).unwrap();
                 shed.settle();
@@ -154,7 +155,8 @@ fn last_words_reach_the_shed() {
                 assert!(unsafe { sb_client_send_input(client, bye.as_ptr()) });
                 unsafe { sb_client_free(client) };
             }
-            Some(Event::ChannelData(data)) => heard = Some(String::from_utf8(data.data).unwrap()),
+            // The phone's keep-alives come on a channel of their own, at any time.
+            Some(Event::ChannelData(data)) if Some(data.id) == input => heard = Some(String::from_utf8(data.data).unwrap()),
             _ => {}
         }
     }

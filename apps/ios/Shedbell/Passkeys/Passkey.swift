@@ -16,6 +16,8 @@ struct Passkey: Codable, Equatable, Identifiable, Sendable {
     var created = Date()
     /// The Secure Enclave's own wrapping of the key; useless on any other device.
     let key: Data
+    /// Only present on sudo keys enrolled under the biometric-only policy.
+    var sudoFingerprint: String?
 
     var account: String {
         [name, displayName].first { !$0.isEmpty } ?? "Passkey"
@@ -90,6 +92,41 @@ enum AuthenticatorData {
     }
 }
 
+#if os(iOS)
+/// Answers a question with a signature. Calls block while `keys` asks the person.
+enum PasskeySigner {
+    static func signIn(
+        _ question: PasskeyQuestion, _ passkey: Passkey, _ keys: any PasskeyKeys, reason: String
+    ) throws -> PasskeyAnswer {
+        let data = AuthenticatorData.signIn(site: question.site)
+        let signature = try keys.sign(data + question.hash, with: passkey.key, reason: reason)
+        return PasskeyAnswer(
+            id: question.id, credential: passkey.id, authData: data, signature: signature, user: passkey.user)
+    }
+
+    /// The new passkey still has to be saved.
+    static func make(
+        _ question: PasskeyQuestion, _ keys: any PasskeyKeys, reason: String
+    ) throws -> (PasskeyAnswer, Passkey) {
+        guard let user = question.user else { throw LAError(.invalidContext) }
+        let (key, publicKey) = try keys.make()
+        let id = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let data = AuthenticatorData.new(site: question.site, credential: id, publicKey: publicKey)
+        let signature = try keys.sign(data + question.hash, with: key, reason: reason)
+        var saved = Passkey(id: id, site: question.site, user: user.id, name: user.name, displayName: user.displayName, key: key)
+        if saved.sudoHost != nil {
+            saved.sudoFingerprint = SHA256.hash(data: publicKey.dropFirst()).map { String(format: "%02x", $0) }.joined()
+        }
+        return (PasskeyAnswer(id: question.id, credential: id, authData: data, signature: signature), saved)
+    }
+
+    /// The person closed the Face ID prompt, which needs no explanation.
+    static func wasCancelled(_ error: Error) -> Bool {
+        [LAError.userCancel, .appCancel, .systemCancel].contains((error as? LAError)?.code)
+    }
+}
+#endif
+
 /// Makes and uses the private keys. Calls block while Face ID or the passcode is asked.
 protocol PasskeyKeys: Sendable {
     /// The new key as stored, and its public key (04 ‖ x ‖ y).
@@ -99,6 +136,8 @@ protocol PasskeyKeys: Sendable {
 }
 
 struct EnclaveKeys: PasskeyKeys {
+    var biometricsOnly = false
+
     #if targetEnvironment(simulator)
     // The simulator has no Secure Enclave that asks for Face ID.
     func make() throws -> (key: Data, publicKey: Data) {
@@ -109,7 +148,10 @@ struct EnclaveKeys: PasskeyKeys {
     func sign(_ data: Data, with key: Data, reason: String) throws -> Data {
         let done = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var failure: Error?
-        LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, error in
+        let context = LAContext()
+        if biometricsOnly { context.localizedFallbackTitle = "" }
+        context.evaluatePolicy(biometricsOnly ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication,
+                               localizedReason: reason) { ok, error in
             failure = ok ? nil : error ?? LAError(.authenticationFailed)
             done.signal()
         }
@@ -120,9 +162,10 @@ struct EnclaveKeys: PasskeyKeys {
     #else
     func make() throws -> (key: Data, publicKey: Data) {
         var error: Unmanaged<CFError>?
-        // Face ID, or the passcode when that fails: the site counts on the person being verified.
+        // Changing the enrolled biometrics invalidates a sudo key. Website passkeys keep passcode fallback.
+        let check: SecAccessControlCreateFlags = biometricsOnly ? .biometryCurrentSet : .userPresence
         guard let access = SecAccessControlCreateWithFlags(
-            nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage, .userPresence], &error)
+            nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage, check], &error)
         else { throw error?.takeRetainedValue() ?? LAError(.invalidContext) as Error }
         let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
         return (key.dataRepresentation, key.publicKey.x963Representation)
@@ -131,6 +174,7 @@ struct EnclaveKeys: PasskeyKeys {
     func sign(_ data: Data, with key: Data, reason: String) throws -> Data {
         let context = LAContext()
         context.localizedReason = reason
+        if biometricsOnly { context.localizedFallbackTitle = "" }
         return try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: key, authenticationContext: context)
             .signature(for: data).derRepresentation
     }

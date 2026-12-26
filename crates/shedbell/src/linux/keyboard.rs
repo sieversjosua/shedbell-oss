@@ -310,7 +310,7 @@ mod tests {
                 std::process::Command::new("sh").args(["-c", &other]).status().unwrap();
             }
             keyboard.type_text(&text).unwrap();
-            crate::clipboard::paste(&format!("[{round}]"), Duration::from_millis(500), || {
+            crate::clipboard::paste(&format!("[{round}]"), Duration::from_millis(500), |_| {
                 keyboard.press(Key::Char('v'), &[Modifier::Cmd])
             }).unwrap();
             std::thread::sleep(Duration::from_millis(60));
