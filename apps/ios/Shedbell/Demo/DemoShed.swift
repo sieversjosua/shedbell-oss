@@ -55,6 +55,14 @@ final class DemoShed: ShedService, @unchecked Sendable {
             requests = [HelpRequest(id: "r_opdemo", status: .pending, reason: "Sign in to example.com",
                                     app: "1Password", agent: "Demo", createdAt: start)]
         }
+        // `-demoSudo YES -openRequest r_sudemo` (a command) or `r_susetup` (saving the key).
+        if UserDefaults.standard.bool(forKey: "demoSudo") {
+            requests = [
+                HelpRequest(id: "r_sudemo", status: .pending, reason: "Review a sudo command", agent: "Demo", createdAt: start),
+                HelpRequest(id: "r_susetup", status: .pending, reason: "Set up sudo on this iPhone", agent: "Demo",
+                            createdAt: start.addingTimeInterval(1)),
+            ]
+        }
         #endif
         arrivals = [Self.codeID: start.addingTimeInterval(Self.arrivalDelay)]
         if DemoCapture.enabled, !DemoCapture.keepsAllRequests { requests.removeAll { $0.id == Self.codeID } }
@@ -101,6 +109,36 @@ final class DemoShed: ShedService, @unchecked Sendable {
     @MainActor func makeTransport(requestID: String, viewport: Viewport?) -> SessionTransport {
         DemoTransport(shed: self, requestID: requestID)
     }
+
+    #if DEBUG
+    func sudo(requestID: String) async throws -> SudoRequest {
+        guard try await request(id: requestID).status == .pending else { throw ShedError.notFound }
+        if requestID == "r_susetup" {
+            return .setup(PasskeyQuestion(
+                id: 1, kind: .make, site: "sudo://shed", hash: Data(count: 32),
+                user: .init(id: Data([2]), name: "alex", displayName: "alex")))
+        }
+        let script = UserDefaults.standard.string(forKey: "demoScript")
+        let statement: [String: Any] = [
+            "v": 1, "host": "shed", "user": "alex", "runas": "root", "cwd": "/home/alex/checkout-service",
+            "command": script == nil ? "/usr/bin/pacman" : "/usr/bin/sh",
+            "argv": script.map { ["sh", "-c", $0] } ?? ["pacman", "-Syu"],
+            "env": UserDefaults.standard.stringArray(forKey: "demoEnv") ?? ["PATH=/usr/local/sbin:/usr/local/bin:/usr/bin"],
+            "nonce": "demo", "at": 0,
+        ]
+        let credential = UserDefaults.standard.data(forKey: "demoSudoCredential")
+        return .command(try SudoStatement(
+            String(decoding: JSONSerialization.data(withJSONObject: statement), as: UTF8.self)),
+            credentials: credential.map { [$0] } ?? [])
+    }
+
+    func answerSudo(requestID: String, _ answer: PasskeyAnswer) async throws {
+        if requestID == "r_susetup" {
+            UserDefaults.standard.set(answer.credential, forKey: "demoSudoCredential")
+        }
+        try close(requestID, status: .resolved, note: nil, answer: nil)
+    }
+    #endif
 
     // MARK: - Windows and clipboard (used by `DemoTransport`)
 

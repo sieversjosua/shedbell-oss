@@ -51,7 +51,7 @@ struct PasskeySheet: View {
                 if prompt.isWorking {
                     ProgressView().tint(.white)
                 } else {
-                    Label(isNew ? "Save with \(Self.check.name)" : "Sign in with \(Self.check.name)", systemImage: Self.check.symbol)
+                    Label(isNew ? "Save with \(OwnerCheck.current.name)" : "Sign in with \(OwnerCheck.current.name)", systemImage: OwnerCheck.current.symbol)
                 }
             }
             .buttonStyle(PrimaryButtonStyle())
@@ -99,15 +99,20 @@ struct PasskeySheet: View {
         .frame(minHeight: 52)
         .contentShape(Rectangle())
     }
+}
 
-    private static let check: (name: String, symbol: String) = {
+/// What this iPhone checks its owner with, for button labels.
+enum OwnerCheck {
+    static var biometrics: (name: String, symbol: String)? {
         let context = LAContext()
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else { return ("Passcode", "lock.fill") }
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else { return nil }
         return switch context.biometryType {
         case .touchID: ("Touch ID", "touchid")
         default: ("Face ID", "faceid")
         }
-    }()
+    }
+
+    static let current = biometrics ?? (name: "Passcode", symbol: "lock.fill")
 }
 
 /// A passkey prompt Shedbell can't answer: says why, and the way out from afar comes first.
@@ -156,10 +161,15 @@ struct PasskeySection: View {
             Section {
                 ForEach(store.passkeys) { passkey in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(passkey.site)
+                        Text(passkey.sudoHost.map { "sudo on \($0)" } ?? passkey.site)
                         Text(passkey.account)
                             .font(.footnote)
                             .foregroundStyle(Color.secondary)
+                        if let fingerprint = passkey.sudoFingerprint {
+                            Text(fingerprint)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
                     }
                     .accessibilityElement(children: .combine)
                 }

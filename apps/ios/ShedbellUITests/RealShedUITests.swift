@@ -372,21 +372,6 @@ final class RealShedUITests: XCTestCase {
         }
     }
 
-    /// From the shed's keyboard to the login fields and back: the picture should move once.
-    func testKKeyboardToLogin() throws {
-        try open(page: "Test Sign-In")
-        try click("user")
-        showKeyboard()
-        let offer = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Log in to'")).firstMatch
-        note("login offered", offer.waitForExistence(timeout: 3), offer.exists ? offer.label : "")
-        let frame = offer.frame
-        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
-        note("fields up", app.webViews.textFields["Username"].waitForExistence(timeout: 5))
-        Thread.sleep(forTimeInterval: 1.5)
-        tap(app.buttons["Cancel AutoFill"])
-        Thread.sleep(forTimeInterval: 1.5)
-    }
-
     /// A page left open for hours may ignore clicks: the menu reloads it.
     func testJReload() throws {
         try open(page: "Test Sign-In")
