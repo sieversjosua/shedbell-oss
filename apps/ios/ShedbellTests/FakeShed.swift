@@ -91,6 +91,9 @@ final class FakeShed: ShedService, @unchecked Sendable {
         }
     }
 
+    /// Session connections that don't open fail like everything else.
+    fileprivate var failing: ShedError? { lock.withLock { failure } }
+
     private func answer() async throws -> [HelpRequest] {
         let (delay, failure, requests) = lock.withLock { (self.delay, self.failure, self.requests) }
         if delay > .zero { try await Task.sleep(for: delay) }
@@ -180,7 +183,7 @@ private final class FakeTransport: SessionTransport {
     }
 
     func open(playout: PlayoutBuffer, onEvent: @escaping @Sendable (StreamEvent) -> Void) async throws {
-        guard let events = shed.opened(onEvent) else { throw ShedError.unreachable }
+        guard let events = shed.opened(onEvent) else { throw shed.failing ?? ShedError.unreachable }
         events.forEach(onEvent)
     }
 
@@ -192,8 +195,10 @@ func pending(_ id: String, at seconds: TimeInterval) -> HelpRequest {
     HelpRequest(id: id, status: .pending, reason: id, createdAt: Date(timeIntervalSince1970: seconds))
 }
 
-func closed(_ id: String, at seconds: TimeInterval) -> HelpRequest {
+func closed(
+    _ id: String, at seconds: TimeInterval, status: HelpRequest.Status = .resolved, expired: Bool = false
+) -> HelpRequest {
     HelpRequest(
-        id: id, status: .resolved, reason: id, createdAt: Date(timeIntervalSince1970: seconds - 60),
-        updatedAt: Date(timeIntervalSince1970: seconds))
+        id: id, status: status, reason: id, createdAt: Date(timeIntervalSince1970: seconds - 60),
+        updatedAt: Date(timeIntervalSince1970: seconds), expired: expired)
 }

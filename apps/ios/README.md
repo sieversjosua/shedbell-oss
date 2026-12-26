@@ -82,7 +82,8 @@ Or open `Shedbell.xcodeproj` in Xcode and run on the device.
 
 - `Shedbell/App`: entry point, app delegate (push token, notification taps), app model, root view.
 - `Shedbell/Shed`: `ShedClient` (tailnet HTTP API on port 8640), request model, address handling,
-  `ShedStore` (paired sheds), `RequestLocator` (push tap → owning shed), `ShedReachability`.
+  `ShedStore` (paired sheds), `RequestLocator` (push tap → owning shed), `ShedReachability`,
+  `ShedWatch` (notices within seconds that a connecting session's shed is gone, and when it is back).
 - `Shedbell/Push`: notification permission and device registration (`POST /v1/devices`).
 - `Shedbell/Inbox`, `Shedbell/Settings`: request list, first-run setup, settings sheet.
 - `Shedbell/Demo`: demo mode (see above).
