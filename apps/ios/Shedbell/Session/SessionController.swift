@@ -67,8 +67,17 @@ final class SessionController: ObservableObject {
     private var viewport: Viewport?
     /// Connecting with the last session's canvas; this one's isn't laid out yet.
     private var viewportIsGuess = false
+    /// How long the session waits before it acts on its own. Tests shorten these.
+    struct Timing {
+        var retryDelays = RetryBudget.delays
+        /// The shed reports a copy within about half a second; after this there was nothing to copy.
+        var copyCheck: Duration = .milliseconds(1800)
+        var copyNotice: Duration = .seconds(3)
+    }
+
+    private let timing: Timing
     /// Drops reconnect on their own; the Reconnect card only shows once these have all failed.
-    private var retries = RetryBudget()
+    private var retries: RetryBudget
     private var retryTask: Task<Void, Never>?
     /// Another device opened a session on this shed: only the human reconnects, not a return to
     /// the foreground, or the two devices take the stream from each other.
@@ -81,7 +90,9 @@ final class SessionController: ObservableObject {
     private var copyNoticeTask: Task<Void, Never>?
     private let log = Logger(subsystem: "com.shedbell.app", category: "session")
 
-    init(route: SessionRoute, shed: any ShedService) {
+    init(route: SessionRoute, shed: any ShedService, timing: Timing = Timing()) {
+        self.timing = timing
+        retries = RetryBudget(delays: timing.retryDelays)
         requestID = route.id
         request = route.request
         self.shed = shed
@@ -317,8 +328,6 @@ final class SessionController: ObservableObject {
 
     /// A page's Copy button may do some work before it copies.
     private static let copyWindow: Duration = .milliseconds(2500)
-    /// The shed reports a copy within about half a second.
-    private static let copyCheckAfter: Duration = .milliseconds(1800)
 
     private func expectCopy(certain: Bool) {
         guard phase == .live else { return }
@@ -326,8 +335,8 @@ final class SessionController: ObservableObject {
         copyCheck?.cancel()
         copyCheck = nil
         guard certain else { return }
-        copyCheck = Task { [weak self] in
-            try? await Task.sleep(for: Self.copyCheckAfter)
+        copyCheck = Task { [weak self, timing] in
+            try? await Task.sleep(for: timing.copyCheck)
             guard !Task.isCancelled else { return }
             self?.show(CopyNotice(text: "Nothing copied. Select text first.", succeeded: false))
         }
@@ -358,8 +367,8 @@ final class SessionController: ObservableObject {
         copyNotice = notice
         UIAccessibility.post(notification: .announcement, argument: notice.text)
         copyNoticeTask?.cancel()
-        copyNoticeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
+        copyNoticeTask = Task { [weak self, timing] in
+            try? await Task.sleep(for: timing.copyNotice)
             guard !Task.isCancelled else { return }
             self?.copyNotice = nil
         }
