@@ -233,6 +233,29 @@ fn a_moving_page_is_back_soon_after_an_outage() {
     assert_eq!(shed.keyframes_asked, 1);
 }
 
+/// Just under 100 packets get lost. That could be repaired, but the first ones are out of str0m's reach
+/// before it asks for anything.
+#[test]
+fn a_moving_page_is_back_soon_after_a_dropout_too_long_for_repairs() {
+    let mut shed = Shed::start();
+    shed.moving(Duration::from_millis(500));
+    shed.offline = true;
+    for _ in 0..24 {
+        shed.change();
+        shed.still(Duration::from_millis(5));
+    }
+    shed.offline = false;
+    let (back, before) = (Instant::now(), shed.newest);
+    (0..3).for_each(|_| shed.change());
+    while shed.shown.lock().unwrap().last().is_none_or(|shown| *shown <= before) {
+        assert!(back.elapsed() < Duration::from_secs(5), "the picture never came back");
+        shed.moving(Duration::from_millis(5));
+    }
+    let took = back.elapsed();
+    println!("moving page: picture back {took:?} after the dropout");
+    assert!(took < Duration::from_millis(500), "picture back only after {took:?}");
+}
+
 /// Nothing follows the lost change, so no gap gives it away.
 #[test]
 fn a_change_lost_in_an_outage_shows_on_a_still_page() {
