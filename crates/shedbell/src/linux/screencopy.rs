@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
@@ -231,6 +231,17 @@ impl Screen {
     }
 }
 
+impl Drop for Screen {
+    fn drop(&mut self) {
+        if let Some((frame, _)) = self.pending.take() {
+            frame.destroy();
+        }
+        self.session.destroy();
+        // Returns once Hyprland has seen everything asked before.
+        let _ = self.queue.roundtrip(&mut self.state);
+    }
+}
+
 /// Only finds the globals; the objects live on the capture's own queue.
 struct Globals;
 
@@ -244,6 +255,67 @@ pub struct Shared {
     /// How often the picture changed so far.
     pub changes: AtomicU64,
     pub epoch: Instant,
+}
+
+/// The captures running, with their monitors, and the monitors about to be removed.
+#[derive(Default)]
+struct Captures {
+    running: Vec<(String, Arc<Shared>)>,
+    leaving: Vec<String>,
+}
+
+static CAPTURES: Mutex<Option<Captures>> = Mutex::new(None);
+static ENDED: Condvar = Condvar::new();
+/// Longer than a capture takes to start and stop again.
+const LET_GO: Duration = Duration::from_secs(2);
+
+fn captures<T>(with: impl FnOnce(&mut Captures) -> T) -> T {
+    with(CAPTURES.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default())
+}
+
+/// A capture in `CAPTURES`, for as long as it may still ask Hyprland for frames.
+struct Running(Arc<Shared>);
+
+impl Running {
+    fn new(output: &str, shared: &Arc<Shared>) -> Result<Self, String> {
+        captures(|all| {
+            if all.leaving.iter().any(|name| name == output) {
+                return Err("the monitor is going away".to_string());
+            }
+            all.running.push((output.to_string(), shared.clone()));
+            Ok(Self(shared.clone()))
+        })
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        captures(|all| all.running.retain(|(_, shared)| !Arc::ptr_eq(shared, &self.0)));
+        ENDED.notify_all();
+    }
+}
+
+/// Runs `remove` once nothing captures the monitor `output` any more. Hyprland 0.56 crashes, and every app
+/// with it, when asked for a frame of a monitor it just removed. False if a capture doesn't end.
+pub fn without_captures(output: &str, remove: impl FnOnce()) -> bool {
+    captures(|all| {
+        all.leaving.push(output.to_string());
+        all.running.iter().filter(|(on, _)| on == output).for_each(|(_, shared)| shared.stop.store(true, Relaxed));
+    });
+    let all = CAPTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    let busy = |all: &mut Option<Captures>| all.as_ref().is_some_and(|all| all.running.iter().any(|(on, _)| on == output));
+    let (all, wait) = ENDED.wait_timeout_while(all, LET_GO, busy).unwrap_or_else(PoisonError::into_inner);
+    drop(all);
+    let free = !wait.timed_out();
+    if free {
+        remove();
+    }
+    captures(|all| {
+        if let Some(at) = all.leaving.iter().position(|name| name == output) {
+            all.leaving.swap_remove(at);
+        }
+    });
+    free
 }
 
 /// Captures until told to stop. `ready` hears about the first frame, or why there is none.
@@ -287,6 +359,8 @@ fn capture(
     shared: &Arc<Shared>,
     ready: &mut Option<SyncSender<Result<(), String>>>,
 ) -> Result<(), String> {
+    // Declared first, so dropped last: by then Hyprland knows the capture is over.
+    let _running = Running::new(&job.output, shared)?;
     let mut screen = Screen::open(&job.output)?;
     let node = render_node(screen.state.device)?;
     let mut encoder = Encoder::open(&node)?;
@@ -369,7 +443,37 @@ fn capture(
         }
     }
     screen.free_buffers(&mut encoder);
-    screen.session.destroy();
-    let _ = screen.queue.flush();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_monitor_goes_only_after_its_captures() {
+        let shared = || Arc::new(Shared { stop: false.into(), alive_ms: 0.into(), changes: 0.into(), epoch: Instant::now() });
+        let (here, elsewhere) = (shared(), shared());
+        let _other = Running::new("test-b", &elsewhere).unwrap();
+        let running = Running::new("test-a", &here).unwrap();
+        let ended = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let (here, ended) = (here.clone(), ended.clone());
+            move || {
+                while !here.stop.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(Running::new("test-a", &here).is_err(), "no new capture meanwhile");
+                std::thread::sleep(Duration::from_millis(20));
+                ended.store(true, Relaxed);
+                drop(running);
+            }
+        });
+        let mut removed = false;
+        assert!(without_captures("test-a", || removed = ended.load(Relaxed)));
+        assert!(removed, "after the capture ended");
+        assert!(!elsewhere.stop.load(Relaxed), "other monitors keep theirs");
+        thread.join().unwrap();
+        assert!(Running::new("test-a", &here).is_ok(), "the next one of that name can be captured");
+    }
 }

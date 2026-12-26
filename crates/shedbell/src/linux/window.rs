@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,7 @@ const BROWSER_MIN_WIDTH: f64 = 500.0;
 const SHAPE_FIT: f64 = 0.94;
 /// How long a browser gets to take on the new size before capture starts.
 const SHAPE_SETTLE: Duration = Duration::from_millis(400);
+const REDRAW: Duration = Duration::from_secs(4);
 /// Words in the window classes of browsers, which hide their tabs and toolbar when told they are
 /// fullscreen: `google-chrome`, `chromium`, `org.mozilla.firefox`, `brave-browser`, `microsoft-edge`, `zen`.
 const BROWSERS: [&str; 8] = ["chrome", "chromium", "firefox", "brave", "vivaldi", "edge", "librewolf", "zen"];
@@ -462,7 +463,7 @@ fn set_shaped(shaped: Option<Shaped>) -> Option<Shaped> {
     let mut current = locked(&SHAPED);
     let file = crate::push::config_dir().join(SHAPED_FILE);
     let saved = match &shaped {
-        Some(shaped) => serde_json::to_vec(&(desktop(), shaped)).map_err(Into::into).and_then(|json| std::fs::write(&file, json)),
+        Some(shaped) => serde_json::to_vec(&(desktop(), shaped, HELD_BACK.load(Ordering::Relaxed))).map_err(Into::into).and_then(|json| std::fs::write(&file, json)),
         None if current.is_some() => std::fs::remove_file(&file),
         None => Ok(()),
     };
@@ -481,15 +482,17 @@ fn desktop() -> String {
 pub fn restore_after_crash() {
     let left = std::fs::read(crate::push::config_dir().join(SHAPED_FILE)).ok()
         .and_then(|json| left_over(&json, &desktop()));
-    if let Some(left) = left {
+    if let Some((left, held_back)) = left {
         println!("[window] putting back a window the last run left shaped");
+        HELD_BACK.store(held_back, Ordering::Relaxed);
         set_shaped(Some(left));
     }
     restore_shape();
 }
 
-fn left_over(json: &[u8], desktop: &str) -> Option<Shaped> {
-    serde_json::from_slice::<(String, Shaped)>(json).ok().filter(|(on, _)| on == desktop).map(|(_, shaped)| shaped)
+fn left_over(json: &[u8], desktop: &str) -> Option<(Shaped, bool)> {
+    serde_json::from_slice::<(String, Shaped, bool)>(json).ok()
+        .filter(|(on, ..)| on == desktop).map(|(_, shaped, held_back)| (shaped, held_back))
 }
 
 /// The viewer's free area for video (a phone's screen, a Mac's window), for the next session.
@@ -568,6 +571,7 @@ fn open_stage(width: f64, height: f64, scale: f64) -> Result<Monitor, String> {
         done(command(&["eval", &rule])?)?;
         create_output(STAGE, &mode, "auto-right", scale)?;
         show_pointer(&monitors, false);
+        hold_back_dialogs(true);
     }
     let (width, height) = (f64::from(pixels(width)), f64::from(pixels(height)));
     let started = Instant::now();
@@ -592,6 +596,22 @@ fn show_pointer(monitors: &[Monitor], shown: bool) {
     let made_up = |name: &str| name.starts_with("HEADLESS-") || [FALLBACK, STAGE, DESK].contains(&name);
     if monitors.iter().all(|m| made_up(&m.name)) {
         let _ = command(&["eval", &format!("hl.config({{cursor={{invisible={}}}}})", !shown)]);
+    }
+}
+
+/// Whether `hold_back_dialogs` turned them off.
+static HELD_BACK: AtomicBool = AtomicBool::new(false);
+
+/// Hyprland asks whether to terminate an app that is slow to answer, whichever it is, and puts that over
+/// the window in the session. A tap there could end the whole browser. Off meanwhile, unless it was anyway.
+fn hold_back_dialogs(hold: bool) {
+    let on = || {
+        let option: serde_json::Value = serde_json::from_str(&command(&["-j", "getoption", "misc:enable_anr_dialog"]).ok()?).ok()?;
+        option["bool"].as_bool()
+    };
+    let change = if hold { on() == Some(true) } else { HELD_BACK.load(Ordering::Relaxed) };
+    if change && command(&["eval", &format!("hl.config({{misc={{enable_anr_dialog={}}}}})", !hold)]).is_ok() {
+        HELD_BACK.store(hold, Ordering::Relaxed);
     }
 }
 
@@ -643,13 +663,22 @@ fn close_stage(home: Option<&str>) {
             }
         }
         show_pointer(&monitors, true);
+        hold_back_dialogs(false);
         clear_stage(|_| None);
-        if let Err(e) = command(&["output", "remove", STAGE]) {
-            println!("[window] could not remove the session's screen: {e}");
-        }
+        remove_output(STAGE);
     }
     if monitors.iter().any(|m| m.name == DESK) {
-        let _ = command(&["output", "remove", DESK]);
+        remove_output(DESK);
+    }
+}
+
+fn remove_output(name: &str) {
+    let mut removed = Ok(String::new());
+    if !crate::screencopy::without_captures(name, || removed = command(&["output", "remove", name])) {
+        removed = Err("its capture doesn't end".into());
+    }
+    if let Err(e) = removed {
+        println!("[window] could not remove the screen {name}: {e}");
     }
 }
 
@@ -747,6 +776,9 @@ fn shape(c: &Client, monitors: Option<&[Monitor]>) -> Result<(), String> {
         let now = clients()?.into_iter().find(|n| n.address == c.address).ok_or("window is gone")?;
         if fits(&now) {
             println!("[window] shaped to {width}x{height} for the viewer");
+            if browser {
+                wait_for_redraw(&now, width, height);
+            }
             return Ok(());
         }
         if started.elapsed() >= SHAPE_SETTLE {
@@ -762,6 +794,30 @@ fn shape(c: &Client, monitors: Option<&[Monitor]>) -> Result<(), String> {
             return Ok(());
         }
     }
+}
+
+/// Hyprland stretches what a window last showed until the app has drawn the new size, and a busy browser can
+/// take seconds. The viewer waits for the real picture that long instead of seeing a squeezed one.
+fn wait_for_redraw(c: &Client, width: f64, height: f64) {
+    use crate::atspi::OwnSize;
+    let started = Instant::now();
+    let mut answered: Option<Instant> = None;
+    loop {
+        match crate::atspi::own_size(c.pid, &c.title) {
+            OwnSize::Unknown => return,
+            OwnSize::Is(w, h) if (f64::from(w) - width).abs() <= 1.0 && (f64::from(h) - height).abs() <= 1.0 => break,
+            // It counts its size differently, or keeps its own.
+            OwnSize::Is(..) if answered.get_or_insert_with(Instant::now).elapsed() >= SHAPE_SETTLE => return,
+            OwnSize::Is(..) => {}
+            OwnSize::Busy => answered = None,
+        }
+        if started.elapsed() >= REDRAW {
+            println!("[window] the browser is busy and hasn't drawn the new size yet");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("[window] drawn after {} ms", started.elapsed().as_millis());
 }
 
 /// Puts the shaped window back as it was, if one is shaped, and removes the stage.
@@ -1074,8 +1130,8 @@ mod tests {
             address: "0x1".into(), stable_id: "7".into(), floating: false, fullscreen: 0, fullscreen_client: 0,
             bars_hidden: true, at: [0.0, 26.0], size: [933.0, 1038.0], home: Some("2".into()),
         };
-        let json = serde_json::to_vec(&("run-1", &shaped)).unwrap();
-        assert_eq!(left_over(&json, "run-1"), Some(shaped));
+        let json = serde_json::to_vec(&("run-1", &shaped, true)).unwrap();
+        assert_eq!(left_over(&json, "run-1"), Some((shaped, true)));
         assert_eq!(left_over(&json, "run-2"), None);
         assert_eq!(left_over(b"{", "run-1"), None);
     }

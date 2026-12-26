@@ -238,7 +238,8 @@ site's own "add a passkey" page, in a session). Passkeys kept by iOS or a passwo
   session ends. Sheds without it (macOS, no access to `/dev/uhid`) ignore the message and never ask.
 - Browsers ask every key about every open prompt, whatever window it is in. The shed passes on only a prompt
   of the window shown: its dialog names the site, or its page belongs to it (AT-SPI). Others wait, unanswered.
-  A window that can't be read is passed on; the app names the site in any case.
+  While a window can't be read its prompts wait too: the shed looks again every 300 ms. When another window is
+  shown, the questions asked so far are taken back (`gone`).
 - `get`: sign in to `site` (the relying party ID). `hash` is the client data hash; `credentials`, if not
   empty, are the only ones the site accepts. The app shows the site and account, asks for Face ID and answers
   with `credential`, `authData`, `signature` (DER, over `authData` and `hash`) and `user` (the user handle).

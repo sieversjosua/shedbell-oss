@@ -81,7 +81,8 @@ fn serve(
     let mut buffer = [0; EVENT];
     let mut told = Instant::now();
     let mut looked: Option<Instant> = None;
-    let (found, seen) = channel::<Vec<u64>>();
+    let (found, seen) = channel::<(u32, Vec<u64>)>();
+    let mut window = None;
     let mut looking = false;
     loop {
         if readable(device)? {
@@ -99,22 +100,29 @@ fn serve(
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         }
-        for id in seen.try_iter().inspect(|_| looking = false).flatten() {
-            if let Some(question) = key.ask(id) {
-                println!("[passkeys] asked the iPhone");
-                ask(question);
+        let target = shown.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if window.replace(target.window_id).is_some_and(|before| before != target.window_id) {
+            key.withdraw();
+            looked = None;
+        }
+        for (looked_at, ids) in seen.try_iter().inspect(|_| looking = false) {
+            for id in ids.into_iter().filter(|_| looked_at == target.window_id) {
+                if let Some(question) = key.ask(id) {
+                    println!("[passkeys] asked the iPhone");
+                    ask(question);
+                }
             }
         }
         key.take_gone().into_iter().for_each(&ask);
         let unasked = key.unasked();
         if !unasked.is_empty() && !looking && looked.is_none_or(|t| t.elapsed() >= LOOK) {
             (looking, looked) = (true, Some(Instant::now()));
-            let target = shown.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let found = found.clone();
             // Apps can be slow to answer, and the browser must keep hearing from the key meanwhile.
             std::thread::spawn(move || {
                 let about = |site: &str| crate::focus::window_asks_for(&target, site);
-                let _ = found.send(unasked.into_iter().filter(|(_, site)| about(site)).map(|(id, _)| id).collect());
+                let ids = unasked.into_iter().filter(|(_, site)| about(site)).map(|(id, _)| id).collect();
+                let _ = found.send((target.window_id, ids));
             });
         }
         if told.elapsed() >= STILL_WAITING {
