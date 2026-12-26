@@ -4,7 +4,7 @@ import XCTest
 @testable import Shedbell
 
 /// Signs without asking anyone, unless told to refuse.
-private final class TestKeys: PasskeyKeys, @unchecked Sendable {
+final class TestKeys: PasskeyKeys, @unchecked Sendable {
     var refusal: LAError.Code?
     private(set) var reasons: [String] = []
 
@@ -84,6 +84,21 @@ final class PasskeyTests: XCTestCase {
         XCTAssertTrue(prompt.isMissing)
         XCTAssertFalse(prompt.isShown)
         XCTAssertEqual(answers, [PasskeyAnswer(id: 4)], "the shed learns there is none")
+    }
+
+    func testASessionNeverSignsForSudo() async throws {
+        let id = Data([5])
+        try store.save(Passkey(
+            id: id, site: "sudo://shed", user: Data([1]), name: "alex", displayName: "alex", key: try keys.make().key))
+        for (number, kind) in [PasskeyQuestion.Kind.get, .check, .make].enumerated() {
+            prompt.shedAsks(question(kind, id: number, site: "sudo://shed", credentials: kind == .make ? [] : [id]))
+            XCTAssertNil(prompt.question)
+            XCTAssertFalse(prompt.isShown)
+            await prompt.confirm(store.passkeys.first)
+        }
+        XCTAssertEqual(answers, [PasskeyAnswer(id: 0), PasskeyAnswer(id: 1)], "as if there were no key")
+        XCTAssertTrue(keys.reasons.isEmpty)
+        XCTAssertEqual(store.passkeys.map(\.id), [id])
     }
 
     func testSilentChecksShowNothing() async throws {

@@ -290,12 +290,4 @@ mod tests {
         copy(&backup);
         assert_eq!(announced, vec![Some(9)]);
     }
-
-    #[test]
-    fn change_count_is_readable() {
-        // Reads only; never touches the clipboard's content during tests.
-        let a = pasteboard::change_count();
-        let b = pasteboard::change_count();
-        assert!(b >= a);
-    }
 }

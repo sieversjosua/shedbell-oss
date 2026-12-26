@@ -38,6 +38,12 @@ protocol ShedService: Sendable {
     /// How a session ran, for the shed's log (`POST /v1/requests/{id}/report`).
     func report(requestID: String, json: Data) async throws
 
+    #if os(iOS)
+    /// The command waiting for root, or the setup of the key that approves it (`GET /v1/requests/{id}/sudo`).
+    func sudo(requestID: String) async throws -> SudoRequest
+    func answerSudo(requestID: String, _ answer: PasskeyAnswer) async throws
+    #endif
+
     /// A fresh transport for one connection attempt to the request's window.
     @MainActor func makeTransport(requestID: String, viewport: Viewport?) -> SessionTransport
 }
@@ -45,6 +51,11 @@ protocol ShedService: Sendable {
 extension ShedService {
     /// Only a real shed keeps a log.
     func report(requestID: String, json: Data) async throws {}
+
+    #if os(iOS)
+    func sudo(requestID: String) async throws -> SudoRequest { throw ShedError.notFound }
+    func answerSudo(requestID: String, _ answer: PasskeyAnswer) async throws { throw ShedError.notFound }
+    #endif
 }
 
 extension ShedClient: ShedService {
