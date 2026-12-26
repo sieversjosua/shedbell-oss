@@ -43,5 +43,8 @@ wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 
+[dev-dependencies]
+shedbell-rx = { path = "../shedbell-rx" }
+
 [build-dependencies]
 cc = "1.8.0"
