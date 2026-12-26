@@ -13,9 +13,9 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 /// What opens the connection is sent again this long after the first time. The last one is for
-/// moments when nothing gets through.
-const OPENING_AGAIN: &[Duration] =
-    &[Duration::from_millis(6), Duration::from_millis(30), Duration::from_millis(120)];
+/// moments when nothing gets through. A copy after 6 ms held up the handshakes of other sessions on a
+/// slow link.
+const OPENING_AGAIN: &[Duration] = &[Duration::from_millis(30), Duration::from_millis(120)];
 /// From then on the protocols' own timers have to do: nobody may be listening.
 const OPENING_LIMIT: Duration = Duration::from_secs(10);
 
@@ -99,7 +99,7 @@ mod tests {
         }
         let late = start + Duration::from_secs(11);
         let sent: Vec<_> = std::iter::from_fn(|| echo.take(late)).map(|(_, p)| p).collect();
-        assert_eq!(sent, [stun, dtls, stun, dtls, stun, dtls]);
+        assert_eq!(sent, [stun, dtls, stun, dtls]);
         echo.add_opening(late, to, &dtls);
         assert_eq!(echo.next(), None);
     }
