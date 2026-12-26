@@ -67,7 +67,7 @@ enum LocalAPIError: Error, LocalizedError {
 struct LocalAPI {
     static let base = URL(string: "http://127.0.0.1:8641")!
 
-    private let session: URLSession = {
+    var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 3
         config.timeoutIntervalForResource = 5

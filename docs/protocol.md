@@ -122,6 +122,8 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
 
 - The app creates the offer: one **recvonly H.264 video** m-line and one **data channel labelled `input`**
   (reliable, ordered). Codec: H.264 packetization-mode 1 only.
+- The offer carries `a=sctp-init` (SNAP). A shed that answers with its own skips SCTP's handshake, so input
+  works two round trips sooner. Without it in the answer, both do the usual handshake.
 - On `/session`, shedbelld finds the target window, brings it to the front, starts capture and
   answers. On macOS, the encoder holds the latest surface until WebRTC can send video. The first
   frame is a keyframe even if the window stays still. A new session replaces the previous one.
@@ -134,9 +136,16 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
   manual Reconnect.
 - Video or a `tick` arrives every 30 ms, so a viewer takes silence as news: after 1.2 s it stops showing
   the picture as live, after 5 s it connects anew.
+- A `tick` from the shed is the RTP timestamp of the last frame it sent (4 bytes, big-endian), or a single 0
+  before the first one and from older sheds. A viewer that never got that frame asks for a keyframe: on a
+  still page nothing else tells it that the last change was lost.
 - Viewers reconnect quietly after other drops (network, a shed-side capture failure), a few times with
   backoff. The retry budget only refills after the stream stayed up for 25 s, so a session that fails
   right after connecting ends in the Reconnect card instead of looping.
+- The phone opens the data channel `tick`, and once something arrives on it the shed opens a second one
+  of that name with one retransmit. Both sides send on the one that opened last. Without retransmits the
+  SCTP library gives up every tick as soon as it is sent, and with a round trip of 30 ms or more the
+  notices about that and their acknowledgements never end.
 - Linux sheds float the target window in that shape for the session (640 × 860 pt without `w`/`h`, `phone_shape=0` in `~/.shedbell/flags` turns it off) and put it back when the last session ends. Browsers are told they are fullscreen meanwhile, so they hide their tabs and toolbar (`hide_browser_bars=0` turns that off).
 - Linux sheds focus a page's login field by themselves when nothing has focus, up to six times per page: the username before a password field, else the password field, else a lone field labelled like a login.
 - Errors: 404 unknown request, 409 request not pending, 422 target window not found / capture failed
