@@ -43,7 +43,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Shedbell uses the camera to scan the pairing code your Mac shows.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>Confirm that it is you before Shedbell signs in with a passkey or lets 1Password fill a login on your Mac.</string>
+	<string>Confirm that it is you before Shedbell signs in with a passkey, runs sudo on your shed or lets 1Password fill a login on your Mac.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>

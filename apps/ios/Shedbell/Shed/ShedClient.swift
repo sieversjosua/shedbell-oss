@@ -98,6 +98,14 @@ struct ShedClient: Sendable {
             "POST", "/v1/requests/\(escape(id))/1password", body: try encode(["accessRequestId": accessRequestId]))
     }
 
+    func sudo(requestID: String) async throws -> SudoRequest {
+        try decode(SudoRequest.self, from: try await perform("GET", "/v1/requests/\(escape(requestID))/sudo"))
+    }
+
+    func answerSudo(requestID: String, _ answer: PasskeyAnswer) async throws {
+        _ = try await perform("POST", "/v1/requests/\(escape(requestID))/sudo", body: try encode(answer))
+    }
+
     #endif
 
     /// Posts the SDP offer and returns the answer JSON verbatim. Starting capture can take a moment.
