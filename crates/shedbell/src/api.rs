@@ -726,15 +726,7 @@ async fn sudo_command(State(app): Shared, headers: axum::http::HeaderMap, Json(i
         return StatusCode::GONE.into_response();
     };
     app.awake.set(true);
-    let pushed = (app.clone(), request.clone());
-    tokio::spawn(async move {
-        let (app, request) = pushed;
-        let outcome = app.push.notify(&request).await;
-        if let Err(e) = &outcome {
-            println!("[push] {}: nobody notified: {e}", request.id);
-        }
-        app.store.update(&request.id, |r| store::mark_pushed(r, &outcome, now_ms()));
-    });
+    tokio::spawn(ring(app.clone(), request.clone()));
     let outcome = tokio::time::timeout(Duration::from_secs(290), rx.wait_for(|r| r.status != Status::Pending)).await;
     let status = match outcome {
         Ok(Ok(result)) => result.status,
@@ -758,12 +750,7 @@ async fn sudo_setup(State(app): Shared, headers: axum::http::HeaderMap) -> ApiRe
     let request = app.store.create_sudo(crate::sudo::Ask::setup(user, host));
     println!("[sudo] {}: setup", request.id);
     app.awake.set(true);
-    let pushed = (app.clone(), request.clone());
-    tokio::spawn(async move {
-        let (app, request) = pushed;
-        let outcome = app.push.notify(&request).await;
-        app.store.update(&request.id, |r| store::mark_pushed(r, &outcome, now_ms()));
-    });
+    tokio::spawn(ring(app.clone(), request.clone()));
     Ok(Json(request))
 }
 
