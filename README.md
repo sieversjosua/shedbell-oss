@@ -141,6 +141,9 @@ The [iOS](apps/ios/README.md), [macOS](apps/mac/README.md), [Linux](apps/linux/R
 and [relay](services/relay/README.md) guides cover their own builds and tests. The host lives
 in `crates/shedbell`. The iOS app links `crates/shedbell-rx` as a static library.
 
+Every git worktree keeps its own build output, up to 10 GB each. `scripts/clean-builds.sh` lists it
+for all worktrees, and `--delete` removes what was not built or run in the last 24 hours.
+
 The [website](site/README.md) includes the source and demo recordings for its
 [landing page videos](site/hero-video/README.md). The app artwork lives in `design/logo`.
 The experiments in `spikes/` are separate from the shipping apps. Use test data and
