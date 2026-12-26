@@ -11,7 +11,8 @@ final class PasskeyQRDetector: @unchecked Sendable {
     var onChange: @MainActor (URL?) -> Void = { _ in }
 
     private static let log = Logger(subsystem: "com.shedbell.app", category: "qr")
-    private let queue = DispatchQueue(label: "com.shedbell.qr", qos: .utility)
+    /// Someone waits for the result. With `.utility` a busy system ran no scan for over 20 s.
+    private let queue = DispatchQueue(label: "com.shedbell.qr", qos: .userInitiated)
     private let lock = NSLock()
     /// Under `lock`: a scan is running or due, and the frame for it with how often it was scanned.
     private var busy = false
