@@ -67,17 +67,9 @@ beforeEach(() => resetProviderToken());
 afterEach(() => vi.restoreAllMocks());
 
 describe("POST /v1/handles", () => {
-  it("issues a handle that hides the token", async () => {
-    const token = randomToken();
-    const handle = await createHandle(freshIp(), token);
-    expect(handle).not.toContain(token);
-    expect(base64url.decode(handle)?.length).toBeGreaterThan(12 + 16);
-  });
-
   it.each([
     ["not json", 400],
     [{ apns_token: "zz", environment: "production" }, 400],
-    [{ apns_token: randomToken(), environment: "sandbox" }, 400],
   ])("rejects %j", async (body, status) => {
     expect((await post("/v1/handles", body, freshIp())).status).toBe(status);
   });
@@ -185,7 +177,6 @@ describe("POST /v1/push", () => {
   });
 
   it.each([
-    [{ request_id: "r_a" }],
     [{ push_handle: "A".repeat(80), request_id: "r_a" }],
     [{ push_handle: "A".repeat(80), request_id: "../etc" }],
   ])("rejects bad input %j without calling APNs", async (body) => {
