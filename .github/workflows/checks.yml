@@ -81,7 +81,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup target add aarch64-apple-ios-sim
       - run: command -v xcodegen || brew install xcodegen
-      # Without diagnostics: after a failed test Xcode tried to collect them for up to ten minutes.
       - name: Unit tests
         working-directory: apps/ios
         run: |
@@ -89,7 +88,7 @@ jobs:
           device=$(xcrun simctl list devices available --json |
             jq -r '[.devices | to_entries[] | select(.key | contains(".iOS-")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
           xcodebuild -project Shedbell.xcodeproj -scheme Shedbell -destination "id=$device" \
-            -derivedDataPath build -only-testing:ShedbellTests -collect-test-diagnostics never test
+            -derivedDataPath build -only-testing:ShedbellTests test
 
   relay:
     name: Push relay
