@@ -1,7 +1,7 @@
 //! HTTP APIs: local (agents, via MCP) and the phone's, served on the tailnet (Tailscale identity)
 //! and on the local network (pinned TLS + device token). See docs/protocol.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +28,8 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 const REMOTE_IDLE_MS: u64 = 2 * 60 * 1000;
 const REMOTE_SWEEP: Duration = Duration::from_secs(15);
 const EXPIRY_SWEEP: Duration = Duration::from_secs(20);
+/// Closed requests an inbox gets: as many as the apps show (`historyLimit` in InboxModel.swift).
+const PHONE_HISTORY: usize = 20;
 
 pub struct App {
     pub store: Store,
@@ -407,23 +409,25 @@ async fn changes(State(app): Shared, Query(q): Query<ChangesQuery>) -> Json<serd
     Json(serde_json::json!({ "version": version }))
 }
 
-/// The phone's list: like the local one (agent requests only), but the pending requests in it
-/// count as seen.
+/// The phone's list: like the local one (agent requests only), plus the long poll. Listing a request
+/// doesn't mark it seen: Mac apps poll this around the clock with nobody looking.
 async fn phone_list(State(app): Shared, Query(q): Query<ListQuery>) -> impl IntoResponse {
     let revision = app.store.revision_after(q.since).await;
-    let now = now_ms();
-    let requests = app.store.list(q.all == Some(1));
-    let requests = requests
-        .into_iter()
-        .filter(|r| r.kind == Kind::Agent)
-        .map(|r| match r.status {
-            Status::Pending => app.store.update(&r.id, |r| store::mark_seen(r, now)).unwrap_or(r),
-            _ => r,
-        })
-        .collect::<Vec<_>>();
+    let Json(mut requests) = list(State(app), Query(q)).await;
+    drop_old_closed(&mut requests);
     ([("x-shedbell-revision", revision.to_string())], Json(requests))
 }
 
+/// Keeps every pending request and the `PHONE_HISTORY` closed most recently, in the order given.
+/// Of those closed at the same moment the first ones stay, as in the apps.
+fn drop_old_closed(requests: &mut Vec<Request>) {
+    let mut closed: Vec<&Request> = requests.iter().filter(|r| r.status != Status::Pending).collect();
+    closed.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
+    let old: HashSet<String> = closed.into_iter().skip(PHONE_HISTORY).map(|r| r.id.clone()).collect();
+    requests.retain(|r| !old.contains(&r.id));
+}
+
+/// The apps fetch a single request only once the human opened it, so this marks it seen.
 async fn fetch(State(app): Shared, Path(id): Path<String>) -> ApiResult<Request> {
     app.store.update(&id, |r| store::mark_seen(r, now_ms())).map(Json).ok_or(not_found())
 }
@@ -733,20 +737,113 @@ mod lan_tests {
         reqwest::Client::builder().tls_backend_preconfigured(config).build().unwrap()
     }
 
+    fn test_app(store: Store, lan: Arc<Lan>, home: &std::path::Path) -> Arc<App> {
+        Arc::new(App {
+            store,
+            sessions: Sessions::new(crate::window::WindowWatcher::idle()),
+            push: Push::load_from(home),
+            awake: crate::power::StayAwake::default(),
+            tailscale: Tailscale::new(),
+            lan,
+            phone: Mutex::default(),
+        })
+    }
+
+    /// The Mac app polls every machine's list around the clock.
+    #[tokio::test]
+    async fn an_open_inbox_neither_sees_requests_nor_fills_the_journal() {
+        let home = std::env::temp_dir().join(format!("shedbell-inbox-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&home).unwrap();
+        let journal = home.join("requests.jsonl");
+        let lines = || std::fs::read_to_string(&journal).unwrap().lines().count();
+        let app = test_app(Store::with_history(journal.clone()), Arc::new(Lan::load(home.join("lan"), 0)), &home);
+        let input = serde_json::from_value::<CreateRequest>(serde_json::json!({"reason": "GitHub sign-in"})).unwrap();
+        let id = app.store.create(input, Kind::Agent).id;
+        assert_eq!(lines(), 1, "its creation");
+
+        // Ten fetches, a minute apart: `seen_at`, if set, is moved back instead of waiting.
+        for _ in 0..10 {
+            let _ = phone_list(State(app.clone()), Query(ListQuery { all: Some(1), since: None })).await;
+            app.store.update(&id, |r| {
+                r.seen_at = r.seen_at.map(|t| t - 60_000);
+                store::Change::Quiet
+            });
+        }
+        assert_eq!((lines(), app.store.get(&id).unwrap().seen_at), (1, None));
+
+        let Json(opened) = fetch(State(app.clone()), Path(id)).await.unwrap();
+        assert!(opened.seen_at.is_some());
+        assert_eq!(lines(), 2, "opening it is journaled");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn the_inbox_gets_every_pending_request_and_the_closed_ones_it_shows() {
+        let home = std::env::temp_dir().join(format!("shedbell-inbox-size-{}-{}", std::process::id(), now_ms()));
+        let app = test_app(Store::default(), Arc::new(Lan::load(home.join("lan"), 0)), &home);
+        let start = now_ms() - 10_000_000;
+        // `closed_at`: minutes after `start`, pending if none.
+        let add = |kind: Kind, created: u64, closed_at: Option<u64>| {
+            let input = serde_json::from_value::<CreateRequest>(serde_json::json!({
+                "reason": "Sign in to the example.com dashboard so the deploy can go on",
+                "app": "Google Chrome", "title": "Sign in to Example", "agent": "Claude Code in example-project",
+            }));
+            let id = app.store.create(input.unwrap(), kind).id;
+            app.store.update(&id, |r| {
+                r.created_at = start + created;
+                r.updated_at = start + closed_at.map_or(created, |m| m * 60_000);
+                r.pushed_at = Some(r.created_at);
+                if closed_at.is_some() {
+                    r.status = Status::Resolved;
+                    r.note = Some("Signed in, the dashboard is open".into());
+                }
+                store::Change::Quiet
+            });
+            id
+        };
+        // Older than every closed one, as a request nobody got to is.
+        let forgotten = add(Kind::Agent, 0, None);
+        // 100 closed in another order than created, up to three at the same moment, as when they
+        // expire. Of the three that compete for the 20th place, number 94 was created last.
+        let closed_at = |n: u64| n * 37 % 100 / 3;
+        let closed: Vec<String> = (0..100).map(|n| add(Kind::Agent, 1 + n, Some(closed_at(n)))).collect();
+        let waiting = [add(Kind::Agent, 200, None), add(Kind::Agent, 201, None)];
+        // Remote sessions aren't listed, so they don't take a place either.
+        for n in 0..5 {
+            add(Kind::Remote, 300 + n, Some(100 + n));
+        }
+
+        let query = |all| Query(ListQuery { all, since: None });
+        let fetched = phone_list(State(app.clone()), query(Some(1))).await.into_response();
+        let body = axum::body::to_bytes(fetched.into_body(), usize::MAX).await.unwrap();
+        let ids = |list: &[Request]| list.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let recent = (0..100).rev().filter(|n| closed_at(*n) > 26 || *n == 94).map(|n| closed[n as usize].clone());
+        let expected: Vec<String> =
+            [waiting[1].clone(), waiting[0].clone()].into_iter().chain(recent).chain([forgotten.clone()]).collect();
+        assert_eq!(expected.len(), 23);
+
+        // The agents' CLI still gets everything, and so does whoever asks for one by id.
+        let Json(complete) = list(State(app.clone()), query(Some(1))).await;
+        assert_eq!(complete.len(), 103);
+        assert!(closed.iter().all(|id| app.store.get(id).is_some()));
+        let before = serde_json::to_vec(&complete).unwrap().len();
+
+        assert_eq!(ids(&serde_json::from_slice::<Vec<Request>>(&body).unwrap()), expected, "newest first");
+        assert!(body.len() * 4 < before, "{} of {before} bytes", body.len());
+
+        let pending = phone_list(State(app.clone()), query(None)).await.into_response();
+        let pending = axum::body::to_bytes(pending.into_body(), usize::MAX).await.unwrap();
+        let pending: Vec<Request> = serde_json::from_slice(&pending).unwrap();
+        assert_eq!(ids(&pending), [waiting[1].clone(), waiting[0].clone(), forgotten]);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[tokio::test]
     async fn enroll_with_a_pairing_code_then_use_the_token() {
         let home = std::env::temp_dir().join(format!("shedbell-lan-api-{}-{}", std::process::id(), now_ms()));
         let lan = Arc::new(Lan::load(home.join("lan"), 0));
         lan.set_listening(true, None);
-        let app = Arc::new(App {
-            store: Store::default(),
-            sessions: Sessions::new(crate::window::WindowWatcher::idle()),
-            push: Push::load_from(&home),
-            awake: crate::power::StayAwake::default(),
-            tailscale: Tailscale::new(),
-            lan: lan.clone(),
-            phone: Mutex::default(),
-        });
+        let app = test_app(Store::default(), lan.clone(), &home);
         let pending = app
             .store
             .create(serde_json::from_value::<CreateRequest>(serde_json::json!({"reason": "GitHub sign-in"})).unwrap(), Kind::Agent);
@@ -806,7 +903,9 @@ mod lan_tests {
         let requests: Vec<Request> = listed.json().await.unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].id, pending.id);
-        assert!(requests[0].seen_at.is_some(), "the phone's list marks pending requests seen");
+        assert_eq!(requests[0].seen_at, None, "an inbox polling the list is nobody looking at it");
+        let opened = client.get(format!("{base}/v1/requests/{}", pending.id)).bearer_auth(&token).send().await.unwrap();
+        assert!(opened.json::<Request>().await.unwrap().seen_at.is_some(), "opening the request marks it seen");
         let info: serde_json::Value =
             client.get(format!("{base}/v1/lan")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
         assert_eq!(info["sid"], identity.sid.as_str());

@@ -43,7 +43,7 @@ equal the shed owner's. Others get 403.
 
 | method | path | body | response |
 |---|---|---|---|
-| GET | `/v1/requests` | – | `[Request]` of kind `agent`, newest first, `pending` ones only unless `?all=1` |
+| GET | `/v1/requests` | – | `[Request]` of kind `agent`, newest first: the `pending` ones, with `?all=1` also the 20 closed most recently (all the apps show) |
 | GET | `/v1/changes?after=` | – | `{version}`: long poll for inboxes. Answers once a request was created or closed since version `after`, else after 25 s; at once without `after`. Then fetch `/v1/requests`. |
 | POST | `/v1/remote` | `{app?, title?, device?}` | `Request` of kind `remote` (see "Remote sessions") |
 | GET | `/v1/requests/{id}` | – | `Request` |
@@ -397,8 +397,10 @@ The shed records what it knows about each request reaching the human, so an agen
 silence:
 
 - `Request` gains `pushed_at` (ms, last successful push), `push_error` (text, last failed push, cleared on
-  success), `seen_at` (ms, last time a phone fetched it: `GET /v1/requests/{id}` or a list that included it
-  while pending), `session_at` (ms, last session start). All optional, `null` until they happen.
+  success), `seen_at` (ms, last time the human opened it while pending: `GET /v1/requests/{id}` or a session
+  start), `session_at` (ms, last session start). All optional, `null` until they happen. Lists don't count
+  as seen, because inboxes poll them with nobody looking. So an app fetches a request by id only once the
+  human opened it.
 - `/v1/status` gains `phone: {last_contact_at, via: "tailnet" | "lan" | null, last_trouble?}`: the last
   authenticated request from any phone (since the daemon started), `lan: {enabled, port, addresses,
   devices, last_contact_at, error?}` (`lan.last_contact_at`: newest `last_seen_at` of the enrolled devices,
@@ -458,7 +460,7 @@ shedbell://pair?v=1&host=<MagicDNS name>&ip=<tailnet IPv4>&name=<shed display na
 |---|---|---|
 | GET | `/v1/status` | `{version, tailscale: {ok, ip, host, owner, error?}, permissions: {screen_recording, accessibility}, push: {mode: "relay"\|"direct"\|"off", devices}, pending, session_active, session_request, stay_awake: {while_agents, agents_working}, phone, lan}` (`phone`, `lan`, `session_request`: see Phone contact and delivery) |
 | GET | `/v1/pairing` | `{url}`: the pairing URL above |
-| GET | `/v1/requests` | `[Request]`, pending only (`?all=1` for history); same shape as on the tailnet |
+| GET | `/v1/requests` | `[Request]`, pending only (`?all=1` for every closed one the daemon has in memory too); same shape as on the tailnet |
 | GET | `/v1/doctor` | Linux only: `[{name, ok, fix}]`, what `shedbell doctor` prints |
 
 - `/v1/status` always answers, also while Tailscale is down (`tailscale.ok: false` + `error`); `/v1/pairing`

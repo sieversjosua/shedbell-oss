@@ -17,8 +17,8 @@ const HISTORY_LOAD: usize = 50;
 /// from another app.
 const OPENED_GRACE_MS: u64 = 10 * 60 * 1000;
 
-/// A phone fetching a request is journaled the first time, then at most this often: the app
-/// polls, and every journal line stays on disk.
+/// Opening a request, or waiting for it, is journaled the first time, then at most this often: apps
+/// and agents repeat both, and every journal line stays on disk.
 const SEEN_JOURNAL_MS: u64 = 60_000;
 
 /// How far back, and how many, closed requests a take-back names. iOS drops some of these pushes, so
@@ -46,7 +46,7 @@ pub fn mark_pushed(request: &mut Request, outcome: &Result<(), String>, now: u64
     Change::Journal
 }
 
-/// A phone fetched the request (or a list that included it). Only pending requests count.
+/// The human opened the request in an app, which then fetched it by id. Only pending requests count.
 pub fn mark_seen(request: &mut Request, now: u64) -> Change {
     if request.status != Status::Pending {
         return Change::None;
