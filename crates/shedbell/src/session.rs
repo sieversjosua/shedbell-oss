@@ -1105,6 +1105,7 @@ impl Peer {
                     if self.small_leaving {
                         self.echo.add(Instant::now(), t.destination, &t.contents);
                     }
+                    self.echo.add_opening(Instant::now(), t.destination, &t.contents);
                 }
                 Output::Event(event) => self.on_event(event)?,
             }
@@ -1133,6 +1134,11 @@ impl Peer {
     }
 
     fn on_event(&mut self, event: Event) -> Result<(), String> {
+        // Only now is it certain that the channels are open on the phone's end too: it still waits for
+        // a confirmation when they open here.
+        if matches!(event, Event::ChannelData(_)) {
+            self.echo.opened();
+        }
         let stats = &self.stats;
         match event {
             Event::MediaAdded(added) => {
