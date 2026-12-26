@@ -13,11 +13,58 @@ final class PasskeyQRDetectorTests: XCTestCase {
         detector.offer(try frame(nil))
         try await Task.sleep(for: .milliseconds(100))
         detector.offer(try frame("FIDO:/123456789"))
-        try await wait(for: 30) { !links.isEmpty }
+        try await wait(for: 10) { !links.isEmpty }
         XCTAssertEqual(links, [URL(string: "FIDO:/123456789")])
         detector.offer(try frame(nil))
-        try await wait(for: 30) { links.count > 1 }
+        try await wait(for: 10) { links.count > 1 }
         XCTAssertEqual(links.last, .some(nil), "gone with the code")
+    }
+
+    /// Nothing comes after the dialog's last frame, so one missed or failed scan mustn't be the end.
+    func testScansAFrameAtRestAgainAfterAMiss() async throws {
+        let link = try XCTUnwrap(URL(string: "FIDO:/123456789"))
+        let scans = Counter()
+        let detector = PasskeyQRDetector(interval: 0.01) { _ in
+            switch scans.next() {
+            case 1: return nil
+            case 2: throw CocoaError(.featureUnsupported)
+            default: return link
+            }
+        }
+        var links: [URL?] = []
+        detector.onChange = { links.append($0) }
+        detector.offer(try frame(nil))
+        try await wait(for: 10) { !links.isEmpty }
+        XCTAssertEqual(links, [link])
+    }
+
+    /// A window at rest without a code must not be scanned forever.
+    func testLeavesAFrameWithoutACodeAloneAfterAWhile() async throws {
+        let scans = Counter()
+        let detector = PasskeyQRDetector(interval: 0.01) { _ in
+            _ = scans.next()
+            return nil
+        }
+        detector.offer(try frame(nil))
+        try await wait(for: 10) { scans.count == PasskeyQRDetector.maxScans }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(scans.count, PasskeyQRDetector.maxScans)
+        detector.offer(try frame(nil))
+        try await wait(for: 10) { scans.count == 2 * PasskeyQRDetector.maxScans }
+        XCTAssertEqual(scans.count, 2 * PasskeyQRDetector.maxScans, "a new frame starts over")
+    }
+
+    /// Counts the scans, which run on the detector's queue.
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        var count: Int { lock.withLock { value } }
+        func next() -> Int {
+            lock.withLock {
+                value += 1
+                return value
+            }
+        }
     }
 
     private func wait(for seconds: TimeInterval, _ condition: () -> Bool) async throws {
