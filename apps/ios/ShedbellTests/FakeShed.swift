@@ -11,6 +11,9 @@ final class FakeShed: ShedService, @unchecked Sendable {
     private var failure: ShedError?
     private var delay: Duration
     private var _resolved: [String] = []
+    private var _declined: [String] = []
+    private var _sudo: SudoRequest?
+    private var _sudoAnswers: [PasskeyAnswer] = []
     private var _remoteStarts = 0
     private var _lookups = 0
     private var _stream: [StreamEvent]?
@@ -34,6 +37,14 @@ final class FakeShed: ShedService, @unchecked Sendable {
     }
 
     var resolved: [String] { lock.withLock { _resolved } }
+    var declined: [String] { lock.withLock { _declined } }
+    var sudoAnswers: [PasskeyAnswer] { lock.withLock { _sudoAnswers } }
+
+    /// A command waits for root, or the setup of its key.
+    func sudo(_ request: SudoRequest) {
+        lock.withLock { _sudo = request }
+    }
+
     var lookups: Int { lock.withLock { _lookups } }
     var remoteStarts: Int { lock.withLock { _remoteStarts } }
 
@@ -80,6 +91,9 @@ final class FakeShed: ShedService, @unchecked Sendable {
         }
     }
 
+    /// Session connections that don't open fail like everything else.
+    fileprivate var failing: ShedError? { lock.withLock { failure } }
+
     private func answer() async throws -> [HelpRequest] {
         let (delay, failure, requests) = lock.withLock { (self.delay, self.failure, self.requests) }
         if delay > .zero { try await Task.sleep(for: delay) }
@@ -103,7 +117,27 @@ final class FakeShed: ShedService, @unchecked Sendable {
         lock.withLock { _resolved.append(requestID) }
     }
 
-    func decline(requestID: String, note: String?) async throws {}
+    func decline(requestID: String, note: String?) async throws {
+        try lock.withLock {
+            if let failure { throw failure }
+            _declined.append(requestID)
+        }
+    }
+
+    func sudo(requestID: String) async throws -> SudoRequest {
+        try lock.withLock {
+            guard let _sudo else { throw failure ?? .notFound }
+            return _sudo
+        }
+    }
+
+    func answerSudo(requestID: String, _ answer: PasskeyAnswer) async throws {
+        try lock.withLock {
+            if let failure { throw failure }
+            _sudoAnswers.append(answer)
+        }
+    }
+
     func clipboard(requestID: String) async throws -> String? {
         let (copied, failure) = lock.withLock { (_copied, self.failure) }
         if let failure { throw failure }
@@ -149,7 +183,7 @@ private final class FakeTransport: SessionTransport {
     }
 
     func open(playout: PlayoutBuffer, onEvent: @escaping @Sendable (StreamEvent) -> Void) async throws {
-        guard let events = shed.opened(onEvent) else { throw ShedError.unreachable }
+        guard let events = shed.opened(onEvent) else { throw shed.failing ?? ShedError.unreachable }
         events.forEach(onEvent)
     }
 
@@ -161,8 +195,10 @@ func pending(_ id: String, at seconds: TimeInterval) -> HelpRequest {
     HelpRequest(id: id, status: .pending, reason: id, createdAt: Date(timeIntervalSince1970: seconds))
 }
 
-func closed(_ id: String, at seconds: TimeInterval) -> HelpRequest {
+func closed(
+    _ id: String, at seconds: TimeInterval, status: HelpRequest.Status = .resolved, expired: Bool = false
+) -> HelpRequest {
     HelpRequest(
-        id: id, status: .resolved, reason: id, createdAt: Date(timeIntervalSince1970: seconds - 60),
-        updatedAt: Date(timeIntervalSince1970: seconds))
+        id: id, status: status, reason: id, createdAt: Date(timeIntervalSince1970: seconds - 60),
+        updatedAt: Date(timeIntervalSince1970: seconds), expired: expired)
 }

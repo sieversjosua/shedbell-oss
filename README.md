@@ -98,6 +98,15 @@ the shed's browser can answer with its own.
 The shed needs write access to `/dev/uhid`. `scripts/install-linux.sh` prints the command, and
 `shedbell doctor` checks it. Macs don't support this yet.
 
+## Approve sudo commands on your iPhone
+
+On a Linux shed, you can review each command, its arguments and the accounts involved before
+approving it with Face ID or Touch ID. Each approval works once. The agent never needs your
+sudo password.
+
+The regular installer leaves sudo alone. Read the [setup and recovery instructions](apps/linux/README.md#sudo-on-the-iphone)
+before enabling the plugin. Keep another way to administer the shed if the phone is unavailable.
+
 ## What leaves the host
 
 The Rust daemon checks the Tailscale login of incoming devices. A paired phone can view and

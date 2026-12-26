@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::clipboard::Enter;
 use crate::keyboard::Keyboard;
 use crate::pointer::Pointer;
 use crate::protocol::{Button, InputMessage, Key, Modifier, PointerPhase, ScrollPhase};
@@ -96,9 +97,12 @@ impl Injector {
             // The session types logins field by field (it checks each field first).
             InputMessage::Login { .. } | InputMessage::Bye | InputMessage::Passkeys | InputMessage::Passkey(_) => return Err("goes through the session".into()),
             InputMessage::Paste { s } => {
-                crate::clipboard::paste(&s, CLIPBOARD_RESTORE_AFTER, || {
-                    let mods = chord(Key::Char('v'), &[Modifier::Cmd]);
-                    self.keyboard()?.press(Key::Char('v'), &mods)
+                crate::clipboard::paste(&s, CLIPBOARD_RESTORE_AFTER, |enter| match enter {
+                    Enter::Shortcut => {
+                        let mods = chord(Key::Char('v'), &[Modifier::Cmd]);
+                        self.keyboard()?.press(Key::Char('v'), &mods)
+                    }
+                    Enter::Typed => self.keyboard()?.type_text(&s),
                 })?;
             }
             InputMessage::Key { k, mods } => self.keyboard()?.press(k, &chord(k, &mods))?,
