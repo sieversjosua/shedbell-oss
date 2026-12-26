@@ -60,6 +60,8 @@ mod status;
 mod store;
 mod sudo;
 mod tailscale;
+#[cfg(any(target_os = "linux", test))]
+mod tool;
 #[cfg(target_os = "linux")]
 #[path = "linux/vaapi.rs"]
 mod vaapi;
