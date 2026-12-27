@@ -42,8 +42,6 @@ pub fn init_core_graphics() {
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 const KEYFRAME_MIN_GAP: Duration = Duration::from_millis(300);
 const MAX_KEYFRAME_RETRIES: u32 = 3;
-const LOW_BITRATE: i32 = 500_000;
-const HALF_RATE_INTERVAL: Duration = Duration::from_millis(30);
 
 /// Encoder watchdog: VideoToolbox sometimes stops producing output (another app grabbed the
 /// hardware encoder, a GPU reset) and never recovers on its own. These failures all show up on the
@@ -83,6 +81,9 @@ struct EncoderState {
     keyframe_retries: u32,
     /// Most recent capture, kept to answer keyframe requests on a static window.
     last_surface: Option<(IOSurface, CMTime, Instant)>,
+    /// Nothing came out for `last_surface`: on a slow connection the encoder drops pictures it has
+    /// no bits for. If the page then stands still, no other picture would bring that change.
+    unsent: bool,
 }
 
 impl EncoderState {
@@ -301,6 +302,7 @@ impl Pipeline {
                 last_encoded: None,
                 keyframe_retries: 0,
                 last_surface: None,
+                unsent: false,
             }),
             stats,
             frames,
@@ -349,22 +351,17 @@ impl Pipeline {
                     // count toward the encoder watchdog or keyframe spacing.
                     let captured = captured.max(started);
                     state.follow_target(self.stats.target_bitrate.load(Ordering::Relaxed));
-                    // Below ~1.2 Mbps, halve the frame rate so each frame keeps enough bits to stay legible.
-                    let skip = state.bitrate < LOW_BITRATE
-                        && state.last_encoded.is_some_and(|t| captured.duration_since(t) < HALF_RATE_INTERVAL);
-                    if !skip {
-                        let started = Instant::now();
-                        self.encode(&mut state, &surface, pts, captured, capture_us);
-                        if started.elapsed() > SLOW_ENCODE {
-                            println!("[capture] encoder stalled {:?} (another app may be using it)", started.elapsed());
-                        }
+                    let started = Instant::now();
+                    self.encode(&mut state, &surface, pts, captured, capture_us);
+                    if started.elapsed() > SLOW_ENCODE {
+                        println!("[capture] encoder stalled {:?} (another app may be using it)", started.elapsed());
                     }
                     state.last_surface = Some((surface, pts, captured));
                 }
                 None => {
-                    if !self.stats.force_keyframe.load(Ordering::Relaxed)
-                        || state.last_encoded.is_some_and(|t| t.elapsed() < REFRESH_AFTER)
-                    {
+                    let refresh = self.stats.force_keyframe.load(Ordering::Relaxed)
+                        && state.last_encoded.is_none_or(|t| t.elapsed() >= REFRESH_AFTER);
+                    if !refresh && !state.unsent {
                         continue;
                     }
                     let Some((surface, pts, at)) = state.last_surface.take() else { continue };
@@ -440,6 +437,7 @@ impl Pipeline {
         state.failing_since = None;
         state.failures = 0;
         state.errors = 0;
+        state.unsent = false;
         let (data, keyframe) =
             avcc_to_annexb(&encoded.data, params.nal_unit_header_length as usize, &params.parameter_sets);
         if keyframe {
@@ -454,6 +452,7 @@ impl Pipeline {
 
     /// Watchdog bookkeeping for an encode that produced nothing usable.
     fn encode_failed(&self, state: &mut EncoderState, captured: Instant, error: bool) {
+        state.unsent = true;
         let since = *state.failing_since.get_or_insert(captured);
         state.failures += 1;
         state.errors = if error { state.errors + 1 } else { 0 };
@@ -683,6 +682,57 @@ mod tests {
         // The channel closes when the encoder thread releases the last pipeline reference.
         assert!(tokio::time::timeout(Duration::from_secs(2), frames.recv()).await.unwrap().is_none());
         encoder.join().unwrap();
+    }
+
+    /// Several frames' worth of time without a new picture; what came out meanwhile.
+    fn come_out(h: &mut Harness) -> Vec<Frame> {
+        std::thread::sleep(Duration::from_millis(300));
+        std::iter::from_fn(|| h.frames.try_recv().ok()).collect()
+    }
+
+    fn show(h: &mut Harness) -> Instant {
+        let captured = Instant::now();
+        let surface = IOSurface::create(SHAPE.width as usize, SHAPE.height as usize, BGRA, 4).unwrap();
+        *h.pipeline.slot.lock().unwrap() =
+            Some(Pending { surface, pts: CMTime::new(h.next_pts, 60), captured, capture_us: 0 });
+        h.next_pts += 1;
+        h.pipeline.ready.notify_one();
+        captured
+    }
+
+    /// The encoder drops a picture and the page stands still: the picture still comes, once.
+    #[test]
+    fn a_dropped_last_picture_is_sent_later() {
+        let mut h = Harness::start();
+        show(&mut h);
+        assert_eq!(come_out(&mut h).len(), 1);
+        assert!(come_out(&mut h).is_empty(), "a sent picture isn't repeated");
+
+        h.stats.simulate_stall.store(true, Ordering::Relaxed);
+        show(&mut h);
+        assert!(come_out(&mut h).is_empty(), "dropped");
+        h.stats.simulate_stall.store(false, Ordering::Relaxed);
+        assert_eq!(come_out(&mut h).len(), 1, "nothing else would have shown the change");
+        assert!(come_out(&mut h).is_empty(), "only once");
+        h.stop();
+    }
+
+    /// The encoder drops a picture and a newer one follows: only that one is sent.
+    #[test]
+    fn a_newer_picture_replaces_a_dropped_one() {
+        let mut h = Harness::start();
+        show(&mut h);
+        assert_eq!(come_out(&mut h).len(), 1);
+
+        h.stats.simulate_stall.store(true, Ordering::Relaxed);
+        show(&mut h);
+        std::thread::sleep(Duration::from_millis(20));
+        h.stats.simulate_stall.store(false, Ordering::Relaxed);
+        let newer = show(&mut h);
+        let sent = come_out(&mut h);
+        assert_eq!(sent.iter().filter(|f| f.captured == newer).count(), 1);
+        assert_eq!(sent.last().map(|f| f.captured), Some(newer), "the newest picture stays");
+        h.stop();
     }
 
     /// `encode_stall`: the hardware encoder goes silent. Expect a hardware restart after 2 s, then a
