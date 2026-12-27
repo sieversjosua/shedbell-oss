@@ -383,11 +383,11 @@ input coordinates map to the region shown.
   fields like split one-time-code inputs only accept as a paste. The pasted text is marked secret for
   clipboard managers. On a Mac it isn't offered to the person's other devices, and everything that was on the
   clipboard comes back, or only its text if that is more than 64 MB or its app takes longer than 300 ms to
-  hand it over. On Linux the shortcut is Ctrl+V, in
+  hand it over (its text is waited for without a limit). On Linux the shortcut is Ctrl+V, in
   terminals Ctrl+Shift+V (and `c` + `cmd` Ctrl+Shift+C, since Ctrl+C would interrupt the program there).
-  If the app that owns the previous clipboard doesn't
-  hand it over within 2 s, `s` is typed and the clipboard stays as it is. Over 200 characters or with line
-  breaks it is pasted after 10 s instead, and the clipboard is empty afterwards.
+  Also only on Linux: if the app that owns the previous clipboard doesn't hand it over within 2 s, `s` is
+  typed and the clipboard stays as it is. Over 200 characters or with line breaks it is pasted after 10 s
+  instead, and the clipboard is empty afterwards.
 - A click is `down` then `up` at the same position. `button` is optional (default `left`). The shed
   counts presses within 400 ms and 6 pt as double/triple clicks, so the app just sends two clicks.
 - The video does not include the mouse cursor; the app draws it locally at the position it last sent

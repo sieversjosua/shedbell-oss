@@ -3,7 +3,13 @@
 //!
 //! Content is never logged. Password-manager entries (marked concealed or transient by the
 //! nspasteboard.org convention) are never offered.
+//!
+//! `NSPasteboard` can't be used from several threads at once: that crashes the process. And reading may
+//! wait for the app that owns the content for as long as it hangs. So the daemon itself only asks for the
+//! change count; content is read and written by a helper, `shedbell clipboard …`, that ends right after.
 
+use std::io::{self, Read, Write};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
@@ -44,7 +50,7 @@ pub enum Copied {
     TooLong,
 }
 
-/// Reads the clipboard. Blocking (an IPC to the pasteboard server); call off the async runtime.
+/// Reads the clipboard. Blocking (a helper process); call off the async runtime.
 pub fn read() -> Copied {
     CLIPBOARD.read()
 }
@@ -58,6 +64,39 @@ fn clean(raw: &str) -> Copied {
     } else {
         Copied::Text(text.to_string())
     }
+}
+
+/// `shedbell clipboard read|save|write NAME [AT_MOST]`: what the daemon's helper does. NAME is empty
+/// for the human's clipboard.
+pub fn helper(args: &[String]) -> io::Result<()> {
+    let output = &mut io::stdout().lock();
+    let usage = || io::Error::new(io::ErrorKind::InvalidInput, "clipboard read|save|write NAME [AT_MOST]");
+    let [what, name, rest @ ..] = args else { return Err(usage()) };
+    autoreleasepool(|_| {
+        let board = if name.is_empty() {
+            NSPasteboard::generalPasteboard()
+        } else {
+            NSPasteboard::pasteboardWithName(&NSString::from_str(name))
+        };
+        match what.as_str() {
+            "read" => match read_text(&board) {
+                Copied::Text(text) => send(output, &[vec![(TEXT.into(), text.into_bytes())]]),
+                Copied::Nothing => send(output, &[]),
+                Copied::TooLong => send(output, &[vec![]]),
+            },
+            "save" => {
+                let at_most = rest.first().and_then(|n| n.parse().ok()).ok_or_else(usage)?;
+                let items = board.pasteboardItems().map(|items| items.to_vec()).unwrap_or_default();
+                send(output, &items.iter().map(|item| text_only(item)).collect::<Vec<_>>())?;
+                all(&items, at_most).map_or(Ok(()), |all| send(output, &all))
+            }
+            "write" => {
+                let count = write(&board, &receive(&mut io::stdin().lock())?).ok_or_else(|| io::Error::other("not taken"))?;
+                output.write_all(&(count as u64).to_le_bytes())
+            }
+            _ => Err(usage()),
+        }
+    })
 }
 
 /// Pastes like a person would: puts `text` on the clipboard, lets `press` send the shortcut, and
@@ -105,85 +144,69 @@ impl Clipboard {
         }
     }
 
-    fn with_board<T>(&self, f: impl FnOnce(&NSPasteboard) -> T) -> T {
+    /// The only thing the daemon asks the clipboard itself, one thread at a time.
+    fn change_count(&self) -> isize {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         autoreleasepool(|_| match &self.name {
-            None => f(&NSPasteboard::generalPasteboard()),
-            Some(name) => f(&NSPasteboard::pasteboardWithName(&NSString::from_str(name))),
+            None => NSPasteboard::generalPasteboard().changeCount(),
+            Some(name) => NSPasteboard::pasteboardWithName(&NSString::from_str(name)).changeCount(),
         })
     }
 
-    fn change_count(&self) -> isize {
-        self.with_board(|board| board.changeCount())
+    fn helper(&self, what: &str, at_most: usize) -> io::Result<Child> {
+        let mut command = Command::new(std::env::current_exe()?);
+        #[cfg(test)]
+        command.args(["clipboard::tests::helper", "--exact", "--ignored", "--nocapture", "--"]);
+        #[cfg(not(test))]
+        command.arg("clipboard");
+        command.args([what, self.name.as_deref().unwrap_or_default(), &at_most.to_string()]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()
     }
 
     fn read(&self) -> Copied {
-        self.with_board(|board| {
-            if board.types().is_none_or(|types| types.to_vec().iter().any(|t| is_private(&t.to_string()))) {
-                return Copied::Nothing;
-            }
-            match board.stringForType(&NSString::from_str(TEXT)) {
-                Some(text) if text.length() > MAX_RAW_UNITS => Copied::TooLong,
-                Some(text) => clean(&text.to_string()),
-                None => Copied::Nothing,
-            }
-        })
+        let items = self.helper("read", 0).and_then(|mut helper| {
+            let items = helper.stdout.take().map_or(Ok(Vec::new()), |mut out| receive(start(&mut out)?));
+            helper.wait().and(items)
+        });
+        match items.unwrap_or_default().into_iter().next() {
+            None => Copied::Nothing,
+            Some(mut item) => item.pop().map_or(Copied::TooLong, |(_, text)| clean(&String::from_utf8_lossy(&text))),
+        }
     }
 
     /// Everything on the clipboard, or only its text if that is more than `at_most` bytes or takes
     /// too long: the app that owns the content may have to produce it first, or hang. Only the text is
     /// waited for however long it takes.
-    fn save(&'static self, at_most: usize) -> Vec<Item> {
+    fn save(&self, at_most: usize) -> Vec<Item> {
+        let Ok(mut helper) = self.helper("save", at_most) else { return Vec::new() };
+        let Some(mut out) = helper.stdout.take() else { return Vec::new() };
         let (found, saved) = mpsc::channel();
         std::thread::spawn(move || {
-            self.with_board(|board| {
-                let items = board.pasteboardItems().map(|items| items.to_vec()).unwrap_or_default();
-                let _ = found.send(items.iter().map(|item| text_only(item)).collect());
-                if let Some(all) = all(&items, at_most) {
-                    let _ = found.send(all);
-                }
-            });
+            let Ok(out) = start(&mut out) else { return };
+            while receive(out).is_ok_and(|items| found.send(items).is_ok()) {}
         });
         let text = saved.recv().unwrap_or_default();
-        saved.recv_timeout(SAVE_WITHIN).unwrap_or(text)
+        let saved = saved.recv_timeout(SAVE_WITHIN).unwrap_or(text);
+        let _ = helper.kill();
+        let _ = helper.wait();
+        saved
     }
 
-    /// Replaces the content; watchers don't announce it. Private content isn't offered to the
-    /// human's other devices.
+    /// Replaces the content; watchers don't announce it.
     fn write(&self, items: &[Item]) -> Result<(), String> {
         self.writing.store(true, Ordering::SeqCst);
-        let private = items.iter().flatten().any(|(kind, _)| is_private(kind));
-        let written = self.with_board(|board| {
-            // Not the count afterwards: that may be a copy the human made in this very moment.
-            let count = board.prepareForNewContentsWithOptions(if private {
-                NSPasteboardContentsOptions::CurrentHostOnly
-            } else {
-                NSPasteboardContentsOptions::empty()
-            });
-            let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
-                .iter()
-                .filter(|item| !item.is_empty())
-                .map(|types| {
-                    let item = NSPasteboardItem::new();
-                    for (kind, data) in types {
-                        item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(kind));
-                    }
-                    ProtocolObject::from_retained(item)
-                })
-                .collect();
-            let written = items.is_empty() || board.writeObjects(&NSArray::from_retained_slice(&items));
-            // Next to formatted text, the system promises more types than were written, and only a
-            // main thread that serves events could keep that: another app asking for one would hang
-            // for two minutes. Reading them here hands them over.
-            for item in board.pasteboardItems().map(|items| items.to_vec()).unwrap_or_default() {
-                for kind in item.types().to_vec() {
-                    let _ = item.dataForType(&kind);
-                }
-            }
-            self.own_count.store(count, Ordering::SeqCst);
-            written
+        let count = self.helper("write", 0).and_then(|mut helper| {
+            let sent = helper.stdin.take().map_or(Ok(()), |mut to| send(&mut to, items));
+            let mut count = [0; 8];
+            let written = helper.stdout.take().map_or(Ok(()), |mut out| start(&mut out)?.read_exact(&mut count));
+            helper.wait().and(sent).and(written).map(|()| u64::from_le_bytes(count) as isize)
         });
+        if let Ok(count) = count {
+            self.own_count.store(count, Ordering::SeqCst);
+        }
         self.writing.store(false, Ordering::SeqCst);
-        written.then_some(()).ok_or_else(|| "the clipboard didn't take the text".into())
+        count.map(|_| ()).map_err(|_| "the clipboard didn't take the text".into())
     }
 
     fn pastes(&self) -> MutexGuard<'_, Pastes<Vec<Item>>> {
@@ -196,11 +219,18 @@ impl Clipboard {
         restore_after: Duration,
         press: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        let ticket = self.pastes().begin(|| self.save(SAVE_AT_MOST));
         // Often a code or a password: clipboard histories leave out what is marked like this.
         let mut item = vec![(TEXT.to_string(), text.as_bytes().to_vec())];
         item.extend(PRIVATE_TYPES.map(|kind| (kind.to_string(), Vec::new())));
-        let pressed = self.write(&[item]).and_then(|()| press());
+        // Held until our text is there, so another paste doesn't take it for the human's.
+        let mut pastes = self.pastes();
+        if self.change_count() != self.own_count.load(Ordering::SeqCst) {
+            pastes.human_copied();
+        }
+        let ticket = pastes.begin(|| self.save(SAVE_AT_MOST));
+        let written = self.write(&[item]);
+        drop(pastes);
+        let pressed = written.and_then(|()| press());
         std::thread::spawn(move || {
             std::thread::sleep(restore_after);
             // Held while restoring, so a paste starting now saves the human's content, not ours.
@@ -242,6 +272,114 @@ impl Clipboard {
             println!("[clipboard] could not start watcher: {e}");
         }
     }
+}
+
+fn read_text(board: &NSPasteboard) -> Copied {
+    loop {
+        let count = board.changeCount();
+        let text = board.stringForType(&NSString::from_str(TEXT));
+        // After the text: while something is being copied, there are no types yet, and the text may
+        // come a moment later.
+        let private = board.types().is_none_or(|types| types.to_vec().iter().any(|t| is_private(&t.to_string())));
+        if board.changeCount() != count {
+            continue;
+        }
+        return match text {
+            Some(_) if private => Copied::Nothing,
+            Some(text) if text.length() > MAX_RAW_UNITS => Copied::TooLong,
+            Some(text) => clean(&text.to_string()),
+            None => Copied::Nothing,
+        };
+    }
+}
+
+/// Replaces the content and returns the change count of that. Private content isn't offered to the
+/// human's other devices.
+fn write(board: &NSPasteboard, items: &[Item]) -> Option<isize> {
+    let private = items.iter().flatten().any(|(kind, _)| is_private(kind));
+    // Not the count afterwards: that may be a copy the human made in this very moment.
+    let count = board.prepareForNewContentsWithOptions(if private {
+        NSPasteboardContentsOptions::CurrentHostOnly
+    } else {
+        NSPasteboardContentsOptions::empty()
+    });
+    let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
+        .iter()
+        .filter(|item| !item.is_empty())
+        .map(|types| {
+            let item = NSPasteboardItem::new();
+            for (kind, data) in types {
+                item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(kind));
+            }
+            ProtocolObject::from_retained(item)
+        })
+        .collect();
+    let written = items.is_empty() || board.writeObjects(&NSArray::from_retained_slice(&items));
+    // Next to formatted text, the system promises more types than were written, and the helper is
+    // gone when another app asks for one. Reading them here hands them over. Unless something new was
+    // copied: that isn't ours to read.
+    if board.changeCount() == count {
+        for item in board.pasteboardItems().map(|items| items.to_vec()).unwrap_or_default() {
+            for kind in item.types().to_vec() {
+                let _ = item.dataForType(&kind);
+            }
+        }
+    }
+    written.then_some(count)
+}
+
+/// Where the helper's answer starts. The tests' helper is a test itself, and the test runner prints first.
+fn start<R: Read>(from: &mut R) -> io::Result<&mut R> {
+    #[cfg(test)]
+    {
+        let (mut last, mut byte) = (Vec::new(), [0]);
+        while !last.ends_with(tests::START) {
+            from.read_exact(&mut byte)?;
+            last.push(byte[0]);
+        }
+    }
+    Ok(from)
+}
+
+/// Between daemon and helper: the number of items, for each the number of its types, for each type
+/// its name and its data, both after their length.
+fn send(to: &mut impl Write, items: &[Item]) -> io::Result<()> {
+    let number = |n: usize| (n as u64).to_le_bytes();
+    let mut to = io::BufWriter::new(to);
+    to.write_all(&number(items.len()))?;
+    for item in items {
+        to.write_all(&number(item.len()))?;
+        for (kind, data) in item {
+            for part in [kind.as_bytes(), data] {
+                to.write_all(&number(part.len()))?;
+                to.write_all(part)?;
+            }
+        }
+    }
+    to.flush()
+}
+
+fn receive(from: &mut impl Read) -> io::Result<Vec<Item>> {
+    fn number(from: &mut impl Read) -> io::Result<u64> {
+        let mut n = [0; 8];
+        from.read_exact(&mut n)?;
+        Ok(u64::from_le_bytes(n))
+    }
+    fn part(from: &mut impl Read) -> io::Result<Vec<u8>> {
+        let length = number(from)?;
+        let mut part = Vec::new();
+        if from.take(length).read_to_end(&mut part)? as u64 != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(part)
+    }
+    (0..number(from)?)
+        .map(|_| {
+            (0..number(from)?)
+                .map(|_| Ok((String::from_utf8_lossy(&part(from)?).into_owned(), part(from)?)))
+                .collect()
+        })
+        .collect()
 }
 
 /// None if it is more than `at_most` bytes.
@@ -288,6 +426,22 @@ mod tests {
         assert_eq!(clean(&"€".repeat(MAX_BYTES / 2)), Copied::TooLong);
     }
 
+    pub const START: &[u8] = b"\0helper\0";
+
+    /// Not a test: what `Clipboard::helper` starts here, since tests can't start the real program.
+    #[test]
+    #[ignore]
+    fn helper() {
+        let args: Vec<_> = std::env::args().skip_while(|arg| arg != "--").skip(1).collect();
+        // Started by hand it has no arguments, and never touches the human's clipboard.
+        if args.get(1).is_some_and(|name| !name.is_empty()) {
+            io::stdout().write_all(START).unwrap();
+            super::helper(&args).unwrap();
+            io::stdout().flush().unwrap();
+            std::process::exit(0);
+        }
+    }
+
     /// A pasteboard only this test knows; the human's clipboard is never touched.
     struct Own(&'static Clipboard);
 
@@ -323,7 +477,10 @@ mod tests {
     impl Drop for Own {
         fn drop(&mut self) {
             // SAFETY: takes no arguments and returns nothing; the bindings leave it out.
-            self.0.with_board(|board| unsafe { objc2::msg_send![board, releaseGlobally] })
+            autoreleasepool(|_| unsafe {
+                let name = NSString::from_str(self.0.name.as_ref().unwrap());
+                objc2::msg_send![&NSPasteboard::pasteboardWithName(&name), releaseGlobally]
+            })
         }
     }
 
@@ -395,6 +552,16 @@ mod tests {
         own.copy(&before);
         own.0.paste("first", SHORT, || Ok(())).unwrap();
         assert_eq!(own.paste("second"), (pasted("second"), before));
+    }
+
+    #[test]
+    fn what_the_human_copies_between_two_pastes_comes_back() {
+        let own = Own::new();
+        own.copy(&[item(&[(TEXT, b"before")])]);
+        own.0.paste("first", SHORT * 20, || Ok(())).unwrap();
+        let new = vec![item(&[(TEXT, b"new")])];
+        own.copy(&new);
+        assert_eq!(own.paste("second"), (pasted("second"), new));
     }
 
     /// Whatever is only promised to other apps, the daemon can't deliver: they would hang.
