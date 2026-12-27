@@ -105,8 +105,11 @@ pub fn read_window(pid: i32, window: u32, login_requested: bool) -> Focus {
         let Some(app) = app(pid) else { return Focus::default() };
         let app_ref = app.as_CFTypeRef() as AXUIElementRef;
         accessibility_sys::AXUIElementSetMessagingTimeout(app_ref, AX_TIMEOUT_SECONDS);
-        // Chromium and Electron build their web accessibility tree only when asked; without it the
-        // focused element is the whole web view. Cheap to repeat, a no-op for other apps.
+        // Chromium browsers and Electron describe their web pages only when asked. Chrome (159) does it
+        // once a program asks the app for its role; until then it names no focused element at all. It
+        // rejects `AXManualAccessibility`, which is Electron's switch. Both are cheap to repeat, and other
+        // apps don't mind.
+        string(app_ref, "AXRole");
         let manual = CFString::new("AXManualAccessibility");
         AXUIElementSetAttributeValue(app_ref, manual.as_concrete_TypeRef(), CFBoolean::true_value().as_CFTypeRef());
 
