@@ -33,6 +33,10 @@ final class SessionController: ObservableObject {
     /// itself once it does.
     @Published private(set) var unreachable: String?
     @Published private(set) var request: HelpRequest?
+    /// The shed's screen is locked. The session opens by itself once someone unlocks it.
+    var waitsForUnlock: Bool {
+        if case .shedNeedsAttention = phase { request?.screenLocked == true } else { false }
+    }
     /// A frame from the current connection is on screen.
     @Published private(set) var hasVideo = false
     /// Live, but nothing arrives from the shed right now: the picture is old.
@@ -80,6 +84,9 @@ final class SessionController: ObservableObject {
     /// Tests take their time to find out.
     var explain: @MainActor (ShedError, String) async -> String = { await ShedReachability.explain($0, shedName: $1) }
     private var watchTask: Task<Void, Never>?
+    private var unlockTask: Task<Void, Never>?
+    /// How often a locked shed is asked whether it still is.
+    static let unlockInterval: Duration = .seconds(2)
     /// Another device opened a session on this shed: only the human reconnects, not a return to
     /// the foreground, or the two devices take the stream from each other.
     private var takenOver = false
@@ -97,7 +104,10 @@ final class SessionController: ObservableObject {
         self.shed = shed
     }
 
-    deinit { watchTask?.cancel() }
+    deinit {
+        watchTask?.cancel()
+        unlockTask?.cancel()
+    }
 
     var key: RequestKey { RequestKey(shed: shed.id, request: requestID) }
 
@@ -230,7 +240,7 @@ final class SessionController: ObservableObject {
     func scenePhaseChanged(_ scenePhase: ScenePhase) {
         switch scenePhase {
         case .background:
-            guard phase == .live || phase == .connecting else { return }
+            guard phase == .live || phase == .connecting || waitsForUnlock else { return }
             // iOS suspends us shortly anyway; release the shed's stream cleanly.
             loginFill.leave()
             generation += 1
@@ -462,12 +472,27 @@ final class SessionController: ObservableObject {
             teardown()
             phase = .shedNeedsAttention(message)
             await refreshRequest()
+            if waitsForUnlock { openOnceUnlocked() }
         } catch {
             guard attempt == generation else { return }
             let detail = (error as? StreamSetupError)?.detail ?? error.localizedDescription
             log.error("connect failed: \(detail, privacy: .public)")
             connectionLost(error.localizedDescription)
             await refreshRequest()
+        }
+    }
+
+    /// Until the shed is unlocked, the request is closed, or the human leaves (`teardown`).
+    private func openOnceUnlocked() {
+        unlockTask = Task { [weak self, watch] in
+            while self?.waitsForUnlock == true {
+                try? await watch.sleep(Self.unlockInterval)
+                guard !Task.isCancelled else { return }
+                await self?.refreshRequest()
+            }
+            guard !Task.isCancelled, let self, case .shedNeedsAttention = self.phase else { return }
+            self.log.info("unlocked")
+            self.connect()
         }
     }
 
@@ -530,6 +555,8 @@ final class SessionController: ObservableObject {
         passkeys.reset()
         retryTask?.cancel()
         retryTask = nil
+        unlockTask?.cancel()
+        unlockTask = nil
         connectTask?.cancel()
         connectTask = nil
         transport?.close()

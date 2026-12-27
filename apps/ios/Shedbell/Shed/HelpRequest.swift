@@ -32,6 +32,8 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
     let answer: String?
     /// Cancelled because its time ran out, not because the agent withdrew it.
     let expired: Bool
+    /// The shed's screen was locked when it answered, so no session can open. Older sheds don't say.
+    let screenLocked: Bool
 
     var isRemote: Bool { kind == .remote }
 
@@ -45,12 +47,13 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
         case id, kind, status, reason, app, title, agent, note, ask, answer, expired
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+        case screenLocked = "screen_locked"
     }
 
     init(
         id: String, kind: Kind = .agent, status: Status, reason: String, app: String? = nil, title: String? = nil,
         agent: String? = nil, createdAt: Date? = nil, updatedAt: Date? = nil, note: String? = nil,
-        ask: String? = nil, answer: String? = nil, expired: Bool = false
+        ask: String? = nil, answer: String? = nil, expired: Bool = false, screenLocked: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -65,6 +68,7 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
         self.ask = ask
         self.answer = answer
         self.expired = expired
+        self.screenLocked = screenLocked
     }
 
     init(from decoder: Decoder) throws {
@@ -80,6 +84,7 @@ struct HelpRequest: Decodable, Identifiable, Hashable, Sendable {
         ask = try c.decodeIfPresent(String.self, forKey: .ask)
         answer = try c.decodeIfPresent(String.self, forKey: .answer)
         expired = (try? c.decodeIfPresent(Bool.self, forKey: .expired)) ?? false
+        screenLocked = (try? c.decodeIfPresent(Bool.self, forKey: .screenLocked)) ?? false
         createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt)
             .map { Date(timeIntervalSince1970: $0 / 1000) }
         updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
