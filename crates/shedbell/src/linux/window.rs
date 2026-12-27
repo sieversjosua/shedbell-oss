@@ -934,7 +934,7 @@ pub fn raise(target: &Target) -> Result<(), String> {
     .map(|_| ())
 }
 
-pub fn is_front(id: u32) -> bool {
+pub fn is_front(_pid: i32, id: u32) -> bool {
     active_client().is_some_and(|c| window_id(&c.address) == Some(id))
 }
 
@@ -978,6 +978,11 @@ pub fn resident_overlays() -> HashSet<u32> {
 pub fn popups(_target: &Target, _overlays: &HashSet<u32>) -> Vec<Popup> {
     // Capture already includes the desktop region, so popups do not need a separate source.
     Vec::new()
+}
+
+/// Only macOS asks: here the window with the keyboard is the one in front.
+pub fn dialog_over(_target: &Target, _overlays: &HashSet<u32>) -> bool {
+    false
 }
 
 pub fn region_around(frame: Rect, _popups: &[Popup]) -> Rect {
