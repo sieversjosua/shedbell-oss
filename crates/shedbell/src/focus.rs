@@ -8,11 +8,13 @@ use accessibility_sys::{
 };
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
+use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_foundation::url::CFURL;
 use objc2_app_kit::NSRunningApplication;
 use objc2_foundation::NSString;
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 /// A busy page must not stall the session's poll for long.
 const AX_TIMEOUT_SECONDS: f32 = 0.25;
@@ -100,35 +102,20 @@ pub fn read_window(pid: i32, window: u32, login_requested: bool) -> Focus {
     // SAFETY: AX calls on an application element we create and release; every returned CF object is
     // +1 and wrapped under the create rule.
     unsafe {
-        let scope = if pid == 0 { AXUIElementCreateSystemWide() } else { AXUIElementCreateApplication(pid) };
-        if scope.is_null() {
-            return Focus::default();
-        }
-        let scope = CFType::wrap_under_create_rule(scope as CFTypeRef);
-        let app = if pid == 0 {
-            let Some(front) = copy(scope.as_CFTypeRef() as AXUIElementRef, "AXFocusedApplication") else {
-                return Focus::default();
-            };
-            front
-        } else {
-            scope
-        };
+        let Some(app) = app(pid) else { return Focus::default() };
         let app_ref = app.as_CFTypeRef() as AXUIElementRef;
         accessibility_sys::AXUIElementSetMessagingTimeout(app_ref, AX_TIMEOUT_SECONDS);
-        // Chromium and Electron build their web accessibility tree only when asked; without it the
-        // focused element is the whole web view. Cheap to repeat, a no-op for other apps.
+        // Chromium browsers and Electron describe their web pages only when asked. Chrome (159) does it
+        // once a program asks the app for its role; until then it names no focused element at all. It
+        // rejects `AXManualAccessibility`, which is Electron's switch. Both are cheap to repeat, and other
+        // apps don't mind.
+        string(app_ref, "AXRole");
         let manual = CFString::new("AXManualAccessibility");
         AXUIElementSetAttributeValue(app_ref, manual.as_concrete_TypeRef(), CFBoolean::true_value().as_CFTypeRef());
 
         let Some(focused) = copy(app_ref, "AXFocusedUIElement") else { return Focus::default() };
         let element = focused.as_CFTypeRef() as AXUIElementRef;
-        let role = string(element, "AXRole");
-        let subrole = string(element, "AXSubrole");
-        let field = match (role.as_deref(), subrole.as_deref()) {
-            (_, Some("AXSecureTextField")) | (Some("AXSecureTextField"), _) => Some(Field::Password),
-            (Some("AXTextField" | "AXTextArea" | "AXComboBox"), _) => Some(Field::Text),
-            _ => None,
-        };
+        let field = field(element);
         let code = field == Some(Field::Text) && {
             let names = ["AXTitle", "AXDescription", "AXPlaceholderValue", "AXDOMIdentifier"].map(|name| string(element, name).unwrap_or_default());
             crate::code_field::asks_for_code(&names.each_ref().map(String::as_str), None)
@@ -155,6 +142,78 @@ pub fn read_window(pid: i32, window: u32, login_requested: bool) -> Focus {
         }
         let one_password = login_target.as_ref().filter(|_| one_password_running()).cloned();
         Focus { field, site, code, login_target, one_password }
+    }
+}
+
+/// The app `pid`, or the app in front when `pid` is 0.
+unsafe fn app(pid: i32) -> Option<CFType> {
+    // SAFETY: an element we create, wrapped under the create rule.
+    unsafe {
+        let scope = if pid == 0 { AXUIElementCreateSystemWide() } else { AXUIElementCreateApplication(pid) };
+        if scope.is_null() {
+            return None;
+        }
+        let scope = CFType::wrap_under_create_rule(scope as CFTypeRef);
+        if pid == 0 { copy(scope.as_CFTypeRef() as AXUIElementRef, "AXFocusedApplication") } else { Some(scope) }
+    }
+}
+
+unsafe fn field(element: AXUIElementRef) -> Option<Field> {
+    // SAFETY: forwarded.
+    let (role, subrole) = unsafe { (string(element, "AXRole"), string(element, "AXSubrole")) };
+    match (role.as_deref(), subrole.as_deref()) {
+        (_, Some("AXSecureTextField")) | (Some("AXSecureTextField"), _) => Some(Field::Password),
+        (Some("AXTextField" | "AXTextArea" | "AXComboBox"), _) => Some(Field::Text),
+        _ => None,
+    }
+}
+
+/// The field a login is typed into. Empty while something else has the focus, such as a browser's
+/// list of suggestions.
+pub struct Entry(Option<CFType>);
+
+impl Entry {
+    /// The focused field of the app `pid`, or of the app in front when `pid` is 0.
+    pub fn focused(pid: i32) -> Self {
+        // SAFETY: as in `read_window`.
+        unsafe {
+            let Some(app) = app(pid) else { return Self(None) };
+            let app = app.as_CFTypeRef() as AXUIElementRef;
+            accessibility_sys::AXUIElementSetMessagingTimeout(app, AX_TIMEOUT_SECONDS);
+            Self(copy(app, "AXFocusedUIElement").filter(|e| field(e.as_CFTypeRef() as AXUIElementRef).is_some()))
+        }
+    }
+
+    /// Several lines, or a terminal, where a control key goes to the program in it.
+    pub fn is_text_area(&self) -> bool {
+        // SAFETY: a live element owned by `self`.
+        self.0.as_ref().and_then(|e| unsafe { string(e.as_CFTypeRef() as AXUIElementRef, "AXRole") }).as_deref() == Some("AXTextArea")
+    }
+
+    /// Whether the field holds as many characters as `typed`, for a password too. The characters
+    /// themselves are not read. True if the app doesn't say how many there are.
+    pub fn took(&self, typed: &str) -> bool {
+        let Some(element) = &self.0 else { return true };
+        let length = || {
+            // SAFETY: a live element owned by `self`.
+            let count = unsafe { copy(element.as_CFTypeRef() as AXUIElementRef, "AXNumberOfCharacters") }?;
+            count.downcast::<CFNumber>()?.to_i64()
+        };
+        settles_at(typed.encode_utf16().count() as i64, length, Duration::from_secs(1))
+    }
+}
+
+/// Reads `length` until it is `wanted`: a browser reports it some time after the typing, a busy page
+/// later still.
+fn settles_at(wanted: i64, length: impl Fn() -> Option<i64>, at_most: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        match length() {
+            None => return true,
+            Some(n) if n == wanted => return true,
+            Some(_) if started.elapsed() >= at_most => return false,
+            Some(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
     }
 }
 
@@ -195,7 +254,25 @@ unsafe fn string(element: AXUIElementRef, attribute: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AutofillTarget, Focus};
+    use super::{AutofillTarget, Duration, Focus, settles_at};
+    use std::cell::Cell;
+
+    #[test]
+    fn a_field_counts_as_filled_once_it_holds_what_was_typed() {
+        // Letters arrive one by one and are reported late; the old content is longer than the new.
+        let reads = Cell::new(0);
+        let late = || {
+            reads.set(reads.get() + 1);
+            Some([20, 20, 1, 4, 7][reads.get().min(5) - 1])
+        };
+        assert!(settles_at(7, late, Duration::from_secs(5)));
+        assert_eq!(reads.get(), 5);
+        // Letters lost, or added to the old content.
+        assert!(!settles_at(7, || Some(5), Duration::from_millis(30)));
+        assert!(!settles_at(7, || Some(27), Duration::ZERO));
+        // An app that doesn't say.
+        assert!(settles_at(7, || None, Duration::ZERO));
+    }
 
     #[test]
     fn universal_autofill_requires_a_matching_https_page() {

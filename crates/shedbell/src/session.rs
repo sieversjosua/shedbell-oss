@@ -501,9 +501,39 @@ fn target_focus(target: &Target) -> crate::focus::Focus {
 
 /// Types over what the focused field holds: after a wrong password the last try is still there.
 fn replace_field(injector: &mut Injector, s: &str, target: &Target) -> Result<(), String> {
-    use crate::protocol::{Key, Modifier};
-    injector.apply(InputMessage::Key { k: Key::Char('a'), mods: vec![Modifier::Cmd] }, target.frame)?;
+    #[cfg(target_os = "macos")]
+    let several_lines = crate::focus::Entry::focused(target.pid).is_text_area();
+    #[cfg(not(target_os = "macos"))]
+    let several_lines = true;
+    for (k, mods) in select_all(several_lines) {
+        injector.apply(InputMessage::Key { k, mods }, target.frame)?;
+    }
     injector.apply(InputMessage::Text { s: s.to_string() }, target.frame)
+}
+
+/// The keys that select everything in a field. On a Mac ⌘A is a menu command, and Chrome carries it
+/// out while it already takes the letters typed after it: it then selects those too, and the next one
+/// replaces them. ⌃A and ⌃⇧E (start of the line, select to its end) stay in order with the letters.
+/// Unlike arrow keys they also leave an open list of suggestions alone.
+fn select_all(several_lines: bool) -> Vec<(crate::protocol::Key, Vec<crate::protocol::Modifier>)> {
+    use crate::protocol::{Key, Modifier};
+    if several_lines {
+        vec![(Key::Char('a'), vec![Modifier::Cmd])]
+    } else {
+        vec![(Key::Char('a'), vec![Modifier::Ctrl]), (Key::Char('e'), vec![Modifier::Ctrl, Modifier::Shift])]
+    }
+}
+
+/// As `replace_field`, but fails if the field doesn't hold as many characters as were typed.
+fn fill_field(injector: &mut Injector, s: &str, target: &Target) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let entry = crate::focus::Entry::focused(target.pid);
+    replace_field(injector, s, target)?;
+    #[cfg(target_os = "macos")]
+    if !entry.took(s) {
+        return Err("the field doesn't hold what was typed".into());
+    }
+    Ok(())
 }
 
 /// Types a saved login into the focused field: the password into a password field; into a username
@@ -543,11 +573,11 @@ fn type_login(
     let first = focused_field(target, shown, overlays);
     match first {
         Some(Field::Password) => {
-            replace_field(injector, password, target)?;
+            fill_field(injector, password, target)?;
             Ok(true)
         }
         Some(Field::Text) => {
-            replace_field(injector, user, target)?;
+            fill_field(injector, user, target)?;
             let tab = InputMessage::Key { k: crate::protocol::Key::Tab, mods: Vec::new() };
             injector.apply(tab, target.frame)?;
             // A two-step login has no password field yet: the phone keeps the password for it.
@@ -555,7 +585,7 @@ fn type_login(
             while started.elapsed() < NEXT_FIELD_WAIT {
                 std::thread::sleep(Duration::from_millis(60));
                 if live_field() == Some(Field::Password) {
-                    replace_field(injector, password, target)?;
+                    fill_field(injector, password, target)?;
                     return Ok(true);
                 }
             }
