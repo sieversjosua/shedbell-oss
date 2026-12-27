@@ -45,6 +45,21 @@ final class LockedShedTests: XCTestCase {
         XCTAssertLessThanOrEqual(shed.lookups, after + 1, "and then no more questions")
     }
 
+    /// The iPhone may lock itself only while it waits for the unlock.
+    func testThePhoneMayLockItselfWhileWaiting() async throws {
+        let shed = lockedShed()
+        let session = start(on: shed)
+        XCTAssertEqual(session.phase, .connecting)
+        XCTAssertTrue(session.keepsPhoneAwake)
+        try await waitUntil { session.waitsForUnlock }
+        XCTAssertFalse(session.keepsPhoneAwake)
+        unlock(shed)
+        try await waitUntil { session.phase == .live }
+        XCTAssertTrue(session.keepsPhoneAwake)
+        session.stop()
+        XCTAssertFalse(session.keepsPhoneAwake)
+    }
+
     /// The network drops meanwhile: silence isn't an unlocked screen.
     func testKeepsAskingThroughAnOutage() async throws {
         let shed = lockedShed()

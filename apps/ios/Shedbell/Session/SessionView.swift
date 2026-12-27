@@ -135,7 +135,10 @@ struct SessionView: View {
             Text("Approve it on the shed instead, or scan the code with the Camera app on another device.")
         }
         .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
+            UIApplication.shared.isIdleTimerDisabled = session.keepsPhoneAwake
+        }
+        .onChange(of: session.keepsPhoneAwake) { _, awake in
+            UIApplication.shared.isIdleTimerDisabled = awake
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false

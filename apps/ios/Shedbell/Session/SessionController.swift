@@ -37,6 +37,9 @@ final class SessionController: ObservableObject {
     var waitsForUnlock: Bool {
         if case .shedNeedsAttention = phase { request?.screenLocked == true } else { false }
     }
+    /// The iPhone doesn't lock itself meanwhile. An unlock may take hours, though, and while the app
+    /// asks for it the agent hears that the human is looking.
+    var keepsPhoneAwake: Bool { phase != .closed && !waitsForUnlock }
     /// A frame from the current connection is on screen.
     @Published private(set) var hasVideo = false
     /// Live, but nothing arrives from the shed right now: the picture is old.
