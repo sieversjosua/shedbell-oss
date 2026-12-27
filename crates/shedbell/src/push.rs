@@ -558,6 +558,7 @@ mod tests {
             expired: false,
             opened: false,
             taken_back: false,
+            screen_locked: false,
         }
     }
 

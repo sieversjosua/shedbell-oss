@@ -303,7 +303,15 @@ async fn wait(State(app): Shared, Path(id): Path<String>, Query(q): Query<WaitQu
     let timeout = Duration::from_secs(q.timeout_s.unwrap_or(300)).min(MAX_WAIT);
     let _ = tokio::time::timeout(timeout, rx.wait_for(|r| r.status != Status::Pending)).await;
     let current = rx.borrow().clone();
-    Ok(Json(current))
+    Ok(Json(with_screen(current)))
+}
+
+/// Says whether the lock screen is in the way right now. An approval has its own screen on the
+/// phone and works all the same.
+fn with_screen(mut request: Request) -> Request {
+    request.screen_locked =
+        request.status == Status::Pending && !request.dedicated() && crate::power::screen_locked();
+    request
 }
 
 async fn cancel(State(app): Shared, Path(id): Path<String>) -> ApiResult<Request> {
@@ -463,7 +471,7 @@ async fn phone_list(State(app): Shared, Query(q): Query<ListQuery>) -> impl Into
 }
 
 async fn fetch(State(app): Shared, Path(id): Path<String>) -> ApiResult<Request> {
-    app.store.update(&id, |r| store::mark_opened(r, now_ms())).map(Json).ok_or(not_found())
+    app.store.update(&id, |r| store::mark_opened(r, now_ms())).map(with_screen).map(Json).ok_or(not_found())
 }
 
 #[derive(Deserialize)]
@@ -490,6 +498,8 @@ async fn session(
         crate::window::prefer_viewport(width, height, viewport.density);
     }
     let request = app.store.get(&id).ok_or(not_found())?;
+    // Only the kind of reason: the text can name windows.
+    let refused = |why: &str| println!("[session] {} not opened: {why}", request.id);
     if request.dedicated() {
         let what = if request.sudo.is_some() { "sudo approval" } else { "1Password approval" };
         return Err((StatusCode::CONFLICT, format!("This request only supports {what}. Update Shedbell on this iPhone.")));
@@ -498,6 +508,7 @@ async fn session(
         return Err((StatusCode::CONFLICT, format!("request is {:?}", request.status)));
     }
     if crate::power::screen_locked() {
+        refused("locked");
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             "The shed's screen is locked. Unlock it (Screen Sharing or in person); Shedbell can't type into the lock screen.".into(),
@@ -511,7 +522,10 @@ async fn session(
         // The address the phone reached us on is one it can send video to.
         Via::Lan => (lan_host(&app, conn.local.ip())?, Some(crate::net::lan_udp_ports())),
     };
-    let answer = app.sessions.start(&request, offer, host, ports).await.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let answer = app.sessions.start(&request, offer, host, ports).await.map_err(|e| {
+        refused(e.why);
+        (StatusCode::UNPROCESSABLE_ENTITY, e.text)
+    })?;
     app.store.update(&id, |r| store::mark_session(r, now_ms()));
     Ok(Json(answer))
 }
@@ -999,6 +1013,40 @@ mod ring_tests {
         let mut all = seen.lock().unwrap().clone();
         all.sort();
         all
+    }
+
+    /// The lock screen as it is at that moment, for the phone and the agent, and nothing of it kept.
+    #[tokio::test]
+    async fn a_locked_screen_shows_in_answers_only() {
+        use crate::power::LOCKED;
+        let app = app("locked", "", &[], [1; 5]);
+        let id = request(&app).id;
+        let fetched = async |id: &str| fetch(State(app.clone()), Path(id.to_string())).await.unwrap().0.screen_locked;
+        let waited = async |id: &str| {
+            let query = Query(WaitQuery { timeout_s: Some(0) });
+            wait(State(app.clone()), Path(id.to_string()), query).await.unwrap().0.screen_locked
+        };
+
+        LOCKED.set(Some(true));
+        assert!(fetched(&id).await && waited(&id).await);
+        assert!(!app.store.get(&id).unwrap().screen_locked, "never stored");
+        // Approvals are answered on the phone itself.
+        let onepassword = serde_json::json!({
+            "site": "example.com", "reason": "Sign in", "accessRequestId": "request-1", "entryId": "entry-1",
+            "accessRequestReference": "opaque",
+        });
+        let onepassword = app.store.create_approval(serde_json::from_value(onepassword).unwrap());
+        let sudo = app.store.create_sudo(crate::sudo::Ask::setup("alex".into(), "shed".into()));
+        for approval in [onepassword.id, sudo.id] {
+            assert!(!fetched(&approval).await && !waited(&approval).await);
+        }
+
+        LOCKED.set(Some(false));
+        assert!(!fetched(&id).await && !waited(&id).await);
+
+        LOCKED.set(Some(true));
+        let _ = close(&app, &id, Status::Resolved, Finish::default());
+        assert!(!fetched(&id).await && !waited(&id).await, "nobody has to open it any more");
     }
 
     #[tokio::test]

@@ -162,8 +162,22 @@ fn chrono_like_date(at: std::time::SystemTime) -> String {
 }
 
 /// Whether the console session's screen is locked (or nobody is logged in at the console).
-#[cfg(target_os = "macos")]
 pub fn screen_locked() -> bool {
+    #[cfg(test)]
+    if let Some(locked) = LOCKED.get() {
+        return locked;
+    }
+    lock_screen_shown()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test says instead of this machine.
+    pub static LOCKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+fn lock_screen_shown() -> bool {
     // SAFETY: returns a +1 CFDictionary or null.
     let raw = unsafe { CGSessionCopyCurrentDictionary() };
     if raw.is_null() {
@@ -175,7 +189,7 @@ pub fn screen_locked() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub fn screen_locked() -> bool {
+fn lock_screen_shown() -> bool {
     std::process::Command::new("pgrep").args(["-x", "hyprlock"])
         .status().is_ok_and(|s| s.success())
 }
