@@ -820,8 +820,8 @@ mod tests {
     }
 
     fn show(h: &mut Harness) -> Instant {
-        let captured = Instant::now();
         let surface = IOSurface::create(SHAPE.width as usize, SHAPE.height as usize, BGRA, 4).unwrap();
+        let captured = Instant::now();
         *h.pipeline.slot.lock().unwrap() =
             Some(Pending { surface, pts: CMTime::new(h.next_pts, 60), captured, capture_us: 0 });
         h.next_pts += 1;
