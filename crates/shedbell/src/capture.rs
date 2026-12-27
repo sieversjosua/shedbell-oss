@@ -684,6 +684,18 @@ mod tests {
         encoder.join().unwrap();
     }
 
+    /// The next frame, however long the encoder takes: a virtual Mac's needs a while for its first.
+    fn next_frame(h: &mut Harness) -> Frame {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(frame) = h.frames.try_recv() {
+                return frame;
+            }
+            assert!(Instant::now() < deadline, "no frame");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Several frames' worth of time without a new picture; what came out meanwhile.
     fn come_out(h: &mut Harness) -> Vec<Frame> {
         std::thread::sleep(Duration::from_millis(300));
@@ -705,14 +717,14 @@ mod tests {
     fn a_dropped_last_picture_is_sent_later() {
         let mut h = Harness::start();
         show(&mut h);
-        assert_eq!(come_out(&mut h).len(), 1);
+        next_frame(&mut h);
         assert!(come_out(&mut h).is_empty(), "a sent picture isn't repeated");
 
         h.stats.simulate_stall.store(true, Ordering::Relaxed);
         show(&mut h);
         assert!(come_out(&mut h).is_empty(), "dropped");
         h.stats.simulate_stall.store(false, Ordering::Relaxed);
-        assert_eq!(come_out(&mut h).len(), 1, "nothing else would have shown the change");
+        next_frame(&mut h); // Nothing else would have shown the change.
         assert!(come_out(&mut h).is_empty(), "only once");
         h.stop();
     }
@@ -722,16 +734,16 @@ mod tests {
     fn a_newer_picture_replaces_a_dropped_one() {
         let mut h = Harness::start();
         show(&mut h);
-        assert_eq!(come_out(&mut h).len(), 1);
+        next_frame(&mut h);
 
         h.stats.simulate_stall.store(true, Ordering::Relaxed);
         show(&mut h);
         std::thread::sleep(Duration::from_millis(20));
         h.stats.simulate_stall.store(false, Ordering::Relaxed);
         let newer = show(&mut h);
-        let sent = come_out(&mut h);
-        assert_eq!(sent.iter().filter(|f| f.captured == newer).count(), 1);
-        assert_eq!(sent.last().map(|f| f.captured), Some(newer), "the newest picture stays");
+        // The older one may still come first, never after it.
+        while next_frame(&mut h).captured < newer {}
+        assert!(come_out(&mut h).is_empty(), "the newest picture stays, and is sent once");
         h.stop();
     }
 
