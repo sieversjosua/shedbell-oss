@@ -11,8 +11,8 @@
 import * as apns from "./apns";
 import type { Env } from "./env";
 import { handleKey, open, seal } from "./handle";
-import { digest, HANDLES_PER_IP, hit, ipKey, PUSHES_PER_IP, PUSHES_PER_PHONE } from "./ratelimit";
-import { MAX_BODY_BYTES, parsePush, parseTakeBack, parseTarget, tail, type Parsed } from "./validate";
+import { digest, HANDLES_PER_IP, hit, ipKey, PUSHES_PER_IP, PUSHES_PER_PHONE, type Verdict } from "./ratelimit";
+import { MAX_BODY_BYTES, parsePush, parseTakeBack, parseTarget, tail, type Parsed, type Target } from "./validate";
 
 export { RateLimiter } from "./ratelimit";
 
@@ -78,6 +78,16 @@ async function takeBack(request: Request, env: Env): Promise<Response> {
   return deliver(request, env, "take-back", input.value.push_handle, apns.takeBack(ids), ids.join(","));
 }
 
+/**
+ * Opens `handle` and counts one attempt against its phone. Null if the handle isn't ours. Counted per
+ * phone (all handles for one token share the budget), which is at least as strict as per handle.
+ */
+async function openAndCount(env: Env, kind: string, handle: string): Promise<{ target: Target; verdict: Verdict } | null> {
+  const target = await open(await handleKey(env.HANDLE_KEY), handle);
+  if (!target) return null;
+  return { target, verdict: await hit(env, `${kind}-phone:${await digest(target.apns_token)}`, PUSHES_PER_PHONE) };
+}
+
 /** Each kind has its own budget, so taking notifications back never costs a call. */
 async function deliver(
   request: Request,
@@ -87,16 +97,19 @@ async function deliver(
   message: apns.Message,
   what: string,
 ): Promise<Response> {
-  const byIp = await hit(env, `${kind}-ip:${clientIp(request)}`, PUSHES_PER_IP);
-  if (!byIp.allowed) return limited(byIp.retryAfter);
-
-  const target = await open(await handleKey(env.HANDLE_KEY), handle);
-  if (!target) return error(400, "unknown push_handle");
-
-  // Counted per phone (all handles for one token share the budget), which is at least as strict
-  // as per handle.
-  const byPhone = await hit(env, `${kind}-phone:${await digest(target.apns_token)}`, PUSHES_PER_PHONE);
-  if (!byPhone.allowed) return limited(byPhone.retryAfter);
+  // Each check is a round trip to a Durable Object, so both run at once. A refused IP therefore uses up
+  // the phone's budget too. allSettled, not all: answering while a check is still running could cancel it
+  // before it has counted.
+  const [byIp, byPhone] = await Promise.allSettled([
+    hit(env, `${kind}-ip:${clientIp(request)}`, PUSHES_PER_IP),
+    openAndCount(env, kind, handle),
+  ]);
+  if (byIp.status === "rejected") throw byIp.reason;
+  if (!byIp.value.allowed) return limited(byIp.value.retryAfter);
+  if (byPhone.status === "rejected") throw byPhone.reason;
+  if (!byPhone.value) return error(400, "unknown push_handle");
+  const { target, verdict } = byPhone.value;
+  if (!verdict.allowed) return limited(verdict.retryAfter);
 
   const outcome = await apns.send(env, target, message);
   const who = `${what} → ${tail(handle)}`;

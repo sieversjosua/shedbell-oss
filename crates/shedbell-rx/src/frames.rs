@@ -339,6 +339,8 @@ mod tests {
         assert!(!line.frames.missed(900, line.at(1900)), "the next change may get it repaired");
         assert!(line.frames.missed(900, line.at(2100)));
         line.frames.heard(line.at(100));
+        line.frames.heard(line.at(299));
+        assert!(!line.frames.missed(900, line.at(1900)), "a gap this short is no dropout");
         line.frames.heard(line.at(550));
         assert!(!line.frames.missed(900, line.at(450)) && line.frames.missed(900, line.at(600)), "the network was gone");
         assert_eq!(line.arrive(610, 3, 10, DELTA, true), [10]);
