@@ -7,6 +7,8 @@ The iPhone can pair with several hosts. The open inbox watches each host for cha
 merges their requests. It polls older hosts every three seconds. A push contains only the
 request ID. If the inbox already knows which host sent it, the app opens that session directly.
 Otherwise, `RequestLocator` asks the paired hosts in parallel, allowing three seconds each.
+If none can be reached, it asks again up to three times (after 0.3, 1 and 2 seconds, and never later than
+six seconds after the first try), because Tailscale on the iPhone may still be waking up.
 
 The WebRTC receive path is the Rust static library `crates/shedbell-rx`; a prebuild script compiles it
 (`cargo build --release --target aarch64-apple-ios -p shedbell-rx`, or `aarch64-apple-ios-sim` for the
