@@ -43,7 +43,7 @@ equal the shed owner's. Others get 403.
 
 | method | path | body | response |
 |---|---|---|---|
-| GET | `/v1/requests` | – | `[Request]` of kind `agent`, newest first, `pending` ones only unless `?all=1` |
+| GET | `/v1/requests` | – | `[Request]` of kind `agent`, newest first: the `pending` ones, with `?all=1` also the 20 closed most recently (all the apps show) |
 | GET | `/v1/changes?after=` | – | `{version}`: long poll for inboxes. Answers once a request was created or closed since version `after`, else after 25 s; at once without `after`. Then fetch `/v1/requests`. |
 | POST | `/v1/remote` | `{app?, title?, device?}` | `Request` of kind `remote` (see "Remote sessions") |
 | GET | `/v1/requests/{id}` | – | `Request` |
@@ -122,9 +122,15 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
 
 - The app creates the offer: one **recvonly H.264 video** m-line and one **data channel labelled `input`**
   (reliable, ordered). Codec: H.264 packetization-mode 1 only.
+- The offer carries `a=sctp-init` (SNAP). A shed that answers with its own skips SCTP's handshake, so input
+  works two round trips sooner. Without it in the answer, both do the usual handshake.
 - On `/session`, shedbelld finds the target window, brings it to the front, starts capture and
   answers. On macOS, the encoder holds the latest surface until WebRTC can send video. The first
   frame is a keyframe even if the window stays still. A new session replaces the previous one.
+- While the session connects, the app also asks for the request (`GET /v1/requests/{id}`), because a healthy
+  shed may take many seconds to answer `/session`. If nothing answers for 7 s, the app says why, starts no
+  further sessions, and keeps asking: every 1 to 3 s for a minute, then every 10 s, and at once when the
+  iPhone's network changes or the human returns to the app. Any answer counts. Then it opens the session.
 - Video frame = the target window's content, exactly. Input coordinates are normalized to it.
 - Resolving, declining or cancelling the request ends its session: the shed sends `ended` with reason
   `closed`, closes the connection, and the phone re-fetches the request.
@@ -132,11 +138,22 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
   cancelled its request) gets `ended` with reason `replaced`. It must not reconnect on its own, or two
   devices take the stream from each other forever; it says "Opened on another device" and offers a
   manual Reconnect.
+- Until the channels are open, both ends send STUN requests and DTLS packets (which carry SCTP) again after
+  30 and 120 ms, for at most 10 s. A lost one would otherwise be repeated only after 1 s (DTLS) or 3 s (SCTP),
+  with a picture on screen that takes no input. Video is not doubled. The other end drops what it already has,
+  so either side can do this alone. The shed takes the channels as open once it has heard something on one.
 - Video or a `tick` arrives every 30 ms, so a viewer takes silence as news: after 1.2 s it stops showing
   the picture as live, after 5 s it connects anew.
+- A `tick` from the shed is the RTP timestamp of the last frame it sent (4 bytes, big-endian), or a single 0
+  before the first one and from older sheds. A viewer that never got that frame asks for a keyframe: on a
+  still page nothing else tells it that the last change was lost.
 - Viewers reconnect quietly after other drops (network, a shed-side capture failure), a few times with
   backoff. The retry budget only refills after the stream stayed up for 25 s, so a session that fails
   right after connecting ends in the Reconnect card instead of looping.
+- The phone opens the data channel `tick`, and once something arrives on it the shed opens a second one
+  of that name with one retransmit. Both sides send on the one that opened last. Without retransmits the
+  SCTP library gives up every tick as soon as it is sent, and with a round trip of 30 ms or more the
+  notices about that and their acknowledgements never end.
 - Linux sheds float the target window in that shape for the session (640 × 860 pt without `w`/`h`, `phone_shape=0` in `~/.shedbell/flags` turns it off) and put it back when the last session ends. Browsers are told they are fullscreen meanwhile, so they hide their tabs and toolbar (`hide_browser_bars=0` turns that off).
 - Linux sheds focus a page's login field by themselves when nothing has focus, up to six times per page: the username before a password field, else the password field, else a lone field labelled like a login.
 - Errors: 404 unknown request, 409 request not pending, 422 target window not found / capture failed
@@ -253,6 +270,94 @@ site's own "add a passkey" page, in a session). Passkeys kept by iOS or a passwo
 - The app builds `authData` itself from the site it showed, so a signature is good for that site only.
   Signature counters stay 0 and the backup flags are off: these passkeys exist on one iPhone.
 
+### Sudo with Face ID or Touch ID (Linux sheds)
+
+An agent runs a noninteractive command such as `sudo id -u </dev/null`. The owner reviews the invocation
+on the iPhone and approves it once with Face ID or Touch ID. No sudo password passes through the agent.
+See [Linux setup and recovery](../apps/linux/README.md#sudo-on-the-iphone).
+
+- **Parts.** The approval plugin (`crates/shedbell-sudo`, installed by root at
+  `/usr/local/lib/shedbell/shedbell_sudo.so`) checks each signature against `/etc/shedbell/sudo-keys`.
+  The daemon carries messages. The installer configures `Defaults:<user> !authenticate` for one account,
+  which must also be in the plugin's `users=` list. Existing sudoers permissions still apply.
+- **Scope.** Before requesting a signature the plugin requires standard input to be the null device.
+  It rejects files, pipes and terminals, even empty ones. The program and key list must be regular files
+  controlled by root. The plugin checks ownership and write permissions along the paths, including the
+  directories containing symbolic links and the targets of those links. For sh, bash, dash, ksh, zsh,
+  fish, Python and PyPy, it accepts an absolute root-controlled script path or a single `-c` command.
+  Perl, Ruby, Node and Lua use `-e` for the inline form. Only `--help` and `--version` are otherwise
+  accepted for those interpreter names. Other programs may also interpret files. A signature covers the
+  invocation. It cannot freeze the contents of files, configuration, downloads or programs it may use.
+  Treat an interpreter, a package installer or a command that starts other programs as authority to run
+  further code. Never approve an action whose inputs you do not trust.
+- **The statement.** sudo hands the plugin the command it is about to run. The plugin writes it down as compact JSON,
+  in this field order: `{"v":1,"host","user","runas","cwd","command","argv","env","nonce","at"}`. The fields:
+  - `command`: the resolved path;
+  - `argv`: the arguments as sudo will run them;
+  - `env`: environment entries as `NAME=value`. The plugin omits expected user and sudo values, an absolute
+    `XAUTHORITY`, and display and locale values without a `/` (`TERM`, `LANG`, `LC_*`, `DISPLAY` and the like).
+    It shows `PATH` and overrides such as `sudo HOME=… cmd` that can change which code a program loads.
+  - `nonce`: 32 random bytes in base64;
+  - `at`: epoch ms.
+
+  These exact bytes are the statement. A command, argument or variable that isn't valid UTF-8 is refused, since
+  replacing its bytes would make two commands read the same. The app refuses a statement with fields it
+  doesn't know. sudo options the statement can't carry are refused before the phone rings: `sudoedit` (it runs
+  an "editor" as the user and copies its file back as root), `-g` (`runas_group`), `chroot`, and SELinux or
+  AppArmor options. The plugin prints every refusal reason to the terminal, since sudo itself shows it only to
+  audit plugins.
+- **The signature.** The iPhone signs `authData ‖ SHA-256(statement)`, where `authData` =
+  `SHA-256("sudo://" + host) ‖ 0x05 ‖ 00 00 00 00` (user present and verified, counter 0), with ES256 (DER). The
+  app computes the hash itself, from the statement it shows, and never takes a hash from the shed. The plugin
+  accepts the answer only if:
+  - `authData` is exactly those 37 bytes;
+  - the credential is one listed for the invoking user;
+  - the signature checks out against that key, over its own statement.
+
+  A changed command, a replayed answer or a forged daemon therefore all fail.
+- **The key list**, one key per line: `<user> <credential id> <public key x‖y>` (standard base64). The file must be
+  owned by root and writable by nobody else, otherwise the plugin refuses every command. A user with no line is
+  let through, since sudoers authenticated them as usual, unless the plugin's `users=` option names them: their
+  sudoers entry skips the password, so a lost last key must not leave passwordless root. A user may have several
+  lines, one per iPhone.
+- **Plugin ↔ daemon.** `POST /v1/sudo` on loopback with `{statement, credentials}`. The connection is held until the
+  human answers, at most 290 s: `200 {credential, authData, signature}`, or `403 {status}` for declined or
+  cancelled. If the plugin disconnects, the request is cancelled. The plugin prints
+  "Approve on your iPhone (Shedbell)…" to stderr first. Without an answer, or without a daemon, the command is
+  refused. sudo.conf: `Plugin shedbell_approval /usr/local/lib/shedbell/shedbell_sudo.so users=<name>[,…]`, with
+  the options `port=` (8641) and `keys=`. sudo loads its default plugins on its own, so this is the only line
+  needed.
+- **The request.** Its id starts with `r_su`. It never enters the Shedbell history file. The inbox and
+  general APIs use a generic reason. Shedbell records only the request ID and status in its service log.
+  The system's own sudo audit logging is independent. A sudo request cannot open a video session, read
+  the clipboard or be resolved through `/resolve`.
+- `GET /v1/requests/{id}/sudo` (both phone APIs, `Cache-Control: no-store`) returns `{statement, credentials}` for a
+  command, or `{question}` for setup. `credentials` are those root listed for the user. The app signs with one of
+  them. If it holds none, it says so and leaves the request open, because another iPhone may hold one. With no
+  `credentials`, it uses its newest key for the site. `question` is a passkey `make` question (see "Passkeys") for site `sudo://<host>`
+  with `credentials: []`, and `user.id` is random for each setup. Once the request is closed, the route returns 410.
+- `POST /v1/requests/{id}/sudo` takes `{credential, authData, signature}` (base64), plus `id` for setup, and
+  returns 204. It returns 410 if the request is closed. An answer without a signature counts as a decline. The
+  app declines with `/decline`.
+- **The app's rules.**
+  - The sudo screen signs only `sudo://` sites.
+  - The passkey prompt of a session never offers or signs a site that contains `://`, so a session can't get a
+    statement signed.
+  - The app shows `host`, invoking `user`, target `runas`, `cwd`, the resolved program, shell-quoted
+    `argv` and the listed environment variables. It escapes control and bidi characters.
+  - Sudo keys require the current biometric enrollment in the Secure Enclave. The device passcode
+    cannot authorize signing. Website passkeys retain their existing policy.
+  - Only a key for the host and invoking account is eligible. An iPhone without a matching key leaves
+    the request open for other phones.
+- **Setup.** `shedbell sudo setup` posts `POST /v1/sudo/setup` on loopback and waits. The daemon checks
+  the new key's signature over the registration data and this request's random challenge before returning
+  the key line in `answer`. An interrupted response may mean the shed already has the public key. The
+  iPhone keeps its local key in that case. The CLI and iPhone show the same SHA-256 fingerprint of the
+  raw public key (`x ‖ y`, lowercase hex). The owner compares them before starting the root installer.
+  The installer tests the proposed configuration with the installed sudo in a private mount namespace.
+  It checks for rejection without a key and requires a signed `/usr/bin/id -u` with the new key.
+  The password exemption is installed last and removed first during recovery.
+
 ### Popups (macOS sheds)
 
 A window session captures the bare window. While a popup is up (checked every 120 ms, kept 2 s after it
@@ -279,9 +384,14 @@ input coordinates map to the region shown.
   (the clipboard watcher then offers the text to the phone), `a` + `cmd` selects all.
 - `text` (and `fill`) is typed one key event per character. `paste` puts `s` on the shed's clipboard and presses
   ⌘V (the shed's previous clipboard is restored shortly after); use it for pasted content, which
-  fields like split one-time-code inputs only accept as a paste. On Linux the shortcut is Ctrl+V, in
-  terminals Ctrl+Shift+V (and `c` + `cmd` Ctrl+Shift+C, since Ctrl+C would interrupt the program there);
-  the pasted text is marked secret for clipboard managers.
+  fields like split one-time-code inputs only accept as a paste. The pasted text is marked secret for
+  clipboard managers. On a Mac it isn't offered to the person's other devices, and everything that was on the
+  clipboard comes back, or only its text if that is more than 64 MB or its app takes longer than 300 ms to
+  hand it over (its text is waited for without a limit). On Linux the shortcut is Ctrl+V, in
+  terminals Ctrl+Shift+V (and `c` + `cmd` Ctrl+Shift+C, since Ctrl+C would interrupt the program there).
+  Also only on Linux: if the app that owns the previous clipboard doesn't hand it over within 2 s, `s` is
+  typed and the clipboard stays as it is. Over 200 characters or with line breaks it is pasted after 10 s
+  instead, and the clipboard is empty afterwards.
 - A click is `down` then `up` at the same position. `button` is optional (default `left`). The shed
   counts presses within 400 ms and 6 pt as double/triple clicks, so the app just sends two clicks.
 - The video does not include the mouse cursor; the app draws it locally at the position it last sent
@@ -304,6 +414,14 @@ input coordinates map to the region shown.
 The payload carries no request details (they would pass through Apple). The app fetches the request over
 the tailnet after the tap. A Notification Service Extension can enrich the alert later.
 
+A push that was not sent, because there was no connection (network, DNS, TCP or TLS; 5 s at most), is tried
+again after 1, 2, 4, 8 and 15 s, for each phone on its own. Once a push reached the relay or APNs it is never
+repeated, whatever the answer (an error counts towards the relay's limits, and a 502 or no answer within 10 s
+may hide a push that rang). A late push rings only for the machine's 3 newest open requests, so that an outage
+leaves the relay's limit to new ones, and not at all once the request is closed or past its time, or an app
+fetched it (`GET /v1/requests/{id}`, `/1password` or `/sudo`) or started a session. That is checked when the connection
+stands, just before the push is handed over.
+
 Once a request that rang is closed, half a second later every phone gets a **take-back**, a silent background
 push (`apns-push-type: background`, priority 5), and the app removes those notifications:
 
@@ -313,7 +431,8 @@ push (`apns-push-type: background`, priority 5), and the app removes those notif
 
 It names all requests that rang and closed within the last 24 hours, latest first, at most 20. iOS delivers
 background pushes as it sees fit, a few an hour at worst, and never to an app the user swiped away in the app
-switcher; repeating the latest ones lets the next push make up for a lost one.
+switcher; repeating the latest ones lets the next push make up for a lost one. A phone whose retry was already
+under way when the request closed gets another take-back once it rang.
 
 ### Push relay (`https://push.shedbell.com`)
 
@@ -334,6 +453,8 @@ Sheds must not hold the app's APNs key, so pushes go through a small stateless r
   (`request_id` must match `^r_[0-9a-z]{1,32}$`).
 - Rate limits: 20 pushes per phone (all handles of one APNs token) per 10 minutes, 120 pushes per client
   IP (IPv6: per /64) per 10 minutes, the same again for take-backs, 60 `/v1/handles` calls per client IP per 10 minutes.
+  The phone and IP limits are checked at once, so a push or take-back refused for its client IP still
+  counts against the phone.
 - "Token gone" (410) = APNs 410, or reason `BadDeviceToken`, `DeviceTokenNotForTopic`, `ExpiredToken`.
 - Shed config: `~/.shedbell/push.json` `{"relay": "https://push.shedbell.com"}` (default). A shed with
   `~/.shedbell/apns.json` keeps pushing directly (developer and self-hosting mode).
@@ -393,8 +514,10 @@ The shed records what it knows about each request reaching the human, so an agen
 silence:
 
 - `Request` gains `pushed_at` (ms, last successful push), `push_error` (text, last failed push, cleared on
-  success), `seen_at` (ms, last time a phone fetched it: `GET /v1/requests/{id}` or a list that included it
-  while pending), `session_at` (ms, last session start). All optional, `null` until they happen.
+  success), `seen_at` (ms, last time the human opened it while pending: `GET /v1/requests/{id}` or a session
+  start), `session_at` (ms, last session start). All optional, `null` until they happen. Lists don't count
+  as seen, because inboxes poll them with nobody looking. So an app fetches a request by id only once the
+  human opened it.
 - `/v1/status` gains `phone: {last_contact_at, via: "tailnet" | "lan" | null, last_trouble?}`: the last
   authenticated request from any phone (since the daemon started), `lan: {enabled, port, addresses,
   devices, last_contact_at, error?}` (`lan.last_contact_at`: newest `last_seen_at` of the enrolled devices,
@@ -454,7 +577,7 @@ shedbell://pair?v=1&host=<MagicDNS name>&ip=<tailnet IPv4>&name=<shed display na
 |---|---|---|
 | GET | `/v1/status` | `{version, tailscale: {ok, ip, host, owner, error?}, permissions: {screen_recording, accessibility}, push: {mode: "relay"\|"direct"\|"off", devices}, pending, session_active, session_request, stay_awake: {while_agents, agents_working}, phone, lan}` (`phone`, `lan`, `session_request`: see Phone contact and delivery) |
 | GET | `/v1/pairing` | `{url}`: the pairing URL above |
-| GET | `/v1/requests` | `[Request]`, pending only (`?all=1` for history); same shape as on the tailnet |
+| GET | `/v1/requests` | `[Request]`, pending only (`?all=1` for every closed one the daemon has in memory too); same shape as on the tailnet |
 | GET | `/v1/doctor` | Linux only: `[{name, ok, fix}]`, what `shedbell doctor` prints |
 
 - `/v1/status` always answers, also while Tailscale is down (`tailscale.ok: false` + `error`); `/v1/pairing`

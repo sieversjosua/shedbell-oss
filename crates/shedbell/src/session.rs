@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer};
+use str0m::channel::{ChannelConfig, ChannelId, Reliability};
 use str0m::format::Codec;
 use str0m::media::{MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
@@ -213,7 +214,7 @@ impl Sessions {
             capture,
             frame_tx,
             target,
-            tick: None,
+            tick: Tick::default(),
             disconnected_at: None,
             source,
             region,
@@ -231,6 +232,7 @@ impl Sessions {
             ticks: crate::net::flag("tick", true),
             trust: Trust::default(),
             last_media: Instant::now(),
+            last_frame: None,
             echo: Echo::new(FRAME_AGAIN),
             small_leaving: false,
         };
@@ -390,7 +392,7 @@ fn spawn_injector(
                 if notices.is_closed() { break; }
                 #[cfg(target_os = "macos")]
                 if approved.is_none() {
-                    focus.ensure_front(&target);
+                    focus.ensure_front(&target, &overlays);
                 }
                 match type_login(
                     &mut injector, &target, &shown_focus, &overlays, user, s,
@@ -418,7 +420,7 @@ fn spawn_injector(
                     | InputMessage::Paste { .. }
                     | InputMessage::Fill { .. }
             ) {
-                focus.ensure_front(&target);
+                focus.ensure_front(&target, &overlays);
             }
             if let InputMessage::Fill { s, field } = &message {
                 // Checked right before typing: the page may have moved on since the phone asked.
@@ -467,9 +469,39 @@ fn target_focus(target: &Target) -> crate::focus::Focus {
 
 /// Types over what the focused field holds: after a wrong password the last try is still there.
 fn replace_field(injector: &mut Injector, s: &str, target: &Target) -> Result<(), String> {
-    use crate::protocol::{Key, Modifier};
-    injector.apply(InputMessage::Key { k: Key::Char('a'), mods: vec![Modifier::Cmd] }, target.frame)?;
+    #[cfg(target_os = "macos")]
+    let several_lines = crate::focus::Entry::focused(target.pid).is_text_area();
+    #[cfg(not(target_os = "macos"))]
+    let several_lines = true;
+    for (k, mods) in select_all(several_lines) {
+        injector.apply(InputMessage::Key { k, mods }, target.frame)?;
+    }
     injector.apply(InputMessage::Text { s: s.to_string() }, target.frame)
+}
+
+/// The keys that select everything in a field. On a Mac ⌘A is a menu command, and Chrome carries it
+/// out while it already takes the letters typed after it: it then selects those too, and the next one
+/// replaces them. ⌃A and ⌃⇧E (start of the line, select to its end) stay in order with the letters.
+/// Unlike arrow keys they also leave an open list of suggestions alone.
+fn select_all(several_lines: bool) -> Vec<(crate::protocol::Key, Vec<crate::protocol::Modifier>)> {
+    use crate::protocol::{Key, Modifier};
+    if several_lines {
+        vec![(Key::Char('a'), vec![Modifier::Cmd])]
+    } else {
+        vec![(Key::Char('a'), vec![Modifier::Ctrl]), (Key::Char('e'), vec![Modifier::Ctrl, Modifier::Shift])]
+    }
+}
+
+/// As `replace_field`, but fails if the field doesn't hold as many characters as were typed.
+fn fill_field(injector: &mut Injector, s: &str, target: &Target) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let entry = crate::focus::Entry::focused(target.pid);
+    replace_field(injector, s, target)?;
+    #[cfg(target_os = "macos")]
+    if !entry.took(s) {
+        return Err("the field doesn't hold what was typed".into());
+    }
+    Ok(())
 }
 
 /// Types a saved login into the focused field: the password into a password field; into a username
@@ -509,11 +541,11 @@ fn type_login(
     let first = focused_field(target, shown, overlays);
     match first {
         Some(Field::Password) => {
-            replace_field(injector, password, target)?;
+            fill_field(injector, password, target)?;
             Ok(true)
         }
         Some(Field::Text) => {
-            replace_field(injector, user, target)?;
+            fill_field(injector, user, target)?;
             let tab = InputMessage::Key { k: crate::protocol::Key::Tab, mods: Vec::new() };
             injector.apply(tab, target.frame)?;
             // A two-step login has no password field yet: the phone keeps the password for it.
@@ -521,7 +553,7 @@ fn type_login(
             while started.elapsed() < NEXT_FIELD_WAIT {
                 std::thread::sleep(Duration::from_millis(60));
                 if live_field() == Some(Field::Password) {
-                    replace_field(injector, password, target)?;
+                    fill_field(injector, password, target)?;
                     return Ok(true);
                 }
             }
@@ -552,6 +584,31 @@ fn refusal(field: crate::focus::Field) -> String {
 struct FocusGuard {
     last_check: Option<Instant>,
     last_raise: Option<Instant>,
+    /// This window was on top after a raise, but its app never became active. Some dialogs and helper
+    /// apps are like that, so it isn't worth waiting for again until something changes.
+    stays_inactive: Option<u32>,
+}
+
+/// Where the session's window is, for input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Standing {
+    /// On top, and input can go out: its app is active, or another app's dialog over it may have the keyboard.
+    Front,
+    /// On top, but the keyboard belongs to another app that shows nothing over it.
+    Inactive,
+    Behind,
+}
+
+impl Standing {
+    fn of(target: &Target, overlays: &HashSet<u32>) -> Self {
+        if !window::is_front(target.pid, target.window_id) {
+            Self::Behind
+        } else if crate::focus::is_active(target.pid) || window::dialog_over(target, overlays) {
+            Self::Front
+        } else {
+            Self::Inactive
+        }
+    }
 }
 
 impl FocusGuard {
@@ -563,24 +620,68 @@ impl FocusGuard {
     /// the keyboard in that moment. Rare, so give it time to settle.
     const SETTLE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 100 } else { 0 });
 
-    fn ensure_front(&mut self, target: &Target) {
+    fn ensure_front(&mut self, target: &Target, overlays: &HashSet<u32>) {
         if target.window_id == 0 || self.last_check.is_some_and(|t| t.elapsed() < Self::CHECK_EVERY) {
             return;
         }
         self.last_check = Some(Instant::now());
-        if window::is_front(target.window_id) || self.last_raise.is_some_and(|t| t.elapsed() < Self::RAISE_EVERY) {
+        self.bring_back(target.window_id, || Standing::of(target, overlays), || window::raise(target));
+    }
+
+    fn bring_back(&mut self, window: u32, look: impl Fn() -> Standing, raise: impl FnOnce() -> Result<(), String>) {
+        let mut standing = look();
+        if standing != Standing::Inactive {
+            self.stays_inactive = None;
+        }
+        if standing == Standing::Front
+            || self.stays_inactive == Some(window)
+            || self.last_raise.is_some_and(|t| t.elapsed() < Self::RAISE_EVERY)
+        {
             return;
         }
         self.last_raise = Some(Instant::now());
-        if let Err(e) = window::raise(target) {
-            println!("[session] could not bring the window back: {e}");
-            return;
+        match raise() {
+            Err(e) => println!("[session] could not bring the window back: {e}"),
+            Ok(()) => {
+                let started = Instant::now();
+                standing = look();
+                while standing != Standing::Front && started.elapsed() < Self::HOLD_AT_MOST {
+                    std::thread::sleep(Duration::from_millis(40));
+                    standing = look();
+                }
+                std::thread::sleep(Self::SETTLE);
+            }
         }
-        let started = Instant::now();
-        while !window::is_front(target.window_id) && started.elapsed() < Self::HOLD_AT_MOST {
-            std::thread::sleep(Duration::from_millis(40));
+        if standing == Standing::Inactive {
+            self.stays_inactive = Some(window);
         }
-        std::thread::sleep(Self::SETTLE);
+    }
+}
+
+/// Keep-awake channel (see TICK_INTERVAL). The phone opens one without retransmits. The SCTP library
+/// gives up such a tick as soon as it is sent, and when an acknowledgement arrives while the next tick
+/// is under way, it tells the phone what it gave up. The phone acknowledges that at once, and so on:
+/// from 30 ms of round trip on this went round for the whole session, up to hundreds of packets a
+/// second. So the shed opens a channel of its own, where only a lost tick is given up.
+#[derive(Default)]
+struct Tick {
+    channel: Option<ChannelId>,
+    replaced: bool,
+}
+
+impl Tick {
+    /// The phone sends on the `tick` channel that opened last. Something arriving on its own one shows
+    /// that it is open there, so the one from here will be the last.
+    fn heard(&mut self, rtc: &mut Rtc) {
+        if !std::mem::replace(&mut self.replaced, true) {
+            rtc.direct_api().create_data_channel(ChannelConfig {
+                label: "tick".into(),
+                ordered: false,
+                // The library counts the first time too: one retransmit.
+                reliability: Reliability::MaxRetransmits { retransmits: 2 },
+                ..Default::default()
+            });
+        }
     }
 }
 
@@ -662,11 +763,13 @@ struct Peer {
     capture: Capture,
     frame_tx: mpsc::UnboundedSender<Frame>,
     target: Target,
-    /// Keep-awake channel opened by the phone (see TICK_INTERVAL).
-    tick: Option<str0m::channel::ChannelId>,
+    tick: Tick,
     ticks: bool,
     trust: Trust,
     last_media: Instant,
+    /// RTP time of the last frame sent. The ticks repeat it: when the last change of a page gets
+    /// lost, nothing else tells the phone that its picture is old.
+    last_frame: Option<u32>,
     echo: Echo,
     /// The packets on their way out belong to a small frame.
     small_leaving: bool,
@@ -993,12 +1096,15 @@ impl Peer {
     }
 
     fn keep_awake(&mut self) {
-        let Some(id) = self.tick.filter(|_| self.connected && self.ticks) else { return };
+        let Some(id) = self.tick.channel.filter(|_| self.connected && self.ticks) else { return };
         if self.last_media.elapsed() < TICK_INTERVAL {
             return;
         }
         if let Some(mut channel) = self.rtc.channel(id) {
-            let _ = channel.write(true, &[0]);
+            let _ = match self.last_frame {
+                Some(time) => channel.write(true, &time.to_be_bytes()),
+                None => channel.write(true, &[0]),
+            };
         }
     }
 
@@ -1078,6 +1184,7 @@ impl Peer {
                     if self.small_leaving {
                         self.echo.add(Instant::now(), t.destination, &t.contents);
                     }
+                    self.echo.add_opening(Instant::now(), t.destination, &t.contents);
                 }
                 Output::Event(event) => self.on_event(event)?,
             }
@@ -1106,6 +1213,11 @@ impl Peer {
     }
 
     fn on_event(&mut self, event: Event) -> Result<(), String> {
+        // Only now is it certain that the channels are open on the phone's end too: it still waits for
+        // a confirmation when they open here.
+        if matches!(event, Event::ChannelData(_)) {
+            self.echo.opened();
+        }
         let stats = &self.stats;
         match event {
             Event::MediaAdded(added) => {
@@ -1141,11 +1253,11 @@ impl Peer {
                             }
                         });
                     }
-                    "tick" => self.tick = Some(id),
+                    "tick" => self.tick.channel = Some(id),
                     _ => {}
                 }
             }
-            Event::ChannelData(data) if Some(data.id) == self.tick => {}
+            Event::ChannelData(data) if Some(data.id) == self.tick.channel => self.tick.heard(&mut self.rtc),
             Event::ChannelData(data) if Some(data.id) == self.input => {
                 match serde_json::from_slice::<InputMessage>(&data.data) {
                     Ok(InputMessage::Bye) => return Err("the phone left".into()),
@@ -1240,6 +1352,7 @@ impl Peer {
             .map_err(|e| e.to_string())?;
         self.stats.sent_frames.fetch_add(1, Relaxed);
         self.last_media = Instant::now();
+        self.last_frame = Some(rtp_time.numer() as u32);
         let affordable = self.stats.target_bitrate.load(Relaxed) as f64 / 8.0 * ECHO_COST.as_secs_f64();
         self.small_leaving = frame.data.len() as f64 <= affordable;
         Ok(())
@@ -1249,6 +1362,49 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::EndReason;
+
+    /// What the guard did for one input: whether it raised the window, and whether the input waited.
+    fn guarded(
+        guard: &mut super::FocusGuard, window: u32, looks: &[super::Standing], raised: Result<(), String>,
+    ) -> (bool, bool) {
+        // As if the last raise was long ago.
+        guard.last_raise = None;
+        let (next, did_raise, started) = (std::cell::Cell::new(0), std::cell::Cell::new(false), std::time::Instant::now());
+        let look = || {
+            let n = next.replace(next.get() + 1);
+            looks[n.min(looks.len() - 1)]
+        };
+        guard.bring_back(window, look, || {
+            did_raise.set(true);
+            raised
+        });
+        (did_raise.get(), started.elapsed() >= super::FocusGuard::HOLD_AT_MOST)
+    }
+
+    #[test]
+    fn a_window_in_front_gets_input_at_once_and_others_are_brought_back() {
+        use super::Standing::{Behind, Front, Inactive};
+        let guard = &mut super::FocusGuard::default();
+        assert_eq!(guarded(guard, 1, &[Front], Ok(())), (false, false));
+        assert_eq!(guarded(guard, 1, &[Behind, Front], Ok(())), (true, false));
+        assert_eq!(guarded(guard, 1, &[Inactive, Front], Ok(())), (true, false), "the keyboard belongs to another app");
+        assert_eq!(guarded(guard, 1, &[Behind], Ok(())), (true, true), "input is held, but not for ever");
+    }
+
+    #[test]
+    fn an_app_that_never_becomes_active_is_waited_for_once() {
+        use super::Standing::{Behind, Front, Inactive};
+        let guard = &mut super::FocusGuard::default();
+        assert_eq!(guarded(guard, 1, &[Inactive], Ok(())), (true, true));
+        assert_eq!(guarded(guard, 1, &[Inactive], Ok(())), (false, false));
+        // Until something changes: another window, being covered, or the app was active after all.
+        assert_eq!(guarded(guard, 2, &[Inactive], Ok(())), (true, true));
+        assert_eq!(guarded(guard, 2, &[Behind, Front], Ok(())), (true, false));
+        assert_eq!(guarded(guard, 2, &[Inactive], Err("no such window".into())), (true, false));
+        assert_eq!(guarded(guard, 2, &[Inactive], Ok(())), (false, false));
+        assert_eq!(guarded(guard, 2, &[Front], Ok(())), (false, false));
+        assert_eq!(guarded(guard, 2, &[Inactive, Front], Ok(())), (true, false));
+    }
 
     #[test]
     fn a_low_estimate_counts_only_on_a_full_link() {
@@ -1268,6 +1424,87 @@ mod tests {
         assert_eq!(trust.judge(5_000_000, later), Some(9_000_000));
         let much_later = later + ms(60_000);
         assert!(trust.judge(5_000_000, much_later).is_some_and(|b| b > 9_000_000 && b < 30_000_000));
+    }
+
+    /// A still page between the real receive core and a shed 40 ms of round trip away.
+    #[test]
+    fn ticks_stay_few_with_a_long_round_trip() {
+        use super::{TICK_INTERVAL, Tick};
+        use shedbell_rx::{sb_client_free, sb_client_new, sb_client_start, sb_string_free};
+        use std::collections::VecDeque;
+        use std::ffi::{CStr, CString, c_char, c_void};
+        use std::time::{Duration, Instant};
+        use str0m::net::{Protocol, Receive};
+        use str0m::{Candidate, Event, Input, Output, RtcConfig};
+
+        extern "C" fn on_frame(_: *mut c_void, _: *const u8, _: usize, _: bool, _: f64, _: f64) {}
+        extern "C" fn on_state(_: *mut c_void, _: i32, _: *const c_char) {}
+        const ONE_WAY: Duration = Duration::from_millis(20);
+        const WATCHED: Duration = Duration::from_secs(2);
+
+        let (host, mut offer) = (CString::new("127.0.0.1").unwrap(), std::ptr::null_mut());
+        let phone = unsafe { sb_client_new(host.as_ptr(), std::ptr::null_mut(), on_frame, on_state, &mut offer) };
+        let offer_json = unsafe { CStr::from_ptr(offer) }.to_string_lossy().into_owned();
+        unsafe { sb_string_free(offer) };
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = socket.local_addr().unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        let mut rtc = RtcConfig::new().clear_codecs().enable_h264(true).build(Instant::now());
+        rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
+        let answer = rtc.sdp_api().accept_offer(serde_json::from_str(&offer_json).unwrap()).unwrap();
+        let answer = CString::new(serde_json::to_string(&answer).unwrap()).unwrap();
+        assert!(unsafe { sb_client_start(phone, answer.as_ptr()) });
+
+        let (mut tick, start, mut ticked) = (Tick::default(), Instant::now(), Instant::now());
+        let (mut to_phone, mut to_shed) = (VecDeque::new(), VecDeque::new());
+        // When the packets of the data channels (DTLS) went out, each way.
+        let (mut sent, mut answered, mut heard) = (Vec::new(), Vec::new(), None);
+        let mut buf = [0; 2000];
+        while start.elapsed() < Duration::from_secs(2) + WATCHED {
+            let now = Instant::now();
+            if let Some(id) = tick.channel.filter(|_| ticked.elapsed() >= TICK_INTERVAL) {
+                ticked = now;
+                rtc.channel(id).unwrap().write(true, &[0]).unwrap();
+            }
+            while let Some((_, to, packet)) = to_phone.pop_front_if(|(at, ..): &mut (Instant, _, Vec<u8>)| *at <= now) {
+                socket.send_to(&packet, to).unwrap();
+            }
+            while let Some((_, source, packet)) = to_shed.pop_front_if(|(at, ..): &mut (Instant, _, Vec<u8>)| *at <= now) {
+                let receive = Receive { proto: Protocol::Udp, source, destination: local, contents: packet[..].try_into().unwrap() };
+                let _ = rtc.handle_input(Input::Receive(now, receive));
+            }
+            let _ = rtc.handle_input(Input::Timeout(now));
+            loop {
+                match rtc.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(packet) => {
+                        if (20..64).contains(&packet.contents[0]) {
+                            sent.push(now);
+                        }
+                        to_phone.push_back((now + ONE_WAY, packet.destination, packet.contents.to_vec()));
+                    }
+                    Output::Event(Event::ChannelOpen(id, label)) if label == "tick" => tick.channel = Some(id),
+                    Output::Event(Event::ChannelData(data)) if Some(data.id) == tick.channel => {
+                        tick.heard(&mut rtc);
+                        heard = Some(now);
+                    }
+                    Output::Event(_) => {}
+                }
+            }
+            if let Ok((len, source)) = socket.recv_from(&mut buf) {
+                if (20..64).contains(&buf[0]) {
+                    answered.push(Instant::now());
+                }
+                to_shed.push_back((Instant::now() + ONE_WAY, source, buf[..len].to_vec()));
+            }
+        }
+        unsafe { sb_client_free(phone) };
+        assert!(heard.is_some_and(|at| at.elapsed() < Duration::from_secs(1)), "the phone uses the same channel");
+        let a_second = |times: &[Instant]| times.iter().filter(|at| at.elapsed() < WATCHED).count() as f32 / WATCHED.as_secs_f32();
+        let (sent, answered) = (a_second(&sent), a_second(&answered));
+        println!("packets a second: {sent} to the phone, {answered} back");
+        assert!(sent > 10.0, "ticks keep coming");
+        assert!(sent < 60.0 && answered < 60.0, "{sent} packets a second to the phone, {answered} back");
     }
 
     #[test]

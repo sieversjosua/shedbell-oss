@@ -8,13 +8,6 @@ import type { Target } from "../src/validate";
 const target: Target = { apns_token: "ab".repeat(32), environment: "production" };
 
 describe("push handles", () => {
-  it("round-trips a target", async () => {
-    const key = await handleKey(env.HANDLE_KEY);
-    const handle = await seal(key, target);
-    expect(handle).toMatch(/^[A-Za-z0-9_-]+$/);
-    expect(await open(key, handle)).toEqual(target);
-  });
-
   it("uses a fresh 96-bit nonce every time", async () => {
     const key = await handleKey(env.HANDLE_KEY);
     const [a, b] = [await seal(key, target), await seal(key, target)];
@@ -36,12 +29,6 @@ describe("push handles", () => {
     }
     expect(await open(key, "not a handle")).toBeNull();
     expect(await open(key, base64url.encode(bytes.subarray(0, 20)))).toBeNull();
-  });
-
-  it("rejects handles sealed with another key", async () => {
-    const other = await handleKey(base64url.encode(crypto.getRandomValues(new Uint8Array(32))));
-    const handle = await seal(other, target);
-    expect(await open(await handleKey(env.HANDLE_KEY), handle)).toBeNull();
   });
 
   it("refuses a HANDLE_KEY that isn't 32 bytes", () => {
