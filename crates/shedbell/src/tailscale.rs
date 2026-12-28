@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -19,6 +19,10 @@ const CANDIDATES: [&str; 4] = [
     "/usr/bin/tailscale",
 ];
 const WHOIS_TTL: Duration = Duration::from_secs(300);
+/// Wait after the first lookup that named nobody. It grows with every further one, up to
+/// `REFRESH_DOWN`: a hiccup doesn't lock the owner out, and a retrying phone can't start a process
+/// per request. "Peer not found" counts too: Tailscale says it about everyone until it has its map.
+const WHOIS_RETRY: Duration = Duration::from_secs(1);
 /// Polling cadence of the background refresh while the node is up / down.
 pub const REFRESH_UP: Duration = Duration::from_secs(15);
 pub const REFRESH_DOWN: Duration = Duration::from_secs(3);
@@ -52,17 +56,24 @@ pub struct TailscaleStatus {
 }
 
 pub struct Tailscale {
+    /// Finds the CLI; tests put another one in its place.
+    cli: fn() -> Option<&'static str>,
     node: RwLock<Option<Node>>,
     error: Mutex<Option<String>>,
     /// Consecutive failed probes that didn't prove Tailscale down (CLI timeout, empty output).
     blips: std::sync::atomic::AtomicU32,
-    whois_cache: Mutex<HashMap<IpAddr, (Instant, Option<String>)>>,
+    whois_cache: Mutex<HashMap<IpAddr, Arc<WhoisSlot>>>,
 }
+
+/// The last answer for one address: its login, or how many lookups in a row named nobody. Locked
+/// while a lookup runs, so parallel callers share it.
+type WhoisSlot = tokio::sync::Mutex<Option<(Instant, Result<String, u32>)>>;
 
 impl Tailscale {
     /// Never fails: call `refresh` to learn the node.
     pub fn new() -> Self {
         Self {
+            cli,
             node: RwLock::new(None),
             error: Mutex::new(Some("Tailscale status unknown".into())),
             blips: std::sync::atomic::AtomicU32::new(0),
@@ -110,7 +121,7 @@ impl Tailscale {
     }
 
     async fn probe(&self) -> Result<Node, Probe> {
-        let cli = cli().ok_or_else(|| Probe::Down("Tailscale is not installed".into()))?;
+        let cli = (self.cli)().ok_or_else(|| Probe::Down("Tailscale is not installed".into()))?;
         probe_at(cli).await
     }
 }
@@ -208,26 +219,45 @@ impl Tailscale {
 
     /// Login name of the user owning the tailnet node at `ip`, if any.
     pub async fn whois(&self, ip: IpAddr) -> Option<String> {
-        let cli = cli()?;
-        if let Some((at, login)) = self.cache().get(&ip) {
-            if at.elapsed() < WHOIS_TTL {
-                return login.clone();
-            }
-        }
-        let login = run(cli, &["whois", "--json", &ip.to_string()])
-            .await
-            .ok()
-            .and_then(|out| serde_json::from_str::<Value>(&out).ok())
-            .and_then(|v| v["UserProfile"]["LoginName"].as_str().map(str::to_string));
-        self.cache().insert(ip, (Instant::now(), login.clone()));
-        login
+        let cli = (self.cli)()?;
+        self.whois_cached(ip, whois_at(cli, ip)).await
     }
 
-    fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, (Instant, Option<String>)>> {
+    /// The remembered answer for `ip`, else the one `lookup` gives. One lookup per address at a time.
+    async fn whois_cached(&self, ip: IpAddr, lookup: impl Future<Output = Option<String>> + Send + 'static) -> Option<String> {
+        let mut answer = self.whois_slot(ip).lock_owned().await;
+        let misses = match &*answer {
+            Some((at, Ok(login))) if at.elapsed() < WHOIS_TTL => return Some(login.clone()),
+            Some((at, Err(misses))) if at.elapsed() < (WHOIS_RETRY * *misses).min(REFRESH_DOWN) => return None,
+            Some((_, Err(misses))) => *misses,
+            _ => 0,
+        };
+        // Its own task: a caller that hangs up doesn't make the others start over.
+        tokio::spawn(async move {
+            let login = lookup.await;
+            *answer = Some((Instant::now(), login.clone().ok_or(misses + 1)));
+            login
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    fn whois_slot(&self, ip: IpAddr) -> Arc<WhoisSlot> {
         self.whois_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(ip)
+            .or_default()
+            .clone()
     }
+}
+
+/// The login `cli whois` gives for `ip`. None if it names nobody or gives no usable answer.
+async fn whois_at(cli: &str, ip: IpAddr) -> Option<String> {
+    let out = run(cli, &["whois", "--json", &ip.to_string()]).await.ok()?;
+    let whois: Value = serde_json::from_str(&out).ok()?;
+    whois["UserProfile"]["LoginName"].as_str().map(str::to_string)
 }
 
 /// Looked up on every use: on a first run Tailscale often gets installed while the daemon is up.
@@ -265,6 +295,8 @@ async fn run(cli: &str, args: &[&str]) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use tokio::sync::Semaphore;
 
     /// Mimics the macOS app binary since Tailscale 1.104.5: without a terminal-ish environment or
     /// `TAILSCALE_BE_CLI` it tries to start the GUI and exits 0 with no status. The daemon runs
@@ -296,5 +328,202 @@ mod tests {
         assert_eq!(node.ip, "100.101.102.103".parse::<IpAddr>().unwrap());
         assert_eq!(node.host, "mac.tail.ts.net");
         assert_eq!(node.owner_login, "owner@github");
+    }
+
+    const PHONE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 1));
+    const OTHER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 2));
+    const OWNER: &str = "owner@github";
+
+    /// Makes the remembered answer for `ip` older.
+    async fn age(ts: &Tailscale, ip: IpAddr, by: Duration) {
+        let slot = ts.whois_slot(ip);
+        let mut answer = slot.lock().await;
+        let (at, _) = answer.as_mut().unwrap();
+        *at = at.checked_sub(by).unwrap();
+    }
+
+    /// Asks with a lookup that answers `login`; returns the answer and whether the lookup ran.
+    async fn ask(ts: &Tailscale, ip: IpAddr, login: Option<&'static str>) -> (Option<String>, bool) {
+        let ran = Arc::new(AtomicU32::new(0));
+        let lookup = {
+            let ran = ran.clone();
+            async move {
+                ran.fetch_add(1, Ordering::Relaxed);
+                login.map(str::to_string)
+            }
+        };
+        let answer = ts.whois_cached(ip, lookup).await;
+        (answer, ran.load(Ordering::Relaxed) == 1)
+    }
+
+    fn named(login: &str, asked: bool) -> (Option<String>, bool) {
+        (Some(login.to_string()), asked)
+    }
+
+    async fn soon<T>(f: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), f).await.expect("whois still waits")
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_names_nobody_is_refused_and_soon_repeated() {
+        let ts = Tailscale::new();
+        // Waits 1, 2, 3, 3, ... seconds after each miss; until then nobody asks Tailscale.
+        for wait in [1, 2, 3, 3, 3] {
+            assert_eq!(ask(&ts, PHONE, None).await, (None, true));
+            age(&ts, PHONE, Duration::from_millis(wait * 1000 - 500)).await;
+            assert_eq!(ask(&ts, PHONE, Some(OWNER)).await, (None, false));
+            age(&ts, PHONE, Duration::from_millis(500)).await;
+        }
+        assert_eq!(ask(&ts, PHONE, Some(OWNER)).await, named(OWNER, true));
+        // The next hiccup starts at one second again.
+        age(&ts, PHONE, WHOIS_TTL).await;
+        assert_eq!(ask(&ts, PHONE, None).await, (None, true));
+        age(&ts, PHONE, WHOIS_RETRY).await;
+        assert_eq!(ask(&ts, PHONE, Some(OWNER)).await, named(OWNER, true));
+    }
+
+    #[tokio::test]
+    async fn a_login_counts_for_five_minutes_and_never_after_a_failed_lookup() {
+        let ts = Tailscale::new();
+        assert_eq!(ask(&ts, PHONE, Some(OWNER)).await, named(OWNER, true));
+        age(&ts, PHONE, Duration::from_secs(290)).await;
+        assert_eq!(ask(&ts, PHONE, Some("guest")).await, named(OWNER, false));
+        age(&ts, PHONE, Duration::from_secs(10)).await;
+        assert_eq!(ask(&ts, PHONE, None).await, (None, true));
+        assert_eq!(ask(&ts, PHONE, Some(OWNER)).await, (None, false));
+        // The address went to someone else in the meantime.
+        age(&ts, PHONE, WHOIS_RETRY).await;
+        assert_eq!(ask(&ts, PHONE, Some("guest")).await, named("guest", true));
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_only_for_the_address_it_was_asked_for() {
+        let ts = Tailscale::new();
+        assert_eq!(ask(&ts, PHONE, Some(OWNER)).await, named(OWNER, true));
+        assert_eq!(ask(&ts, OTHER, Some("guest")).await, named("guest", true));
+        assert_eq!(ask(&ts, PHONE, None).await, named(OWNER, false));
+    }
+
+    #[tokio::test]
+    async fn parallel_callers_share_one_lookup_even_if_the_first_hangs_up() {
+        for login in [Some(OWNER), Some("guest"), None] {
+            let (ts, runs, gate) = (Arc::new(Tailscale::new()), Arc::new(AtomicU32::new(0)), Arc::new(Semaphore::new(0)));
+            let mut callers: Vec<_> = (0..10)
+                .map(|_| {
+                    let (ts, runs, gate) = (ts.clone(), runs.clone(), gate.clone());
+                    let lookup = async move {
+                        runs.fetch_add(1, Ordering::Relaxed);
+                        gate.acquire().await.unwrap().forget();
+                        login.map(str::to_string)
+                    };
+                    tokio::spawn(async move { ts.whois_cached(PHONE, lookup).await })
+                })
+                .collect();
+            soon(async {
+                while runs.load(Ordering::Relaxed) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            let first = callers.remove(0);
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            // The hanging lookup holds up nobody else.
+            assert_eq!(soon(ask(&ts, OTHER, Some("other"))).await, named("other", true));
+            gate.add_permits(10);
+            for caller in callers {
+                assert_eq!(soon(caller).await.unwrap().as_deref(), login);
+            }
+            assert_eq!(runs.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_panics_lets_nobody_in_and_blocks_nobody() {
+        let ts = Tailscale::new();
+        assert_eq!(ask(&ts, PHONE, Some(OWNER)).await, named(OWNER, true));
+        age(&ts, PHONE, WHOIS_TTL).await;
+        assert_eq!(soon(ts.whois_cached(PHONE, async { panic!("on purpose") })).await, None);
+        assert_eq!(soon(ask(&ts, PHONE, Some("guest"))).await, named("guest", true));
+    }
+
+    #[tokio::test]
+    async fn only_a_clean_answer_from_the_cli_names_a_login() {
+        let dir = std::env::temp_dir().join(format!("shedbell-whois-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("tailscale");
+        let script = r#"#!/bin/sh
+login='{"UserProfile":{"LoginName":"owner@github"}}'
+case "$*" in
+  "whois --json 100.64.0.1") echo "$login";;
+  "whois --json 100.64.0.2") echo "$login"; exit 1;;
+  "whois --json 100.64.0.3") echo "peer not found" >&2; exit 1;;
+  "whois --json 100.64.0.4") echo "The Tailscale GUI failed to start: $login";;
+  "whois --json 100.64.0.5") echo '{"UserProfile":{"DisplayName":"owner@github"}}';;
+esac
+"#;
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // On Linux a file can't run while a process another test is starting still has it open for writing.
+        for _ in 0..200 {
+            if Command::new(&cli).output().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut logins = Vec::new();
+        for last in 1..=6 {
+            logins.push(whois_at(cli.to_str().unwrap(), IpAddr::from([100, 64, 0, last])).await);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(logins, [Some(OWNER.to_string()), None, None, None, None, None]);
+    }
+
+    /// Through the real tailnet API, with a CLI that can't answer: only what is remembered counts.
+    #[tokio::test]
+    async fn the_tailnet_api_lets_in_only_the_owners_login() {
+        let home = std::env::temp_dir().join(format!("shedbell-owner-{}", std::process::id()));
+        let app = Arc::new(crate::api::App {
+            store: Default::default(),
+            sessions: crate::session::Sessions::new(crate::window::WindowWatcher::idle()),
+            push: crate::push::Push::load_from(&home),
+            awake: Default::default(),
+            tailscale: Tailscale { cli: || Some("/nonexistent/tailscale"), ..Tailscale::new() },
+            lan: Arc::new(crate::lan::Lan::load(home.join("lan"), 0)),
+            phone: Default::default(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = crate::api::tailnet(app.clone()).into_make_service_with_connect_info::<crate::lan::Conn>();
+        let server = tokio::spawn(async move { axum::serve(listener, service).await });
+        let shed_of = |owner: Option<&str>| {
+            *app.tailscale.node.write().unwrap() =
+                owner.map(|o| Node { ip: PHONE, host: String::new(), owner_login: o.to_string() });
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let status = |age: Duration, answer: Result<&str, u32>| {
+            let (slot, answer) = (app.tailscale.whois_slot(addr.ip()), answer.map(str::to_string));
+            let request = http.get(format!("http://{addr}/v1/requests"));
+            async move {
+                *slot.lock().await = Some((Instant::now().checked_sub(age).unwrap(), answer));
+                request.send().await.unwrap().status().as_u16()
+            }
+        };
+        let now = Duration::ZERO;
+
+        shed_of(Some(OWNER));
+        assert_eq!(status(now, Ok(OWNER)).await, 200);
+        assert_eq!(status(now, Ok("guest")).await, 403);
+        assert_eq!(status(now, Err(1)).await, 403);
+        assert_eq!(status(WHOIS_TTL, Ok(OWNER)).await, 403, "an expired login");
+        // The shed is signed in as someone else now: the owner of this moment counts.
+        shed_of(Some("someone-else"));
+        assert_eq!(status(now, Ok(OWNER)).await, 403);
+        shed_of(None);
+        assert_eq!(status(now, Ok(OWNER)).await, 403);
+        assert_eq!(status(now, Err(1)).await, 403, "nobody is not the owner of nothing");
+
+        server.abort();
+        std::fs::remove_dir_all(home).ok();
     }
 }
