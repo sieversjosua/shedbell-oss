@@ -138,7 +138,8 @@ impl Store {
         // The journal appends every change; the last line per id is the current state.
         let mut latest: HashMap<String, Request> = HashMap::new();
         for line in std::fs::read_to_string(&path).unwrap_or_default().lines() {
-            if let Ok(request) = serde_json::from_str::<Request>(line) {
+            // In older journals, two entries written at the same moment can share a line.
+            for request in serde_json::Deserializer::from_str(line).into_iter::<Request>().map_while(Result::ok) {
                 latest.insert(request.id.clone(), request);
             }
         }
@@ -410,7 +411,8 @@ impl Store {
             .create(true)
             .append(true)
             .open(path)
-            .and_then(|mut f| writeln!(f, "{line}"));
+            // Entry and line break in one write, so another thread's entry can't come between them.
+            .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
         if let Err(e) = appended {
             println!("[store] could not write history: {e}");
         }
@@ -571,6 +573,36 @@ mod tests {
         std::fs::write(&path, format!("{line}\n")).unwrap();
         let store = Store::with_history(path.clone());
         assert_eq!(store.get("r_old").map(|r| r.kind), Some(Kind::Agent));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn entries_written_at_the_same_moment_get_their_own_lines() {
+        let path = std::env::temp_dir().join(format!("shedbell-store-lines-{}-{}.jsonl", std::process::id(), now_ms()));
+        let store = Store::with_history(path.clone());
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| (0..100).for_each(|_| drop(store.create(input(), Kind::Agent))));
+            }
+        });
+        let journal = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(journal.lines().filter(|l| serde_json::from_str::<Request>(l).is_ok()).count(), 800);
+        assert_eq!(journal.lines().count(), 800);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn two_entries_on_one_line_both_count() {
+        let path = std::env::temp_dir().join(format!("shedbell-store-shared-{}-{}.jsonl", std::process::id(), now_ms()));
+        let line = |id: &str, status: &str| {
+            format!(r#"{{"id":"{id}","status":"{status}","reason":"Sign in","app":null,"title":null,"agent":null,"created_at":{0},"updated_at":{0},"note":null}}"#, now_ms())
+        };
+        let journal = [line("r_a", "pending"), "\n".into(), line("r_b", "pending"), line("r_a", "resolved"), "\n\n".into(), line("r_c", "pending"), r#"{"id":"r_cut"#.into()];
+        std::fs::write(&path, journal.concat()).unwrap();
+        let store = Store::with_history(path.clone());
+        assert_eq!(store.get("r_a").map(|r| r.status), Some(Status::Resolved), "not open again");
+        assert_eq!(store.get("r_b").map(|r| r.status), Some(Status::Pending));
+        assert_eq!(store.get("r_c").map(|r| r.status), Some(Status::Pending), "whatever is cut off behind it");
         let _ = std::fs::remove_file(path);
     }
 
