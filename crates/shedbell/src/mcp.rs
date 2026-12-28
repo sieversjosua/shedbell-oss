@@ -121,7 +121,7 @@ fn tools() -> Value {
         },
         {
             "name": "wait_for_human",
-            "description": "Keep waiting on a request from request_human that is still pending.",
+            "description": "Keep waiting on a request from request_human that is still pending. This blocks you: prefer the background command that request_human names when it returns without an answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}, "wait_seconds": wait},
@@ -327,13 +327,18 @@ pub fn delivery_line(request: &Request, session_request: Option<&str>, now: u64)
 }
 
 /// The text for a request still pending after the wait.
-pub fn pending_text(id: &str, delivery: Option<&str>, warning: Option<&str>) -> String {
+pub fn pending_text(id: &str, background: &str, delivery: Option<&str>, warning: Option<&str>) -> String {
     let mut text = format!("Still waiting for the human (request {id}).");
     if let Some(delivery) = delivery {
         text.push(' ');
         text.push_str(delivery);
     }
-    text.push_str(" Call wait_for_human with this id to keep waiting, or cancel_human_request if the blocker is gone.");
+    text.push_str(&format!(
+        " They may be away for a while, so don't sit in another wait: if you can run a shell command in the \
+         background, start `{background}` there. It ends when they are done. Do whatever doesn't depend on this \
+         meanwhile, or end your turn. Without background commands, call wait_for_human with this id. If the blocker \
+         is gone, call cancel_human_request."
+    ));
     if let Some(warning) = warning {
         text.push('\n');
         text.push_str(warning);
@@ -393,7 +398,7 @@ async fn wait(client: &reqwest::Client, id: &str, args: &Value) -> Result<String
             // The phone got to the request, so whatever Tailscale is doing didn't stop it.
             let reached = request.seen_at.is_some() || request.session_at.is_some();
             let warning = status.as_ref().and_then(|s| warning_from(s, now)).filter(|_| !reached);
-            pending_text(id, delivery.as_deref(), warning.as_ref().map(Warning::text))
+            pending_text(id, &background_wait(id), delivery.as_deref(), warning.as_ref().map(Warning::text))
         }
     })
 }
@@ -413,6 +418,9 @@ async fn wait_until(
             .send()
             .await;
         match attempt {
+            Ok(response) if !response.status().is_success() => {
+                return Err(format!("Request {id}: {}", response.text().await.unwrap_or_default()));
+            }
             Ok(response) => return response.json().await.map_err(|e| e.to_string()),
             Err(e) => {
                 let since = *outage_started.get_or_insert_with(Instant::now);
@@ -423,6 +431,24 @@ async fn wait_until(
             }
         }
     }
+}
+
+/// Waits until the request closes or `seconds` are over, for the CLI: longer than the daemon holds
+/// one call (10 minutes), and through any number of its restarts.
+pub async fn wait_long(client: &reqwest::Client, id: &str, seconds: u64) -> Result<Request, String> {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        let request = wait_until(client, id, deadline, &mut None).await?;
+        if request.status != Status::Pending || Instant::now() >= deadline {
+            return Ok(request);
+        }
+    }
+}
+
+/// The command that waits without holding up the agent.
+fn background_wait(id: &str) -> String {
+    let binary = std::env::current_exe().map_or_else(|_| "shedbell".into(), |p| p.display().to_string());
+    format!("'{binary}' wait {id}")
 }
 
 /// Withdraws a request and says what became of it: the human may have been faster.
@@ -523,11 +549,14 @@ mod tests {
 
     #[test]
     fn pending_text_puts_delivery_before_instructions() {
-        let text = pending_text("r1", Some("The human looked at it 1 min ago."), Some("Warning: x"));
+        let text = pending_text("r1", "shedbell wait r1", Some("The human looked at it 1 min ago."), Some("Warning: x"));
         assert_eq!(
             text,
-            "Still waiting for the human (request r1). The human looked at it 1 min ago. Call wait_for_human with \
-             this id to keep waiting, or cancel_human_request if the blocker is gone.\nWarning: x"
+            "Still waiting for the human (request r1). The human looked at it 1 min ago. They may be away for a \
+             while, so don't sit in another wait: if you can run a shell command in the background, start \
+             `shedbell wait r1` there. It ends when they are done. Do whatever doesn't depend on this meanwhile, or \
+             end your turn. Without background commands, call wait_for_human with this id. If the blocker is gone, \
+             call cancel_human_request.\nWarning: x"
         );
     }
 }
