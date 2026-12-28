@@ -759,9 +759,10 @@ async fn sudo_setup(State(app): Shared, headers: axum::http::HeaderMap) -> ApiRe
 }
 
 async fn sudo_payload(State(app): Shared, Path(id): Path<String>) -> Response {
-    let Some(ask) = app.store.update(&id, |r| store::mark_seen(r, now_ms())).and_then(|r| r.sudo) else {
+    let Some(ask) = app.store.get(&id).and_then(|r| r.sudo) else {
         return StatusCode::GONE.into_response();
     };
+    app.store.update(&id, |r| store::mark_opened(r, now_ms()));
     ([("cache-control", "no-store")], Json(ask.payload())).into_response()
 }
 
@@ -1231,7 +1232,7 @@ mod ring_tests {
         type Way = (&'static str, fn(&Arc<App>, &str) -> Settling);
         let mut relay = Relay::new(protocol).await;
         relay.network.handshakes.forget_permits(Semaphore::MAX_PERMITS);
-        let ways: [Way; 12] = [
+        let ways: [Way; 13] = [
             ("nothing happened", |_, _| Box::pin(async {})),
             ("done on another device", |app, id| {
                 let (app, id) = (app.clone(), id.to_string());
@@ -1282,6 +1283,10 @@ mod ring_tests {
                 drop(PendingApproval(app.clone(), id.to_string()));
                 Box::pin(async {})
             }),
+            ("sudo screen opened", |app, id| {
+                let (app, id) = (app.clone(), id.to_string());
+                Box::pin(async move { assert_eq!(sudo_payload(State(app), Path(id)).await.status(), StatusCode::OK) })
+            }),
         ];
         for (way, settle) in ways {
             let app = app("last", &relay.url, &[], [1; 5]);
@@ -1290,6 +1295,8 @@ mod ring_tests {
                     "site": "example.com", "reason": "Sign in", "accessRequestId": "request-1",
                     "entryId": "entry-1", "accessRequestReference": "opaque",
                 })).unwrap())
+            } else if way.starts_with("sudo") {
+                app.store.create_sudo(crate::sudo::Ask::setup("alex".into(), "shed".into()))
             } else {
                 request(&app)
             };

@@ -17,10 +17,32 @@ enum RequestLocator {
         case failed(ShedError)
     }
 
-    /// Each shed gets `timeout` to answer; the search ends as soon as one has the request.
-    static func locate(
-        _ requestID: String, on sheds: [any ShedService], timeout: Duration = .seconds(3)
-    ) async -> Outcome {
+    /// The waits before asking again while no shed can be reached.
+    private static let retryDelays: [Duration] = [.milliseconds(300), .seconds(1), .seconds(2)]
+    /// How long after the first round another one may still start.
+    private static let retryWindow: Duration = .seconds(6)
+
+    /// Asks all sheds, and again if none could be reached: this iPhone's Tailscale is often still
+    /// waking up after a push tap. One answer of any kind shows that it works, so then nobody is
+    /// asked twice: a sleeping shed mustn't hold up "Request not found".
+    static func locate<C: Clock>(
+        _ requestID: String, on sheds: [any ShedService], timeout: Duration = .seconds(3), clock: C = ContinuousClock()
+    ) async -> Outcome where C.Duration == Duration {
+        let start = clock.now
+        var delays = retryDelays.makeIterator()
+        while true {
+            let outcome = await askAll(sheds, for: requestID, timeout: timeout)
+            guard case .missing(_, let errors) = outcome, !errors.isEmpty, errors.count == sheds.count,
+                  errors.allSatisfy({ $0 == .unreachable || $0 == .hostNotFound }),
+                  let delay = delays.next(), start.duration(to: clock.now) + delay <= retryWindow
+            else { return outcome }
+            try? await clock.sleep(for: delay)
+            if Task.isCancelled { return outcome }
+        }
+    }
+
+    /// Each shed gets `timeout` to answer; the round ends as soon as one has the request.
+    private static func askAll(_ sheds: [any ShedService], for requestID: String, timeout: Duration) async -> Outcome {
         await withTaskGroup(of: (Int, Answer).self) { group in
             for (index, shed) in sheds.enumerated() {
                 group.addTask { (index, await ask(shed, for: requestID, timeout: timeout)) }
