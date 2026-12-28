@@ -17,8 +17,8 @@ const HISTORY_LOAD: usize = 50;
 /// from another app.
 const OPENED_GRACE_MS: u64 = 10 * 60 * 1000;
 
-/// A phone fetching a request is journaled the first time, then at most this often: the app
-/// polls, and every journal line stays on disk.
+/// Opening a request, or waiting for it, is journaled the first time, then at most this often: apps
+/// and agents repeat both, and every journal line stays on disk.
 const SEEN_JOURNAL_MS: u64 = 60_000;
 
 /// How far back, and how many, closed requests a take-back names. iOS drops some of these pushes, so
@@ -53,7 +53,7 @@ pub fn mark_pushed(request: &mut Request, outcome: &Result<(), String>, now: u64
     Change::Journal
 }
 
-/// A phone fetched the request (or a list that included it). Only pending requests count.
+/// The human opened the request in an app, which then fetched it by id. Only pending requests count.
 pub fn mark_seen(request: &mut Request, now: u64) -> Change {
     if request.status != Status::Pending {
         return Change::None;
@@ -455,6 +455,23 @@ mod tests {
         assert_eq!(store.revision_after(None).await, closed);
     }
 
+
+    /// The iPhone app sends Done again when it didn't hear back.
+    #[test]
+    fn closing_again_changes_nothing() {
+        let store = Store::default();
+        let id = store.create(input(), Kind::Agent).id;
+        let closed = store.close(&id, Status::Resolved, None, Some("123456".into())).unwrap();
+        let revision = *store.watch_changes().borrow();
+
+        for (status, answer) in [(Status::Resolved, Some("123456".into())), (Status::Resolved, None), (Status::Declined, None)] {
+            let again = store.close(&id, status, None, answer).expect("still an answer, not a 404");
+            assert_eq!(again.status, Status::Resolved);
+            assert_eq!(again.answer.as_deref(), Some("123456"));
+            assert_eq!(again.updated_at, closed.updated_at);
+        }
+        assert_eq!(*store.watch_changes().borrow(), revision, "no inbox wakes up for it");
+    }
 
     #[test]
     fn seeing_a_request_is_not_an_inbox_change() {
