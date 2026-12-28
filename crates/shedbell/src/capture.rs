@@ -247,16 +247,18 @@ enum Hold {
     Off,
     /// The stream is changing: what arrives may be wrong.
     Switching,
-    /// It has changed: the next picture is right. If none comes by then, the last one was.
-    Until(Instant),
+    /// It has changed: the next picture shown from then on is right. If none comes within
+    /// `NEXT_PICTURE`, the last one was.
+    Since(Instant),
 }
 
 impl Hold {
     /// The next picture came at most 19 ms after the change.
     const NEXT_PICTURE: Duration = Duration::from_millis(30);
 
-    fn picture_arrived(&mut self) {
-        if matches!(self, Self::Until(_)) {
+    /// `shown`: when the picture was on the screen. One from before the change can arrive after it.
+    fn picture_arrived(&mut self, shown: Instant) {
+        if matches!(self, Self::Since(change) if shown >= *change) {
             *self = Self::Off;
         }
     }
@@ -266,7 +268,9 @@ impl Hold {
         match self {
             Self::Off => None,
             Self::Switching => Some(REFRESH_POLL),
-            Self::Until(end) => Some(end.saturating_duration_since(now)).filter(|left| !left.is_zero()),
+            Self::Since(change) => {
+                Some((change + Self::NEXT_PICTURE).saturating_duration_since(now)).filter(|left| !left.is_zero())
+            }
         }
     }
 }
@@ -403,6 +407,13 @@ struct Pending {
     capture_us: u64,
 }
 
+impl Pending {
+    /// When this was on the screen. `capture_us` is the time since then.
+    fn shown(&self) -> Instant {
+        self.captured.checked_sub(Duration::from_micros(self.capture_us)).unwrap_or(self.captured)
+    }
+}
+
 impl Pipeline {
     fn new(shape: Shape, bitrate: i32, stats: Arc<Stats>, frames: UnboundedSender<Frame>) -> Result<Self, VTError> {
         // A session that already fell back to software keeps it when the window changes.
@@ -453,7 +464,7 @@ impl Pipeline {
 
     fn deliver(&self, picture: Pending) {
         let mut slot = self.slot();
-        slot.hold.picture_arrived();
+        slot.hold.picture_arrived(picture.shown());
         if slot.next.replace(picture).is_some() {
             self.stats.mailbox_drops.fetch_add(1, Ordering::Relaxed);
         }
@@ -465,7 +476,7 @@ impl Pipeline {
     fn switch<E>(&self, change: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
         self.slot().hold = Hold::Switching;
         let done = change();
-        self.slot().hold = if done.is_ok() { Hold::Until(Instant::now() + Hold::NEXT_PICTURE) } else { Hold::Off };
+        self.slot().hold = if done.is_ok() { Hold::Since(Instant::now()) } else { Hold::Off };
         self.ready.notify_one();
         done
     }
@@ -868,16 +879,17 @@ mod tests {
 
     #[test]
     fn a_hold_ends_with_the_next_picture_or_after_a_moment() {
-        let end = Instant::now() + Duration::from_secs(1);
-        let before = end - Duration::from_millis(1);
+        let change = Instant::now() + Duration::from_secs(1);
+        let (earlier, end) = (change - Duration::from_millis(1), change + Hold::NEXT_PICTURE);
         let mut hold = Hold::Switching;
-        hold.picture_arrived();
-        assert!(hold.left(before).is_some(), "a picture during the switch may be wrong");
-        hold = Hold::Until(end);
-        assert_eq!(hold.left(before), Some(Duration::from_millis(1)));
+        hold.picture_arrived(change);
+        assert!(hold.left(change).is_some(), "a picture during the switch may be wrong");
+        hold = Hold::Since(change);
+        hold.picture_arrived(earlier);
+        assert_eq!(hold.left(change), Some(Hold::NEXT_PICTURE), "a late picture from before the change may be wrong");
         assert!(hold.left(end).is_none(), "nothing followed: the last picture was right");
-        hold.picture_arrived();
-        assert!(hold.left(before).is_none(), "the next picture is right");
+        hold.picture_arrived(change);
+        assert!(hold.left(change).is_none(), "the next picture is right");
     }
 
     #[test]
