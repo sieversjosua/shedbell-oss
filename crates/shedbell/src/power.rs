@@ -64,9 +64,15 @@ impl StayAwake {
         self.apply();
     }
 
-    #[cfg(target_os = "macos")]
     fn apply(&self) {
-        let needed = self.requests.load(Ordering::Relaxed) || self.agents.load(Ordering::Relaxed);
+        // Tests leave the machine they run on alone.
+        if !cfg!(test) {
+            self.hold(self.requests.load(Ordering::Relaxed) || self.agents.load(Ordering::Relaxed));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hold(&self, needed: bool) {
         let mut held = self.assertion.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match (needed, *held) {
             (true, None) => {
@@ -93,8 +99,7 @@ impl StayAwake {
     }
 
     #[cfg(target_os = "linux")]
-    fn apply(&self) {
-        let needed = self.requests.load(Ordering::Relaxed) || self.agents.load(Ordering::Relaxed);
+    fn hold(&self, needed: bool) {
         let mut held = self.inhibitor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if held.as_mut().is_some_and(|child| !matches!(child.try_wait(), Ok(None))) {
             *held = None;
