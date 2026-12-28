@@ -23,6 +23,12 @@ impl<T> Pastes<T> {
         self.latest
     }
 
+    /// The human copied something since the last paste: from now on that is theirs.
+    #[cfg(target_os = "macos")]
+    pub fn human_copied(&mut self) {
+        self.saved = None;
+    }
+
     /// What to put back once `ticket`'s delay is over: nothing while a later paste is pending.
     pub fn finish(&mut self, ticket: u64) -> Option<T> {
         if ticket == self.latest { self.saved.take() } else { None }
