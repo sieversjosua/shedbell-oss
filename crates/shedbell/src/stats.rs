@@ -14,6 +14,8 @@ pub struct Stats {
     pub sent_frames: AtomicU64,
     /// Captured frames replaced in the encoder's one-slot mailbox before being encoded.
     pub mailbox_drops: AtomicU64,
+    /// Captured frames not encoded because exactly this picture was sent just before.
+    pub same_pictures: AtomicU64,
     /// Gaps between captured frames longer than 1.6 frame intervals: the source (or capture)
     /// skipped, so the phone can't be smoother than this.
     pub capture_gaps: AtomicU64,
@@ -62,11 +64,12 @@ impl Stats {
         let cap_max = stats.capture_us_max.swap(0, Relaxed);
         let sent = stats.sent_frames.swap(0, Relaxed);
         let mailbox_drops = stats.mailbox_drops.swap(0, Relaxed);
+        let same = stats.same_pictures.swap(0, Relaxed);
         let capture_gaps = stats.capture_gaps.swap(0, Relaxed);
         let target = stats.target_bitrate.load(Relaxed);
         let avg = |sum: u64| if frames == 0 { 0.0 } else { sum as f64 / frames as f64 / 1000.0 };
         println!(
-            "[send] fps={frames} sent={sent} key={keyframes} mbox_drop={mailbox_drops} cap_gaps={capture_gaps} kbps={} target_kbps={} nacks={} plis={} loss={:.1}% rtt_ms={} encode_ms avg={:.2} max={:.2} capture_ms avg={:.2} max={:.2}",
+            "[send] fps={frames} sent={sent} key={keyframes} mbox_drop={mailbox_drops} same={same} cap_gaps={capture_gaps} kbps={} target_kbps={} nacks={} plis={} loss={:.1}% rtt_ms={} encode_ms avg={:.2} max={:.2} capture_ms avg={:.2} max={:.2}",
             bytes * 8 / 1000,
             target / 1000,
             stats.nacks.load(Relaxed),
