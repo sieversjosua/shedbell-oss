@@ -176,7 +176,7 @@ fn content(options: SCShareableContentOptions) -> Result<SCShareableContent, Str
     if !crate::status::permissions().screen_recording {
         return Err("Shedbell on the Mac isn't allowed to record the screen yet. On the Mac: Shedbell menu → Finish Setup → Screen Recording.".into());
     }
-    options.get().map_err(|e| format!("screen capture unavailable: {e}"))
+    options.get().map_err(|e| format!("{}: {e}", crate::session::NO_CAPTURE))
 }
 
 /// All on-screen windows, for diagnosing which process shows a dialog (local debug API).

@@ -11,6 +11,8 @@ struct ApprovalView: View {
     @State private var request: LoginApproval?
     @State private var activity: OnePasswordActivity?
     @State private var attempt: UUID?
+    /// Loads again when it changes.
+    @State private var loads = 0
     @State private var message: String?
     @State private var busy = false
     @State private var ended = false
@@ -86,7 +88,7 @@ struct ApprovalView: View {
                         Button("Decline", role: .destructive) { finish(request, approved: false) }
                             .frame(minHeight: 44)
                     } else if message != nil {
-                        Button("Try Again") { Task { await load() } }
+                        Button("Try Again") { loads += 1 }
                     }
                 }
                 .padding(.horizontal, 22)
@@ -95,7 +97,7 @@ struct ApprovalView: View {
                 .disabled(busy)
             }
         }
-        .task { await load() }
+        .task(id: loads) { await load() }
         .sheet(item: $activity) { $0 }
         .alert("Demo only · No passwords are used", isPresented: $demoChoice) {
             if let request {
@@ -110,13 +112,17 @@ struct ApprovalView: View {
         message = nil
         do {
             if let client = shed as? ShedClient {
-                request = try await client.approval(id: requestID)
+                request = try await ShedWatch().load(requestID, from: shed) { handle($0) } _: {
+                    try await client.approval(id: requestID)
+                }
+                message = nil
             } else if isDemo, try await shed.request(id: requestID).status == .pending {
                 request = LoginApproval(site: "example.com", reason: "View the sample order history.",
                                         accessRequestId: "demo", entryId: "demo", accessRequestReference: "")
             } else {
                 ended = true
             }
+        } catch is CancellationError {
         } catch { handle(error) }
     }
 

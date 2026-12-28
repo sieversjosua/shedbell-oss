@@ -78,6 +78,10 @@ pub struct Request {
     /// The phones were told to take its notification away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken_back: bool,
+    /// The screen is locked right now, so no window can be opened for it from the phone. Only in
+    /// answers (`api::with_screen`), never in the journal: it may have changed a moment later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub screen_locked: bool,
 }
 
 /// An agent that hasn't asked for this long has moved on. Half a day: a request from the evening is
