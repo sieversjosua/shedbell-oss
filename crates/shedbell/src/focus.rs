@@ -133,8 +133,7 @@ pub fn read_window(pid: i32, window: u32, login_requested: bool) -> Focus {
             .filter(|_| offer && (field.is_none() || page.is_some()))
             .and_then(|url| AutofillTarget::from_page(window, url, page.as_deref()))
             .filter(|_| {
-                copy(app_ref, "AXFrontmost").and_then(|v| v.downcast::<CFBoolean>()).is_some_and(bool::from)
-                    && crate::window::autofill_window_is_front(pid, window)
+                frontmost(app_ref) == Some(true) && crate::window::is_front(pid, window)
             });
         // Do not fall back to an unbound fill when a browser's origin or window is uncertain.
         if offer && login_target.is_none() {
@@ -239,6 +238,28 @@ unsafe fn page_url(mut element: CFType) -> Option<String> {
     None
 }
 
+/// Whether the app `pid` is the active one, which gets the keyboard. One that doesn't answer in time
+/// counts as active: it can't be told apart, and input must not wait for it.
+pub fn is_active(pid: i32) -> bool {
+    // SAFETY: AX calls on an application element we create and release.
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return true;
+        }
+        let app = CFType::wrap_under_create_rule(app as CFTypeRef);
+        let app_ref = app.as_CFTypeRef() as AXUIElementRef;
+        accessibility_sys::AXUIElementSetMessagingTimeout(app_ref, AX_TIMEOUT_SECONDS);
+        frontmost(app_ref) != Some(false)
+    }
+}
+
+/// What an app says about being the active one; `None` without an answer.
+unsafe fn frontmost(app: AXUIElementRef) -> Option<bool> {
+    // SAFETY: forwarded.
+    unsafe { copy(app, "AXFrontmost") }?.downcast::<CFBoolean>().map(bool::from)
+}
+
 unsafe fn copy(element: AXUIElementRef, attribute: &str) -> Option<CFType> {
     let attr = CFString::new(attribute);
     let mut value: CFTypeRef = std::ptr::null();
@@ -272,6 +293,11 @@ mod tests {
         assert!(!settles_at(7, || Some(27), Duration::ZERO));
         // An app that doesn't say.
         assert!(settles_at(7, || None, Duration::ZERO));
+    }
+
+    #[test]
+    fn an_app_that_does_not_answer_counts_as_active() {
+        assert!(super::is_active(i32::MAX), "there is no such app");
     }
 
     #[test]

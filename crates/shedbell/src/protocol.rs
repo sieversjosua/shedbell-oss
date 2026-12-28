@@ -57,7 +57,7 @@ pub struct Request {
     /// …why the last push failed (cleared by a successful one)…
     #[serde(default)]
     pub push_error: Option<String>,
-    /// …when a phone last fetched it while pending…
+    /// …when the human last opened it in an app while pending (being in a fetched list doesn't count)…
     #[serde(default)]
     pub seen_at: Option<u64>,
     /// …and when a phone last started a live session on it.
@@ -72,8 +72,7 @@ pub struct Request {
     /// Closed (`cancelled`) because its time ran out, not because the agent withdrew it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
-    /// An app fetched it by itself, which they do once the human opened it. (`seen_at` also counts
-    /// lists, which apps poll with nobody looking.)
+    /// An app fetched it by itself, which they do once the human opened it.
     #[serde(skip)]
     pub opened: bool,
     /// The phones were told to take its notification away.

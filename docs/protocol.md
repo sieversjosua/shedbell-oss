@@ -43,7 +43,7 @@ equal the shed owner's. Others get 403.
 
 | method | path | body | response |
 |---|---|---|---|
-| GET | `/v1/requests` | – | `[Request]` of kind `agent`, newest first, `pending` ones only unless `?all=1` |
+| GET | `/v1/requests` | – | `[Request]` of kind `agent`, newest first: the `pending` ones, with `?all=1` also the 20 closed most recently (all the apps show) |
 | GET | `/v1/changes?after=` | – | `{version}`: long poll for inboxes. Answers once a request was created or closed since version `after`, else after 25 s; at once without `after`. Then fetch `/v1/requests`. |
 | POST | `/v1/remote` | `{app?, title?, device?}` | `Request` of kind `remote` (see "Remote sessions") |
 | GET | `/v1/requests/{id}` | – | `Request` |
@@ -138,6 +138,10 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
   cancelled its request) gets `ended` with reason `replaced`. It must not reconnect on its own, or two
   devices take the stream from each other forever; it says "Opened on another device" and offers a
   manual Reconnect.
+- Until the channels are open, both ends send STUN requests and DTLS packets (which carry SCTP) again after
+  30 and 120 ms, for at most 10 s. A lost one would otherwise be repeated only after 1 s (DTLS) or 3 s (SCTP),
+  with a picture on screen that takes no input. Video is not doubled. The other end drops what it already has,
+  so either side can do this alone. The shed takes the channels as open once it has heard something on one.
 - Video or a `tick` arrives every 30 ms, so a viewer takes silence as news: after 1.2 s it stops showing
   the picture as live, after 5 s it connects anew.
 - A `tick` from the shed is the RTP timestamp of the last frame it sent (4 bytes, big-endian), or a single 0
@@ -385,11 +389,14 @@ input coordinates map to the region shown.
   (the clipboard watcher then offers the text to the phone), `a` + `cmd` selects all.
 - `text` (and `fill`) is typed one key event per character. `paste` puts `s` on the shed's clipboard and presses
   ⌘V (the shed's previous clipboard is restored shortly after); use it for pasted content, which
-  fields like split one-time-code inputs only accept as a paste. On Linux the shortcut is Ctrl+V, in
-  terminals Ctrl+Shift+V (and `c` + `cmd` Ctrl+Shift+C, since Ctrl+C would interrupt the program there);
-  the pasted text is marked secret for clipboard managers. If the app that owns the previous clipboard doesn't
-  hand it over within 2 s, `s` is typed and the clipboard stays as it is. Over 200 characters or with line
-  breaks it is pasted after 10 s instead, and the clipboard is empty afterwards.
+  fields like split one-time-code inputs only accept as a paste. The pasted text is marked secret for
+  clipboard managers. On a Mac it isn't offered to the person's other devices, and everything that was on the
+  clipboard comes back, or only its text if that is more than 64 MB or its app takes longer than 300 ms to
+  hand it over (its text is waited for without a limit). On Linux the shortcut is Ctrl+V, in
+  terminals Ctrl+Shift+V (and `c` + `cmd` Ctrl+Shift+C, since Ctrl+C would interrupt the program there).
+  Also only on Linux: if the app that owns the previous clipboard doesn't hand it over within 2 s, `s` is
+  typed and the clipboard stays as it is. Over 200 characters or with line breaks it is pasted after 10 s
+  instead, and the clipboard is empty afterwards.
 - A click is `down` then `up` at the same position. `button` is optional (default `left`). The shed
   counts presses within 400 ms and 6 pt as double/triple clicks, so the app just sends two clicks.
 - The video does not include the mouse cursor; the app draws it locally at the position it last sent
@@ -512,8 +519,10 @@ The shed records what it knows about each request reaching the human, so an agen
 silence:
 
 - `Request` gains `pushed_at` (ms, last successful push), `push_error` (text, last failed push, cleared on
-  success), `seen_at` (ms, last time a phone fetched it: `GET /v1/requests/{id}` or a list that included it
-  while pending), `session_at` (ms, last session start). All optional, `null` until they happen.
+  success), `seen_at` (ms, last time the human opened it while pending: `GET /v1/requests/{id}` or a session
+  start), `session_at` (ms, last session start). All optional, `null` until they happen. Lists don't count
+  as seen, because inboxes poll them with nobody looking. So an app fetches a request by id only once the
+  human opened it.
 - `/v1/status` gains `phone: {last_contact_at, via: "tailnet" | "lan" | null, last_trouble?}`: the last
   authenticated request from any phone (since the daemon started), `lan: {enabled, port, addresses,
   devices, last_contact_at, error?}` (`lan.last_contact_at`: newest `last_seen_at` of the enrolled devices,
@@ -575,7 +584,7 @@ shedbell://pair?v=1&host=<MagicDNS name>&ip=<tailnet IPv4>&name=<shed display na
 |---|---|---|
 | GET | `/v1/status` | `{version, tailscale: {ok, ip, host, owner, error?}, permissions: {screen_recording, accessibility}, push: {mode: "relay"\|"direct"\|"off", devices}, pending, session_active, session_request, stay_awake: {while_agents, agents_working}, phone, lan}` (`phone`, `lan`, `session_request`: see Phone contact and delivery) |
 | GET | `/v1/pairing` | `{url}`: the pairing URL above |
-| GET | `/v1/requests` | `[Request]`, pending only (`?all=1` for history); same shape as on the tailnet |
+| GET | `/v1/requests` | `[Request]`, pending only (`?all=1` for every closed one the daemon has in memory too); same shape as on the tailnet |
 | GET | `/v1/doctor` | Linux only: `[{name, ok, fix}]`, what `shedbell doctor` prints |
 
 - `/v1/status` always answers, also while Tailscale is down (`tailscale.ok: false` + `error`); `/v1/pairing`

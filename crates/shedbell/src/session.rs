@@ -424,7 +424,7 @@ fn spawn_injector(
                 if notices.is_closed() { break; }
                 #[cfg(target_os = "macos")]
                 if approved.is_none() {
-                    focus.ensure_front(&target);
+                    focus.ensure_front(&target, &overlays);
                 }
                 match type_login(
                     &mut injector, &target, &shown_focus, &overlays, user, s,
@@ -452,7 +452,7 @@ fn spawn_injector(
                     | InputMessage::Paste { .. }
                     | InputMessage::Fill { .. }
             ) {
-                focus.ensure_front(&target);
+                focus.ensure_front(&target, &overlays);
             }
             if let InputMessage::Fill { s, field } = &message {
                 // Checked right before typing: the page may have moved on since the phone asked.
@@ -616,6 +616,31 @@ fn refusal(field: crate::focus::Field) -> String {
 struct FocusGuard {
     last_check: Option<Instant>,
     last_raise: Option<Instant>,
+    /// This window was on top after a raise, but its app never became active. Some dialogs and helper
+    /// apps are like that, so it isn't worth waiting for again until something changes.
+    stays_inactive: Option<u32>,
+}
+
+/// Where the session's window is, for input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Standing {
+    /// On top, and input can go out: its app is active, or another app's dialog over it may have the keyboard.
+    Front,
+    /// On top, but the keyboard belongs to another app that shows nothing over it.
+    Inactive,
+    Behind,
+}
+
+impl Standing {
+    fn of(target: &Target, overlays: &HashSet<u32>) -> Self {
+        if !window::is_front(target.pid, target.window_id) {
+            Self::Behind
+        } else if crate::focus::is_active(target.pid) || window::dialog_over(target, overlays) {
+            Self::Front
+        } else {
+            Self::Inactive
+        }
+    }
 }
 
 impl FocusGuard {
@@ -627,24 +652,41 @@ impl FocusGuard {
     /// the keyboard in that moment. Rare, so give it time to settle.
     const SETTLE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 100 } else { 0 });
 
-    fn ensure_front(&mut self, target: &Target) {
+    fn ensure_front(&mut self, target: &Target, overlays: &HashSet<u32>) {
         if target.window_id == 0 || self.last_check.is_some_and(|t| t.elapsed() < Self::CHECK_EVERY) {
             return;
         }
         self.last_check = Some(Instant::now());
-        if window::is_front(target.window_id) || self.last_raise.is_some_and(|t| t.elapsed() < Self::RAISE_EVERY) {
+        self.bring_back(target.window_id, || Standing::of(target, overlays), || window::raise(target));
+    }
+
+    fn bring_back(&mut self, window: u32, look: impl Fn() -> Standing, raise: impl FnOnce() -> Result<(), String>) {
+        let mut standing = look();
+        if standing != Standing::Inactive {
+            self.stays_inactive = None;
+        }
+        if standing == Standing::Front
+            || self.stays_inactive == Some(window)
+            || self.last_raise.is_some_and(|t| t.elapsed() < Self::RAISE_EVERY)
+        {
             return;
         }
         self.last_raise = Some(Instant::now());
-        if let Err(e) = window::raise(target) {
-            println!("[session] could not bring the window back: {e}");
-            return;
+        match raise() {
+            Err(e) => println!("[session] could not bring the window back: {e}"),
+            Ok(()) => {
+                let started = Instant::now();
+                standing = look();
+                while standing != Standing::Front && started.elapsed() < Self::HOLD_AT_MOST {
+                    std::thread::sleep(Duration::from_millis(40));
+                    standing = look();
+                }
+                std::thread::sleep(Self::SETTLE);
+            }
         }
-        let started = Instant::now();
-        while !window::is_front(target.window_id) && started.elapsed() < Self::HOLD_AT_MOST {
-            std::thread::sleep(Duration::from_millis(40));
+        if standing == Standing::Inactive {
+            self.stays_inactive = Some(window);
         }
-        std::thread::sleep(Self::SETTLE);
     }
 }
 
@@ -1174,6 +1216,7 @@ impl Peer {
                     if self.small_leaving {
                         self.echo.add(Instant::now(), t.destination, &t.contents);
                     }
+                    self.echo.add_opening(Instant::now(), t.destination, &t.contents);
                 }
                 Output::Event(event) => self.on_event(event)?,
             }
@@ -1202,6 +1245,11 @@ impl Peer {
     }
 
     fn on_event(&mut self, event: Event) -> Result<(), String> {
+        // Only now is it certain that the channels are open on the phone's end too: it still waits for
+        // a confirmation when they open here.
+        if matches!(event, Event::ChannelData(_)) {
+            self.echo.opened();
+        }
         let stats = &self.stats;
         match event {
             Event::MediaAdded(added) => {
@@ -1346,6 +1394,49 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::EndReason;
+
+    /// What the guard did for one input: whether it raised the window, and whether the input waited.
+    fn guarded(
+        guard: &mut super::FocusGuard, window: u32, looks: &[super::Standing], raised: Result<(), String>,
+    ) -> (bool, bool) {
+        // As if the last raise was long ago.
+        guard.last_raise = None;
+        let (next, did_raise, started) = (std::cell::Cell::new(0), std::cell::Cell::new(false), std::time::Instant::now());
+        let look = || {
+            let n = next.replace(next.get() + 1);
+            looks[n.min(looks.len() - 1)]
+        };
+        guard.bring_back(window, look, || {
+            did_raise.set(true);
+            raised
+        });
+        (did_raise.get(), started.elapsed() >= super::FocusGuard::HOLD_AT_MOST)
+    }
+
+    #[test]
+    fn a_window_in_front_gets_input_at_once_and_others_are_brought_back() {
+        use super::Standing::{Behind, Front, Inactive};
+        let guard = &mut super::FocusGuard::default();
+        assert_eq!(guarded(guard, 1, &[Front], Ok(())), (false, false));
+        assert_eq!(guarded(guard, 1, &[Behind, Front], Ok(())), (true, false));
+        assert_eq!(guarded(guard, 1, &[Inactive, Front], Ok(())), (true, false), "the keyboard belongs to another app");
+        assert_eq!(guarded(guard, 1, &[Behind], Ok(())), (true, true), "input is held, but not for ever");
+    }
+
+    #[test]
+    fn an_app_that_never_becomes_active_is_waited_for_once() {
+        use super::Standing::{Behind, Front, Inactive};
+        let guard = &mut super::FocusGuard::default();
+        assert_eq!(guarded(guard, 1, &[Inactive], Ok(())), (true, true));
+        assert_eq!(guarded(guard, 1, &[Inactive], Ok(())), (false, false));
+        // Until something changes: another window, being covered, or the app was active after all.
+        assert_eq!(guarded(guard, 2, &[Inactive], Ok(())), (true, true));
+        assert_eq!(guarded(guard, 2, &[Behind, Front], Ok(())), (true, false));
+        assert_eq!(guarded(guard, 2, &[Inactive], Err("no such window".into())), (true, false));
+        assert_eq!(guarded(guard, 2, &[Inactive], Ok(())), (false, false));
+        assert_eq!(guarded(guard, 2, &[Front], Ok(())), (false, false));
+        assert_eq!(guarded(guard, 2, &[Inactive, Front], Ok(())), (true, false));
+    }
 
     #[test]
     fn a_low_estimate_counts_only_on_a_full_link() {
