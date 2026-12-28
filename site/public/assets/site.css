@@ -158,14 +158,17 @@ pre code { background: none; padding: 0; font-size: inherit; }
 .fineprint { margin-top: 1rem; font-size: 0.86rem; color: var(--muted); }
 
 /* The session loop, rendered on the page's own background (home.js picks the variant). */
-.reel { margin-top: clamp(2rem, 4vw, 3.5rem); }
+.reel { position: relative; margin-top: clamp(2rem, 4vw, 3.5rem); }
 .section .reel { margin-top: clamp(2.5rem, 5vw, 4.5rem); }
 .reel video {
   display: block; width: 100%; height: auto;
   aspect-ratio: 2400 / 1000;
-  background: var(--bg);
+  position: relative; /* above the picture, which shows until the video has one */
   object-fit: cover;
 }
+.reel img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+/* Without script the video has no source, and Chrome would paint grey controls over the picture. */
+@media (scripting: none) { .reel video { visibility: hidden; } }
 @media (max-width: 700px) { .reel video { aspect-ratio: 1080 / 1350; } }
 
 /* Sections */

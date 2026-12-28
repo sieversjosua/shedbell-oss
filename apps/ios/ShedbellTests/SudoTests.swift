@@ -181,6 +181,51 @@ final class SudoTests: XCTestCase {
         XCTAssertFalse(approval.isAnswered)
     }
 
+    /// Opened from a push before the phone's network is up: no Try Again, and nothing is answered
+    /// before the tap and Face ID.
+    func testTheCommandShowsOnceTheShedIsBack() async throws {
+        _ = try await setUpKey()
+        let away = FakeShed("shed", failure: .unreachable)
+        let approval = SudoApproval(requestID: "r_su1", shed: away, store: store, keys: keys)
+        let loading = Task { await approval.load() }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(approval.phase, .loading)
+        XCTAssertNil(approval.problem)
+        away.sudo(try decode(["statement": statement()]))
+        away.fail(with: nil)
+        await loading.value
+        guard case .asking = approval.phase else { return XCTFail("\(approval.phase)") }
+        XCTAssertNil(approval.problem)
+        XCTAssertFalse(approval.isAnswered || approval.isWorking)
+        XCTAssertTrue(away.sudoAnswers.isEmpty && away.declined.isEmpty)
+        keys.refusal = .userCancel
+        await approval.approve()
+        XCTAssertFalse(approval.isAnswered)
+        XCTAssertTrue(away.sudoAnswers.isEmpty, "the tap alone is not enough")
+        keys.refusal = nil
+        await approval.approve()
+        XCTAssertTrue(approval.isAnswered)
+        XCTAssertEqual(away.sudoAnswers.count, 1)
+    }
+
+    /// Answered elsewhere or expired while the phone was offline.
+    func testARequestClosedMeanwhileSaysSoAndStopsWaiting() async throws {
+        for error in [ShedError.server(status: 410, message: nil), .notFound] {
+            let away = FakeShed("shed", failure: .unreachable)
+            let approval = SudoApproval(requestID: "r_su1", shed: away, store: store, keys: keys)
+            let loading = Task { await approval.load() }
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(approval.phase, .loading)
+            away.fail(with: error)
+            await loading.value
+            XCTAssertEqual(approval.phase, .closed)
+            let asked = away.lookups
+            try await Task.sleep(for: ShedWatch.interval + .milliseconds(200))
+            XCTAssertEqual(away.lookups, asked)
+            XCTAssertTrue(away.sudoAnswers.isEmpty)
+        }
+    }
+
     func testRefusesWhatItCannotShow() throws {
         for text in [
             "", "sudo id", statement(v: "2"), statement(v: #""1""#), statement(host: ""), statement(argv: "[]"),

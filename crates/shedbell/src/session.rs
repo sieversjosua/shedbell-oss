@@ -116,6 +116,36 @@ enum Control {
     Focus(u32, Option<crate::focus::Focus>),
 }
 
+/// How the error begins when macOS hands out no picture at all, rather than lacking the window.
+pub const NO_CAPTURE: &str = "screen capture unavailable";
+
+/// Why a session didn't start.
+pub struct StartError {
+    /// The kind of reason, for the log.
+    pub why: &'static str,
+    /// For the human. Can name windows, so it never goes into the log.
+    pub text: String,
+}
+
+impl StartError {
+    fn no_window(text: String) -> Self {
+        let why = if !crate::status::permissions().screen_recording {
+            "permission missing"
+        } else if text.starts_with(NO_CAPTURE) {
+            "capture failed"
+        } else {
+            "window not found"
+        };
+        Self { why, text }
+    }
+}
+
+impl<T: Into<String>> From<T> for StartError {
+    fn from(text: T) -> Self {
+        Self { why: "connection setup failed", text: text.into() }
+    }
+}
+
 impl Sessions {
     pub fn new(watcher: Arc<WindowWatcher>) -> Self {
         Self { current: Mutex::new(None), asked: AtomicU64::new(0), watcher }
@@ -130,7 +160,7 @@ impl Sessions {
         offer: SdpOffer,
         host: IpAddr,
         ports: Option<RangeInclusive<u16>>,
-    ) -> Result<SdpAnswer, String> {
+    ) -> Result<SdpAnswer, StartError> {
         let turn = self.asked.fetch_add(1, Relaxed);
         let (app, title) = (request.app.clone(), request.title.clone());
         let recent = self.watcher.changed_since(request.created_at.saturating_sub(RECENT_BEFORE_REQUEST_MS));
@@ -154,7 +184,7 @@ impl Sessions {
             });
             picked.await.map(|picked| (lease, picked))
         });
-        let (lease, (source, target)) = picking.await.map_err(|e| e.to_string())??;
+        let (lease, (source, target)) = picking.await.map_err(|e| e.to_string())?.map_err(StartError::no_window)?;
 
         let mut rtc = building.await.map_err(|e| e.to_string())?;
         let socket = bind_udp(host, ports).await?;
@@ -171,7 +201,9 @@ impl Sessions {
         let (frame_tx, frame_rx) = mpsc::unbounded_channel();
         let source = Arc::new(source);
         let region = crate::net::flag("app_capture", false).then_some(target.frame);
-        let capture = open_capture(source.clone(), &target, region, stats.clone(), frame_tx.clone()).await?;
+        let capture = open_capture(source.clone(), &target, region, stats.clone(), frame_tx.clone())
+            .await
+            .map_err(|text| StartError { why: "capture failed", text })?;
         println!(
             "[session] {} → \"{}\" ({}) {}x{} pt",
             request.id, target.title, target.app, target.frame.width, target.frame.height
@@ -397,7 +429,7 @@ fn spawn_injector(
                 if notices.is_closed() { break; }
                 #[cfg(target_os = "macos")]
                 if approved.is_none() {
-                    focus.ensure_front(&target);
+                    focus.ensure_front(&target, &overlays);
                 }
                 match type_login(
                     &mut injector, &target, &shown_focus, &overlays, user, s,
@@ -425,7 +457,7 @@ fn spawn_injector(
                     | InputMessage::Paste { .. }
                     | InputMessage::Fill { .. }
             ) {
-                focus.ensure_front(&target);
+                focus.ensure_front(&target, &overlays);
             }
             if let InputMessage::Fill { s, field } = &message {
                 // Checked right before typing: the page may have moved on since the phone asked.
@@ -474,9 +506,39 @@ fn target_focus(target: &Target) -> crate::focus::Focus {
 
 /// Types over what the focused field holds: after a wrong password the last try is still there.
 fn replace_field(injector: &mut Injector, s: &str, target: &Target) -> Result<(), String> {
-    use crate::protocol::{Key, Modifier};
-    injector.apply(InputMessage::Key { k: Key::Char('a'), mods: vec![Modifier::Cmd] }, target.frame)?;
+    #[cfg(target_os = "macos")]
+    let several_lines = crate::focus::Entry::focused(target.pid).is_text_area();
+    #[cfg(not(target_os = "macos"))]
+    let several_lines = true;
+    for (k, mods) in select_all(several_lines) {
+        injector.apply(InputMessage::Key { k, mods }, target.frame)?;
+    }
     injector.apply(InputMessage::Text { s: s.to_string() }, target.frame)
+}
+
+/// The keys that select everything in a field. On a Mac ⌘A is a menu command, and Chrome carries it
+/// out while it already takes the letters typed after it: it then selects those too, and the next one
+/// replaces them. ⌃A and ⌃⇧E (start of the line, select to its end) stay in order with the letters.
+/// Unlike arrow keys they also leave an open list of suggestions alone.
+fn select_all(several_lines: bool) -> Vec<(crate::protocol::Key, Vec<crate::protocol::Modifier>)> {
+    use crate::protocol::{Key, Modifier};
+    if several_lines {
+        vec![(Key::Char('a'), vec![Modifier::Cmd])]
+    } else {
+        vec![(Key::Char('a'), vec![Modifier::Ctrl]), (Key::Char('e'), vec![Modifier::Ctrl, Modifier::Shift])]
+    }
+}
+
+/// As `replace_field`, but fails if the field doesn't hold as many characters as were typed.
+fn fill_field(injector: &mut Injector, s: &str, target: &Target) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let entry = crate::focus::Entry::focused(target.pid);
+    replace_field(injector, s, target)?;
+    #[cfg(target_os = "macos")]
+    if !entry.took(s) {
+        return Err("the field doesn't hold what was typed".into());
+    }
+    Ok(())
 }
 
 /// Types a saved login into the focused field: the password into a password field; into a username
@@ -516,11 +578,11 @@ fn type_login(
     let first = focused_field(target, shown, overlays);
     match first {
         Some(Field::Password) => {
-            replace_field(injector, password, target)?;
+            fill_field(injector, password, target)?;
             Ok(true)
         }
         Some(Field::Text) => {
-            replace_field(injector, user, target)?;
+            fill_field(injector, user, target)?;
             let tab = InputMessage::Key { k: crate::protocol::Key::Tab, mods: Vec::new() };
             injector.apply(tab, target.frame)?;
             // A two-step login has no password field yet: the phone keeps the password for it.
@@ -528,7 +590,7 @@ fn type_login(
             while started.elapsed() < NEXT_FIELD_WAIT {
                 std::thread::sleep(Duration::from_millis(60));
                 if live_field() == Some(Field::Password) {
-                    replace_field(injector, password, target)?;
+                    fill_field(injector, password, target)?;
                     return Ok(true);
                 }
             }
@@ -559,6 +621,31 @@ fn refusal(field: crate::focus::Field) -> String {
 struct FocusGuard {
     last_check: Option<Instant>,
     last_raise: Option<Instant>,
+    /// This window was on top after a raise, but its app never became active. Some dialogs and helper
+    /// apps are like that, so it isn't worth waiting for again until something changes.
+    stays_inactive: Option<u32>,
+}
+
+/// Where the session's window is, for input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Standing {
+    /// On top, and input can go out: its app is active, or another app's dialog over it may have the keyboard.
+    Front,
+    /// On top, but the keyboard belongs to another app that shows nothing over it.
+    Inactive,
+    Behind,
+}
+
+impl Standing {
+    fn of(target: &Target, overlays: &HashSet<u32>) -> Self {
+        if !window::is_front(target.pid, target.window_id) {
+            Self::Behind
+        } else if crate::focus::is_active(target.pid) || window::dialog_over(target, overlays) {
+            Self::Front
+        } else {
+            Self::Inactive
+        }
+    }
 }
 
 impl FocusGuard {
@@ -570,24 +657,41 @@ impl FocusGuard {
     /// the keyboard in that moment. Rare, so give it time to settle.
     const SETTLE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 100 } else { 0 });
 
-    fn ensure_front(&mut self, target: &Target) {
+    fn ensure_front(&mut self, target: &Target, overlays: &HashSet<u32>) {
         if target.window_id == 0 || self.last_check.is_some_and(|t| t.elapsed() < Self::CHECK_EVERY) {
             return;
         }
         self.last_check = Some(Instant::now());
-        if window::is_front(target.window_id) || self.last_raise.is_some_and(|t| t.elapsed() < Self::RAISE_EVERY) {
+        self.bring_back(target.window_id, || Standing::of(target, overlays), || window::raise(target));
+    }
+
+    fn bring_back(&mut self, window: u32, look: impl Fn() -> Standing, raise: impl FnOnce() -> Result<(), String>) {
+        let mut standing = look();
+        if standing != Standing::Inactive {
+            self.stays_inactive = None;
+        }
+        if standing == Standing::Front
+            || self.stays_inactive == Some(window)
+            || self.last_raise.is_some_and(|t| t.elapsed() < Self::RAISE_EVERY)
+        {
             return;
         }
         self.last_raise = Some(Instant::now());
-        if let Err(e) = window::raise(target) {
-            println!("[session] could not bring the window back: {e}");
-            return;
+        match raise() {
+            Err(e) => println!("[session] could not bring the window back: {e}"),
+            Ok(()) => {
+                let started = Instant::now();
+                standing = look();
+                while standing != Standing::Front && started.elapsed() < Self::HOLD_AT_MOST {
+                    std::thread::sleep(Duration::from_millis(40));
+                    standing = look();
+                }
+                std::thread::sleep(Self::SETTLE);
+            }
         }
-        let started = Instant::now();
-        while !window::is_front(target.window_id) && started.elapsed() < Self::HOLD_AT_MOST {
-            std::thread::sleep(Duration::from_millis(40));
+        if standing == Standing::Inactive {
+            self.stays_inactive = Some(window);
         }
-        std::thread::sleep(Self::SETTLE);
     }
 }
 
@@ -1117,6 +1221,7 @@ impl Peer {
                     if self.small_leaving {
                         self.echo.add(Instant::now(), t.destination, &t.contents);
                     }
+                    self.echo.add_opening(Instant::now(), t.destination, &t.contents);
                 }
                 Output::Event(event) => self.on_event(event)?,
             }
@@ -1145,6 +1250,11 @@ impl Peer {
     }
 
     fn on_event(&mut self, event: Event) -> Result<(), String> {
+        // Only now is it certain that the channels are open on the phone's end too: it still waits for
+        // a confirmation when they open here.
+        if matches!(event, Event::ChannelData(_)) {
+            self.echo.opened();
+        }
         let stats = &self.stats;
         match event {
             Event::MediaAdded(added) => {
@@ -1289,6 +1399,49 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::EndReason;
+
+    /// What the guard did for one input: whether it raised the window, and whether the input waited.
+    fn guarded(
+        guard: &mut super::FocusGuard, window: u32, looks: &[super::Standing], raised: Result<(), String>,
+    ) -> (bool, bool) {
+        // As if the last raise was long ago.
+        guard.last_raise = None;
+        let (next, did_raise, started) = (std::cell::Cell::new(0), std::cell::Cell::new(false), std::time::Instant::now());
+        let look = || {
+            let n = next.replace(next.get() + 1);
+            looks[n.min(looks.len() - 1)]
+        };
+        guard.bring_back(window, look, || {
+            did_raise.set(true);
+            raised
+        });
+        (did_raise.get(), started.elapsed() >= super::FocusGuard::HOLD_AT_MOST)
+    }
+
+    #[test]
+    fn a_window_in_front_gets_input_at_once_and_others_are_brought_back() {
+        use super::Standing::{Behind, Front, Inactive};
+        let guard = &mut super::FocusGuard::default();
+        assert_eq!(guarded(guard, 1, &[Front], Ok(())), (false, false));
+        assert_eq!(guarded(guard, 1, &[Behind, Front], Ok(())), (true, false));
+        assert_eq!(guarded(guard, 1, &[Inactive, Front], Ok(())), (true, false), "the keyboard belongs to another app");
+        assert_eq!(guarded(guard, 1, &[Behind], Ok(())), (true, true), "input is held, but not for ever");
+    }
+
+    #[test]
+    fn an_app_that_never_becomes_active_is_waited_for_once() {
+        use super::Standing::{Behind, Front, Inactive};
+        let guard = &mut super::FocusGuard::default();
+        assert_eq!(guarded(guard, 1, &[Inactive], Ok(())), (true, true));
+        assert_eq!(guarded(guard, 1, &[Inactive], Ok(())), (false, false));
+        // Until something changes: another window, being covered, or the app was active after all.
+        assert_eq!(guarded(guard, 2, &[Inactive], Ok(())), (true, true));
+        assert_eq!(guarded(guard, 2, &[Behind, Front], Ok(())), (true, false));
+        assert_eq!(guarded(guard, 2, &[Inactive], Err("no such window".into())), (true, false));
+        assert_eq!(guarded(guard, 2, &[Inactive], Ok(())), (false, false));
+        assert_eq!(guarded(guard, 2, &[Front], Ok(())), (false, false));
+        assert_eq!(guarded(guard, 2, &[Inactive, Front], Ok(())), (true, false));
+    }
 
     #[test]
     fn a_low_estimate_counts_only_on_a_full_link() {
