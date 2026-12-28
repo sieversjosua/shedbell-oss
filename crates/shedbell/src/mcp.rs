@@ -326,6 +326,11 @@ pub fn delivery_line(request: &Request, session_request: Option<&str>, now: u64)
     }
 }
 
+/// The notification rang as always, and someone may be on their way to the machine: this only
+/// explains the silence. It must not sound like a reason to withdraw the request.
+const SCREEN_LOCKED: &str = "\nThe screen of this machine is locked, so nobody can open the window from the phone until it's \
+    unlocked. The request stays open and works as soon as someone unlocks the screen.";
+
 /// The text for a request still pending after the wait.
 pub fn pending_text(id: &str, delivery: Option<&str>, warning: Option<&str>) -> String {
     let mut text = format!("Still waiting for the human (request {id}).");
@@ -393,7 +398,11 @@ async fn wait(client: &reqwest::Client, id: &str, args: &Value) -> Result<String
             // The phone got to the request, so whatever Tailscale is doing didn't stop it.
             let reached = request.seen_at.is_some() || request.session_at.is_some();
             let warning = status.as_ref().and_then(|s| warning_from(s, now)).filter(|_| !reached);
-            pending_text(id, delivery.as_deref(), warning.as_ref().map(Warning::text))
+            let mut text = pending_text(id, delivery.as_deref(), warning.as_ref().map(Warning::text));
+            if request.screen_locked && session.as_deref() != Some(id) {
+                text.push_str(SCREEN_LOCKED);
+            }
+            text
         }
     })
 }
@@ -519,6 +528,18 @@ mod tests {
         let list = list_text(&open, &earlier, now);
         assert_eq!(list.matches("(from this session)").count(), 1, "{list}");
         assert_eq!(list_text(&[], &earlier, now), "No open requests on this machine.");
+    }
+
+    #[test]
+    fn a_locked_screen_is_explained_without_calling_the_request_off() {
+        assert!(SCREEN_LOCKED.contains("stays open"));
+        for word in ["cancel", "withdraw", "give up", "instead"] {
+            assert!(!SCREEN_LOCKED.contains(word), "{word}");
+        }
+        let old_daemon: Request = serde_json::from_value(json!({
+            "id": "r1", "status": "pending", "reason": "Sign in", "created_at": 1, "updated_at": 1
+        })).unwrap();
+        assert!(!old_daemon.screen_locked);
     }
 
     #[test]

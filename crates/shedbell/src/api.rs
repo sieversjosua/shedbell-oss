@@ -1,7 +1,7 @@
 //! HTTP APIs: local (agents, via MCP) and the phone's, served on the tailnet (Tailscale identity)
 //! and on the local network (pinned TLS + device token). See docs/protocol.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +28,8 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 const REMOTE_IDLE_MS: u64 = 2 * 60 * 1000;
 const REMOTE_SWEEP: Duration = Duration::from_secs(15);
 const EXPIRY_SWEEP: Duration = Duration::from_secs(20);
+/// Closed requests an inbox gets: as many as the apps show (`historyLimit` in InboxModel.swift).
+const PHONE_HISTORY: usize = 20;
 
 pub struct App {
     pub store: Store,
@@ -303,7 +305,15 @@ async fn wait(State(app): Shared, Path(id): Path<String>, Query(q): Query<WaitQu
     let timeout = Duration::from_secs(q.timeout_s.unwrap_or(300)).min(MAX_WAIT);
     let _ = tokio::time::timeout(timeout, rx.wait_for(|r| r.status != Status::Pending)).await;
     let current = rx.borrow().clone();
-    Ok(Json(current))
+    Ok(Json(with_screen(current)))
+}
+
+/// Says whether the lock screen is in the way right now. An approval has its own screen on the
+/// phone and works all the same.
+fn with_screen(mut request: Request) -> Request {
+    request.screen_locked =
+        request.status == Status::Pending && !request.dedicated() && crate::power::screen_locked();
+    request
 }
 
 async fn cancel(State(app): Shared, Path(id): Path<String>) -> ApiResult<Request> {
@@ -445,25 +455,27 @@ async fn changes(State(app): Shared, Query(q): Query<ChangesQuery>) -> Json<serd
     Json(serde_json::json!({ "version": version }))
 }
 
-/// The phone's list: like the local one (agent requests only), but the pending requests in it
-/// count as seen.
+/// The phone's list: like the local one (agent requests only), plus the long poll. Listing a request
+/// doesn't mark it seen: Mac apps poll this around the clock with nobody looking.
 async fn phone_list(State(app): Shared, Query(q): Query<ListQuery>) -> impl IntoResponse {
     let revision = app.store.revision_after(q.since).await;
-    let now = now_ms();
-    let requests = app.store.list(q.all == Some(1));
-    let requests = requests
-        .into_iter()
-        .filter(|r| r.kind == Kind::Agent)
-        .map(|r| match r.status {
-            Status::Pending => app.store.update(&r.id, |r| store::mark_seen(r, now)).unwrap_or(r),
-            _ => r,
-        })
-        .collect::<Vec<_>>();
+    let Json(mut requests) = list(State(app), Query(q)).await;
+    drop_old_closed(&mut requests);
     ([("x-shedbell-revision", revision.to_string())], Json(requests))
 }
 
+/// Keeps every pending request and the `PHONE_HISTORY` closed most recently, in the order given.
+/// Of those closed at the same moment the first ones stay, as in the apps.
+fn drop_old_closed(requests: &mut Vec<Request>) {
+    let mut closed: Vec<&Request> = requests.iter().filter(|r| r.status != Status::Pending).collect();
+    closed.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
+    let old: HashSet<String> = closed.into_iter().skip(PHONE_HISTORY).map(|r| r.id.clone()).collect();
+    requests.retain(|r| !old.contains(&r.id));
+}
+
+/// The apps fetch a single request only once the human opened it, so this marks it seen.
 async fn fetch(State(app): Shared, Path(id): Path<String>) -> ApiResult<Request> {
-    app.store.update(&id, |r| store::mark_opened(r, now_ms())).map(Json).ok_or(not_found())
+    app.store.update(&id, |r| store::mark_opened(r, now_ms())).map(with_screen).map(Json).ok_or(not_found())
 }
 
 #[derive(Deserialize)]
@@ -490,6 +502,8 @@ async fn session(
         crate::window::prefer_viewport(width, height, viewport.density);
     }
     let request = app.store.get(&id).ok_or(not_found())?;
+    // Only the kind of reason: the text can name windows.
+    let refused = |why: &str| println!("[session] {} not opened: {why}", request.id);
     if request.dedicated() {
         let what = if request.sudo.is_some() { "sudo approval" } else { "1Password approval" };
         return Err((StatusCode::CONFLICT, format!("This request only supports {what}. Update Shedbell on this iPhone.")));
@@ -498,6 +512,7 @@ async fn session(
         return Err((StatusCode::CONFLICT, format!("request is {:?}", request.status)));
     }
     if crate::power::screen_locked() {
+        refused("locked");
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             "The shed's screen is locked. Unlock it (Screen Sharing or in person); Shedbell can't type into the lock screen.".into(),
@@ -511,7 +526,10 @@ async fn session(
         // The address the phone reached us on is one it can send video to.
         Via::Lan => (lan_host(&app, conn.local.ip())?, Some(crate::net::lan_udp_ports())),
     };
-    let answer = app.sessions.start(&request, offer, host, ports).await.map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let answer = app.sessions.start(&request, offer, host, ports).await.map_err(|e| {
+        refused(e.why);
+        (StatusCode::UNPROCESSABLE_ENTITY, e.text)
+    })?;
     app.store.update(&id, |r| store::mark_session(r, now_ms()));
     Ok(Json(answer))
 }
@@ -726,15 +744,7 @@ async fn sudo_command(State(app): Shared, headers: axum::http::HeaderMap, Json(i
         return StatusCode::GONE.into_response();
     };
     app.awake.set(true);
-    let pushed = (app.clone(), request.clone());
-    tokio::spawn(async move {
-        let (app, request) = pushed;
-        let outcome = app.push.notify(&request).await;
-        if let Err(e) = &outcome {
-            println!("[push] {}: nobody notified: {e}", request.id);
-        }
-        app.store.update(&request.id, |r| store::mark_pushed(r, &outcome, now_ms()));
-    });
+    tokio::spawn(ring(app.clone(), request.clone()));
     let outcome = tokio::time::timeout(Duration::from_secs(290), rx.wait_for(|r| r.status != Status::Pending)).await;
     let status = match outcome {
         Ok(Ok(result)) => result.status,
@@ -758,19 +768,15 @@ async fn sudo_setup(State(app): Shared, headers: axum::http::HeaderMap) -> ApiRe
     let request = app.store.create_sudo(crate::sudo::Ask::setup(user, host));
     println!("[sudo] {}: setup", request.id);
     app.awake.set(true);
-    let pushed = (app.clone(), request.clone());
-    tokio::spawn(async move {
-        let (app, request) = pushed;
-        let outcome = app.push.notify(&request).await;
-        app.store.update(&request.id, |r| store::mark_pushed(r, &outcome, now_ms()));
-    });
+    tokio::spawn(ring(app.clone(), request.clone()));
     Ok(Json(request))
 }
 
 async fn sudo_payload(State(app): Shared, Path(id): Path<String>) -> Response {
-    let Some(ask) = app.store.update(&id, |r| store::mark_seen(r, now_ms())).and_then(|r| r.sudo) else {
+    let Some(ask) = app.store.get(&id).and_then(|r| r.sudo) else {
         return StatusCode::GONE.into_response();
     };
+    app.store.update(&id, |r| store::mark_opened(r, now_ms()));
     ([("cache-control", "no-store")], Json(ask.payload())).into_response()
 }
 
@@ -860,20 +866,113 @@ mod lan_tests {
         reqwest::Client::builder().tls_backend_preconfigured(config).build().unwrap()
     }
 
+    fn test_app(store: Store, lan: Arc<Lan>, home: &std::path::Path) -> Arc<App> {
+        Arc::new(App {
+            store,
+            sessions: Sessions::new(crate::window::WindowWatcher::idle()),
+            push: Push::load_from(home),
+            awake: crate::power::StayAwake::default(),
+            tailscale: Tailscale::new(),
+            lan,
+            phone: Mutex::default(),
+        })
+    }
+
+    /// The Mac app polls every machine's list around the clock.
+    #[tokio::test]
+    async fn an_open_inbox_neither_sees_requests_nor_fills_the_journal() {
+        let home = std::env::temp_dir().join(format!("shedbell-inbox-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&home).unwrap();
+        let journal = home.join("requests.jsonl");
+        let lines = || std::fs::read_to_string(&journal).unwrap().lines().count();
+        let app = test_app(Store::with_history(journal.clone()), Arc::new(Lan::load(home.join("lan"), 0)), &home);
+        let input = serde_json::from_value::<CreateRequest>(serde_json::json!({"reason": "GitHub sign-in"})).unwrap();
+        let id = app.store.create(input, Kind::Agent).id;
+        assert_eq!(lines(), 1, "its creation");
+
+        // Ten fetches, a minute apart: `seen_at`, if set, is moved back instead of waiting.
+        for _ in 0..10 {
+            let _ = phone_list(State(app.clone()), Query(ListQuery { all: Some(1), since: None })).await;
+            app.store.update(&id, |r| {
+                r.seen_at = r.seen_at.map(|t| t - 60_000);
+                store::Change::Quiet
+            });
+        }
+        assert_eq!((lines(), app.store.get(&id).unwrap().seen_at), (1, None));
+
+        let Json(opened) = fetch(State(app.clone()), Path(id)).await.unwrap();
+        assert!(opened.seen_at.is_some());
+        assert_eq!(lines(), 2, "opening it is journaled");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn the_inbox_gets_every_pending_request_and_the_closed_ones_it_shows() {
+        let home = std::env::temp_dir().join(format!("shedbell-inbox-size-{}-{}", std::process::id(), now_ms()));
+        let app = test_app(Store::default(), Arc::new(Lan::load(home.join("lan"), 0)), &home);
+        let start = now_ms() - 10_000_000;
+        // `closed_at`: minutes after `start`, pending if none.
+        let add = |kind: Kind, created: u64, closed_at: Option<u64>| {
+            let input = serde_json::from_value::<CreateRequest>(serde_json::json!({
+                "reason": "Sign in to the example.com dashboard so the deploy can go on",
+                "app": "Google Chrome", "title": "Sign in to Example", "agent": "Claude Code in example-project",
+            }));
+            let id = app.store.create(input.unwrap(), kind).id;
+            app.store.update(&id, |r| {
+                r.created_at = start + created;
+                r.updated_at = start + closed_at.map_or(created, |m| m * 60_000);
+                r.pushed_at = Some(r.created_at);
+                if closed_at.is_some() {
+                    r.status = Status::Resolved;
+                    r.note = Some("Signed in, the dashboard is open".into());
+                }
+                store::Change::Quiet
+            });
+            id
+        };
+        // Older than every closed one, as a request nobody got to is.
+        let forgotten = add(Kind::Agent, 0, None);
+        // 100 closed in another order than created, up to three at the same moment, as when they
+        // expire. Of the three that compete for the 20th place, number 94 was created last.
+        let closed_at = |n: u64| n * 37 % 100 / 3;
+        let closed: Vec<String> = (0..100).map(|n| add(Kind::Agent, 1 + n, Some(closed_at(n)))).collect();
+        let waiting = [add(Kind::Agent, 200, None), add(Kind::Agent, 201, None)];
+        // Remote sessions aren't listed, so they don't take a place either.
+        for n in 0..5 {
+            add(Kind::Remote, 300 + n, Some(100 + n));
+        }
+
+        let query = |all| Query(ListQuery { all, since: None });
+        let fetched = phone_list(State(app.clone()), query(Some(1))).await.into_response();
+        let body = axum::body::to_bytes(fetched.into_body(), usize::MAX).await.unwrap();
+        let ids = |list: &[Request]| list.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let recent = (0..100).rev().filter(|n| closed_at(*n) > 26 || *n == 94).map(|n| closed[n as usize].clone());
+        let expected: Vec<String> =
+            [waiting[1].clone(), waiting[0].clone()].into_iter().chain(recent).chain([forgotten.clone()]).collect();
+        assert_eq!(expected.len(), 23);
+
+        // The agents' CLI still gets everything, and so does whoever asks for one by id.
+        let Json(complete) = list(State(app.clone()), query(Some(1))).await;
+        assert_eq!(complete.len(), 103);
+        assert!(closed.iter().all(|id| app.store.get(id).is_some()));
+        let before = serde_json::to_vec(&complete).unwrap().len();
+
+        assert_eq!(ids(&serde_json::from_slice::<Vec<Request>>(&body).unwrap()), expected, "newest first");
+        assert!(body.len() * 4 < before, "{} of {before} bytes", body.len());
+
+        let pending = phone_list(State(app.clone()), query(None)).await.into_response();
+        let pending = axum::body::to_bytes(pending.into_body(), usize::MAX).await.unwrap();
+        let pending: Vec<Request> = serde_json::from_slice(&pending).unwrap();
+        assert_eq!(ids(&pending), [waiting[1].clone(), waiting[0].clone(), forgotten]);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
     #[tokio::test]
     async fn enroll_with_a_pairing_code_then_use_the_token() {
         let home = std::env::temp_dir().join(format!("shedbell-lan-api-{}-{}", std::process::id(), now_ms()));
         let lan = Arc::new(Lan::load(home.join("lan"), 0));
         lan.set_listening(true, None);
-        let app = Arc::new(App {
-            store: Store::default(),
-            sessions: Sessions::new(crate::window::WindowWatcher::idle()),
-            push: Push::load_from(&home),
-            awake: crate::power::StayAwake::default(),
-            tailscale: Tailscale::new(),
-            lan: lan.clone(),
-            phone: Mutex::default(),
-        });
+        let app = test_app(Store::default(), lan.clone(), &home);
         let pending = app
             .store
             .create(serde_json::from_value::<CreateRequest>(serde_json::json!({"reason": "GitHub sign-in"})).unwrap(), Kind::Agent);
@@ -933,7 +1032,9 @@ mod lan_tests {
         let requests: Vec<Request> = listed.json().await.unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].id, pending.id);
-        assert!(requests[0].seen_at.is_some(), "the phone's list marks pending requests seen");
+        assert_eq!(requests[0].seen_at, None, "an inbox polling the list is nobody looking at it");
+        let opened = client.get(format!("{base}/v1/requests/{}", pending.id)).bearer_auth(&token).send().await.unwrap();
+        assert!(opened.json::<Request>().await.unwrap().seen_at.is_some(), "opening the request marks it seen");
         let info: serde_json::Value =
             client.get(format!("{base}/v1/lan")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
         assert_eq!(info["sid"], identity.sid.as_str());
@@ -1011,6 +1112,40 @@ mod ring_tests {
         let mut all = seen.lock().unwrap().clone();
         all.sort();
         all
+    }
+
+    /// The lock screen as it is at that moment, for the phone and the agent, and nothing of it kept.
+    #[tokio::test]
+    async fn a_locked_screen_shows_in_answers_only() {
+        use crate::power::LOCKED;
+        let app = app("locked", "", &[], [1; 5]);
+        let id = request(&app).id;
+        let fetched = async |id: &str| fetch(State(app.clone()), Path(id.to_string())).await.unwrap().0.screen_locked;
+        let waited = async |id: &str| {
+            let query = Query(WaitQuery { timeout_s: Some(0) });
+            wait(State(app.clone()), Path(id.to_string()), query).await.unwrap().0.screen_locked
+        };
+
+        LOCKED.set(Some(true));
+        assert!(fetched(&id).await && waited(&id).await);
+        assert!(!app.store.get(&id).unwrap().screen_locked, "never stored");
+        // Approvals are answered on the phone itself.
+        let onepassword = serde_json::json!({
+            "site": "example.com", "reason": "Sign in", "accessRequestId": "request-1", "entryId": "entry-1",
+            "accessRequestReference": "opaque",
+        });
+        let onepassword = app.store.create_approval(serde_json::from_value(onepassword).unwrap());
+        let sudo = app.store.create_sudo(crate::sudo::Ask::setup("alex".into(), "shed".into()));
+        for approval in [onepassword.id, sudo.id] {
+            assert!(!fetched(&approval).await && !waited(&approval).await);
+        }
+
+        LOCKED.set(Some(false));
+        assert!(!fetched(&id).await && !waited(&id).await);
+
+        LOCKED.set(Some(true));
+        let _ = close(&app, &id, Status::Resolved, Finish::default());
+        assert!(!fetched(&id).await && !waited(&id).await, "nobody has to open it any more");
     }
 
     #[tokio::test]
@@ -1145,7 +1280,7 @@ mod ring_tests {
         type Way = (&'static str, fn(&Arc<App>, &str) -> Settling);
         let mut relay = Relay::new(protocol).await;
         relay.network.handshakes.forget_permits(Semaphore::MAX_PERMITS);
-        let ways: [Way; 12] = [
+        let ways: [Way; 13] = [
             ("nothing happened", |_, _| Box::pin(async {})),
             ("done on another device", |app, id| {
                 let (app, id) = (app.clone(), id.to_string());
@@ -1196,6 +1331,10 @@ mod ring_tests {
                 drop(PendingApproval(app.clone(), id.to_string()));
                 Box::pin(async {})
             }),
+            ("sudo screen opened", |app, id| {
+                let (app, id) = (app.clone(), id.to_string());
+                Box::pin(async move { assert_eq!(sudo_payload(State(app), Path(id)).await.status(), StatusCode::OK) })
+            }),
         ];
         for (way, settle) in ways {
             let app = app("last", &relay.url, &[], [1; 5]);
@@ -1204,6 +1343,8 @@ mod ring_tests {
                     "site": "example.com", "reason": "Sign in", "accessRequestId": "request-1",
                     "entryId": "entry-1", "accessRequestReference": "opaque",
                 })).unwrap())
+            } else if way.starts_with("sudo") {
+                app.store.create_sudo(crate::sudo::Ask::setup("alex".into(), "shed".into()))
             } else {
                 request(&app)
             };

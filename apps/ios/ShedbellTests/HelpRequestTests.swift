@@ -13,4 +13,10 @@ final class HelpRequestTests: XCTestCase {
         XCTAssertTrue(expired.expired)
         XCTAssertFalse(try decode(#"{"id":"r_2","status":"cancelled","reason":"Sign in"}"#).expired)
     }
+
+    /// Only sheds that know the field say it, and only while the screen is locked.
+    func testScreenLocked() throws {
+        XCTAssertTrue(try decode(#"{"id":"r_1","status":"pending","reason":"Sign in","screen_locked":true}"#).screenLocked)
+        XCTAssertFalse(try decode(#"{"id":"r_1","status":"pending","reason":"Sign in"}"#).screenLocked)
+    }
 }
