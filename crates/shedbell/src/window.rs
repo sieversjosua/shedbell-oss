@@ -162,7 +162,7 @@ fn shareable_content() -> Result<SCShareableContent, String> {
     if !crate::status::permissions().screen_recording {
         return Err("Shedbell on the Mac isn't allowed to record the screen yet. On the Mac: Shedbell menu → Finish Setup → Screen Recording.".into());
     }
-    SCShareableContent::get().map_err(|e| format!("screen capture unavailable: {e}"))
+    SCShareableContent::get().map_err(|e| format!("{}: {e}", crate::session::NO_CAPTURE))
 }
 
 pub fn list() -> Result<Vec<serde_json::Value>, String> {

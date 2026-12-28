@@ -238,6 +238,7 @@ impl Store {
             expired: false,
             opened: false,
             taken_back: false,
+            screen_locked: false,
         };
         let (tx, _) = watch::channel(request.clone());
         self.lock().insert(request.id.clone(), tx);

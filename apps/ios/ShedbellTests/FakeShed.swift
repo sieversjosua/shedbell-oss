@@ -9,6 +9,7 @@ final class FakeShed: ShedService, @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [HelpRequest]
     private var failure: ShedError?
+    private var refusal: ShedError?
     private var delay: Duration
     private var _resolved: [String] = []
     private var _declined: [String] = []
@@ -59,6 +60,16 @@ final class FakeShed: ShedService, @unchecked Sendable {
         lock.withLock { failure = error }
     }
 
+    /// The shed answers, but opens no session.
+    func refuse(with error: ShedError?) {
+        lock.withLock { refusal = error }
+    }
+
+    /// The shed knows these from now on.
+    func set(_ requests: [HelpRequest]) {
+        lock.withLock { self.requests = requests }
+    }
+
     /// The next Done / Can't fix fail like this, one error each; after that they get through.
     func failFinishes(with errors: ShedError...) {
         lock.withLock { _finishFailures = errors }
@@ -99,12 +110,12 @@ final class FakeShed: ShedService, @unchecked Sendable {
         lock.withLock {
             _emit = emit
             _opens += 1
-            return _stream
+            return refusal == nil ? _stream : nil
         }
     }
 
     /// Session connections that don't open fail like everything else.
-    fileprivate var failing: ShedError? { lock.withLock { failure } }
+    fileprivate var failing: ShedError? { lock.withLock { failure ?? refusal } }
 
     private func answer() async throws -> [HelpRequest] {
         let (delay, failure, requests) = lock.withLock { (self.delay, self.failure, self.requests) }
@@ -211,8 +222,9 @@ private final class FakeTransport: SessionTransport {
     func close() {}
 }
 
-func pending(_ id: String, at seconds: TimeInterval) -> HelpRequest {
-    HelpRequest(id: id, status: .pending, reason: id, createdAt: Date(timeIntervalSince1970: seconds))
+func pending(_ id: String, at seconds: TimeInterval, screenLocked: Bool = false) -> HelpRequest {
+    HelpRequest(
+        id: id, status: .pending, reason: id, createdAt: Date(timeIntervalSince1970: seconds), screenLocked: screenLocked)
 }
 
 func closed(

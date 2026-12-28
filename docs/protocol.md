@@ -157,7 +157,12 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
 - Linux sheds float the target window in that shape for the session (640 × 860 pt without `w`/`h`, `phone_shape=0` in `~/.shedbell/flags` turns it off) and put it back when the last session ends. Browsers are told they are fullscreen meanwhile, so they hide their tabs and toolbar (`hide_browser_bars=0` turns that off).
 - Linux sheds focus a page's login field by themselves when nothing has focus, up to six times per page: the username before a password field, else the password field, else a lone field labelled like a login.
 - Errors: 404 unknown request, 409 request not pending, 422 target window not found / capture failed
-  (body: plain-text reason).
+  (body: plain-text reason). The shed logs the kind of reason, never the text.
+- While the shed's screen is locked, `/session` answers 422, and a pending request carries `screen_locked: true` in
+  `GET /v1/requests/{id}` and `/wait` (left out otherwise, and by older sheds). It is the state at that moment and
+  never journaled. Not in lists or pushes, and never for 1Password and sudo approvals, which need no window. The
+  iPhone app then keeps its card up, asks for the request every 2 s while it is in the foreground, and opens the
+  session once the field is gone.
 
 ### Input messages (data channel `input`, JSON text)
 
@@ -540,7 +545,9 @@ working on it right now"; seen or session started → "the human looked at it N 
 phone registered → "the human was not notified (reason), tell them in your chat"; pushed ≥ 90 s ago and
 never seen → "the notification went out N min ago but the iPhone hasn't opened the request; if it matters
 now, also tell the human in your chat"; otherwise nothing. `request_human` looks after 5 s: if nobody was
-notified, the whole wait is capped at 60 s so the agent hears it soon.
+notified, the whole wait is capped at 60 s so the agent hears it soon. If the screen is locked and no session is
+live on the request, a further sentence says that nobody can open the window from the phone until it's unlocked,
+and that the request stays open. It rings and waits as always.
 
 The 0.2.1 Tailscale warning (and its 60 s wait cap) stays for when the phone has no way in: Tailscale down
 on the shed and the LAN path off, failing, or never used. It is left out when a phone reached the shed

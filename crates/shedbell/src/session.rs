@@ -116,6 +116,36 @@ enum Control {
     Focus(u32, Option<crate::focus::Focus>),
 }
 
+/// How the error begins when macOS hands out no picture at all, rather than lacking the window.
+pub const NO_CAPTURE: &str = "screen capture unavailable";
+
+/// Why a session didn't start.
+pub struct StartError {
+    /// The kind of reason, for the log.
+    pub why: &'static str,
+    /// For the human. Can name windows, so it never goes into the log.
+    pub text: String,
+}
+
+impl StartError {
+    fn no_window(text: String) -> Self {
+        let why = if !crate::status::permissions().screen_recording {
+            "permission missing"
+        } else if text.starts_with(NO_CAPTURE) {
+            "capture failed"
+        } else {
+            "window not found"
+        };
+        Self { why, text }
+    }
+}
+
+impl<T: Into<String>> From<T> for StartError {
+    fn from(text: T) -> Self {
+        Self { why: "connection setup failed", text: text.into() }
+    }
+}
+
 impl Sessions {
     pub fn new(watcher: Arc<WindowWatcher>) -> Self {
         Self { current: Mutex::new(None), asked: AtomicU64::new(0), watcher }
@@ -130,7 +160,7 @@ impl Sessions {
         offer: SdpOffer,
         host: IpAddr,
         ports: Option<RangeInclusive<u16>>,
-    ) -> Result<SdpAnswer, String> {
+    ) -> Result<SdpAnswer, StartError> {
         let turn = self.asked.fetch_add(1, Relaxed);
         let (app, title) = (request.app.clone(), request.title.clone());
         let recent = self.watcher.changed_since(request.created_at.saturating_sub(RECENT_BEFORE_REQUEST_MS));
@@ -144,7 +174,7 @@ impl Sessions {
             });
             picked.await.map(|picked| (lease, picked))
         });
-        let (lease, (source, target)) = picking.await.map_err(|e| e.to_string())??;
+        let (lease, (source, target)) = picking.await.map_err(|e| e.to_string())?.map_err(StartError::no_window)?;
 
         let mut rtc = RtcConfig::new()
             .clear_codecs()
@@ -166,7 +196,9 @@ impl Sessions {
         let (frame_tx, frame_rx) = mpsc::unbounded_channel();
         let source = Arc::new(source);
         let region = crate::net::flag("app_capture", false).then_some(target.frame);
-        let capture = open_capture(source.clone(), &target, region, stats.clone(), frame_tx.clone()).await?;
+        let capture = open_capture(source.clone(), &target, region, stats.clone(), frame_tx.clone())
+            .await
+            .map_err(|text| StartError { why: "capture failed", text })?;
         println!(
             "[session] {} → \"{}\" ({}) {}x{} pt",
             request.id, target.title, target.app, target.frame.width, target.frame.height
