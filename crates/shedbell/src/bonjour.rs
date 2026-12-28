@@ -102,14 +102,17 @@ impl Advert {
     /// Avahi's `avahi-publish-service` holds the registration while it runs (the Avahi daemon
     /// follows interface changes). Without Avahi the phone uses its cached addresses.
     pub fn register(sid: &str, port: u16) -> Result<Self, String> {
-        let child = std::process::Command::new("avahi-publish-service")
-            .args([sid, SERVICE_TYPE, &port.to_string(), "v=1", &format!("sid={sid}")])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("avahi-publish-service: {e} (install avahi-utils for discovery)"))?;
-        Ok(Self { child })
+        let mut command = std::process::Command::new("avahi-publish-service");
+        command.args([sid, SERVICE_TYPE, &port.to_string(), "v=1", &format!("sid={sid}")]);
+        Self::hold(&mut command).map_err(|e| format!("avahi-publish-service: {e} (install avahi-utils for discovery)"))
+    }
+
+    /// The program runs until the `Advert` is dropped or Shedbell ends. Should only the thread that
+    /// started it end, `alive` says so and the supervisor registers again.
+    fn hold(command: &mut std::process::Command) -> std::io::Result<Self> {
+        use std::process::Stdio;
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        Ok(Self { child: crate::tool::ends_with_us(command).spawn()? })
     }
 
     /// False once `avahi-publish-service` exited (Avahi restarted, say); the supervisor registers again.
@@ -145,6 +148,25 @@ mod tests {
     #[test]
     fn txt_record_is_length_prefixed() {
         assert_eq!(txt_record("3f9c0a7d5e21b864"), b"\x03v=1\x14sid=3f9c0a7d5e21b864".to_vec());
+    }
+
+    /// The Shedbell `a_killed_shedbell_announces_nothing` kills. Started by hand it does nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn holder() {
+        if std::env::args().any(|arg| arg == "hold") {
+            // In place of `avahi-publish-service`: tests announce nothing.
+            let advert = Advert::hold(std::process::Command::new("sleep").arg("60")).unwrap();
+            println!("\nholds {}", advert.child.id());
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_killed_shedbell_announces_nothing() {
+        assert!(!crate::tool::outlives_shedbell("bonjour::tests::holder"));
     }
 
     /// Registers for real and browses with `dns-sd -B` (macOS; run with `--ignored`).
