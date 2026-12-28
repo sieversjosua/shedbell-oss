@@ -37,6 +37,12 @@ final class InboxModel: ObservableObject {
     @Published private(set) var showsShedNames = false
 
     private let historyLimit = 20
+    /// The waits between requests to a shed. Tests don't sit through them.
+    private let sleep: @Sendable (Duration) async throws -> Void
+
+    init(sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+        self.sleep = sleep
+    }
 
     /// One shed's part of the inbox.
     private final class Source {
@@ -92,6 +98,10 @@ final class InboxModel: ObservableObject {
         }
     }
 
+    /// The waits after a shed's first failures. While Tailscale wakes with the app, a shed is often
+    /// back within a moment; one that stays away is asked at the usual interval.
+    private static let retryDelays: [Duration] = [.milliseconds(300), .seconds(1)]
+
     /// Start with a snapshot, then wait for changes. Older hosts and errors use timed polling.
     func poll(sheds: [any ShedService], every interval: Duration = .seconds(3)) async {
         use(sheds)
@@ -99,11 +109,19 @@ final class InboxModel: ObservableObject {
             for source in sources {
                 group.addTask { @MainActor [weak self] in
                     var since: UInt64?
+                    var retries = Self.retryDelays[...]
                     while !Task.isCancelled {
                         guard let self else { return }
                         await self.refresh(source, after: since)
                         since = source.revision
-                        if since == nil { try? await Task.sleep(for: interval) }
+                        // An older host also has no revision, but it did answer: no early retry.
+                        var delay = interval
+                        if source.failure == nil {
+                            retries = Self.retryDelays[...]
+                        } else if let retry = retries.popFirst() {
+                            delay = min(retry, interval)
+                        }
+                        if since == nil { try? await self.sleep(delay) }
                     }
                 }
             }
