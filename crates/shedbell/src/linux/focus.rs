@@ -68,6 +68,11 @@ pub fn window_asks_for(target: &crate::window::Target, site: &str) -> bool {
     title.and_then(|title| crate::atspi::asks_for(pid, &title, site)).unwrap_or(true)
 }
 
+/// Only macOS tells an active app and the window on top apart.
+pub fn is_active(_pid: i32) -> bool {
+    true
+}
+
 /// A new session looks for its page's login field anew.
 pub fn session_started() {
     *LOOKED.lock().unwrap_or_else(PoisonError::into_inner) = None;

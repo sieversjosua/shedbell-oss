@@ -8,7 +8,9 @@ license.workspace = true
 axum = "0.8.9"
 base64 = "0.22.1"
 ciborium = "0.2.2"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 getrandom = "0.3.4"
+http-body = "1.1.0"
 jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
 libc = "0.2.190"
 # Local network API: self-signed TLS 1.3 with the same aws-lc-rs provider reqwest already uses.
@@ -18,6 +20,7 @@ rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.10.9"
+shedbell-sudo = { path = "../shedbell-sudo" }
 socket2 = "0.6.5"
 tokio = { version = "1.53.3", features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
@@ -28,8 +31,8 @@ apple-cf = "0.11"
 core-foundation = "0.10.1"
 core-graphics = { version = "0.25", features = ["highsierra"] }
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSRunningApplication", "libc"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "libc"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
 screencapturekit = { version = "11", features = ["macos_14_0"] }
 str0m = { version = "0.24.1", default-features = false, features = ["apple-crypto"] }
 videotoolbox = "0.21"
@@ -42,5 +45,14 @@ wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 
+[dev-dependencies]
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
+shedbell-rx = { path = "../shedbell-rx" }
+
 [build-dependencies]
 cc = "1.8.0"
+
+# The relay and APNs speak HTTP/2; so does the fake relay in the tests.
+[dev-dependencies.axum]
+version = "0.8.9"
+features = ["http2"]

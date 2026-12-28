@@ -75,6 +75,56 @@ again.
 The journal's `[encode]` lines identify the active encoder. Hardware startup errors are preserved
 in `~/.shedbell/capture-vaapi-failure.log` when software takes over.
 
+## Sudo on the iPhone
+
+This is optional. The regular Linux installer leaves sudo alone. You need a paired iPhone with Face ID
+or Touch ID, a running Shedbell daemon and a sudoers account that can already run `/usr/bin/id -u` as root.
+The setup script targets Arch Linux with sudo's approval plugin API, `visudo`, util-linux and an
+`@includedir /etc/sudoers.d` in the active policy.
+
+1. Stop agents running under your account. Use a checkout and build output you trust, including the
+   installer itself. Keep an independent root shell open. Make sure you can still administer the machine
+   without sudo, for example from a root console.
+2. From the repository root, build as your regular user with `cargo build --locked --release -p shedbell-sudo`.
+   Run `shedbell sudo setup` as the account that will use sudo. Save the key on your iPhone. Compare
+   the full fingerprint on the phone with the one in the terminal. Stop if they differ.
+3. Run the printed `enable` command yourself from the same directory in the root shell. The installer
+   checks the proposed policy with `visudo` and the installed sudo in a private mount namespace.
+   It requires a refusal without a key. Then approve **only** `/usr/bin/id -u` on the new iPhone.
+   The command must return `0` before the installer writes the password exemption.
+4. As your regular user, run `sudo id -u </dev/null` and approve it. Run it again and decline. Each
+   invocation needs its own signature. Repeat setup for another iPhone on the same account. Existing
+   keys keep working. Keys saved by earlier builds that allowed a passcode need fresh enrollment.
+
+Standard input must be the null device, even for programs that usually ignore it. Pipes, files and
+terminals are refused. The plugin checks the program and all directories and links in its path for
+root control. For [common interpreters](../../docs/protocol.md#sudo-with-face-id-linux-sheds), use an
+absolute path to a root-controlled script or a single inline command.
+
+Review the arguments, accounts, folder and environment on the phone. A signature covers the invocation
+only. An inline command, wrapper or package manager can run further code, including files that change
+after approval. Decline commands whose inputs you cannot trust. Shedbell keeps the command out of its
+inbox summaries, service logs and history. The system's sudo audit logs are separate.
+
+### Recovery
+
+The script installs `Defaults:<user> !authenticate` last. **Remove that exemption first** when
+disabling the plugin. Removing the plugin line alone could leave passwordless sudo. If the phone is
+lost, the enrolled biometrics change or the daemon stops working, run the following in the independent
+root shell from a trusted checkout. Replace `alex` with the account name.
+
+```sh
+/usr/bin/bash scripts/sudo-setup.sh disable alex
+visudo -c
+```
+
+This removes the managed rule, plugin entry, key list and library for that account. It does not need
+a working phone or plugin. If the files have been customized, inspect them from the root shell. Remove
+only the matching exemption from `/etc/sudoers.d/50-shedbell`, then the matching `Plugin shedbell_approval`
+entry from `/etc/sudo.conf`. Check with `visudo -c`. Verify the original policy from a separate session
+with `sudo -kn id -u </dev/null` before closing the root shell. On a password-protected account this
+should fail with a password request. Deleting a key on the phone alone does not revoke it on the shed.
+
 ## Limitations
 
 - With wf-recorder the stream holds a cap of 4.5 Mbps whatever the connection estimate says. It can't make a

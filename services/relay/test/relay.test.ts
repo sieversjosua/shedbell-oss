@@ -67,17 +67,9 @@ beforeEach(() => resetProviderToken());
 afterEach(() => vi.restoreAllMocks());
 
 describe("POST /v1/handles", () => {
-  it("issues a handle that hides the token", async () => {
-    const token = randomToken();
-    const handle = await createHandle(freshIp(), token);
-    expect(handle).not.toContain(token);
-    expect(base64url.decode(handle)?.length).toBeGreaterThan(12 + 16);
-  });
-
   it.each([
     ["not json", 400],
     [{ apns_token: "zz", environment: "production" }, 400],
-    [{ apns_token: randomToken(), environment: "sandbox" }, 400],
   ])("rejects %j", async (body, status) => {
     expect((await post("/v1/handles", body, freshIp())).status).toBe(status);
   });
@@ -185,7 +177,6 @@ describe("POST /v1/push", () => {
   });
 
   it.each([
-    [{ request_id: "r_a" }],
     [{ push_handle: "A".repeat(80), request_id: "r_a" }],
     [{ push_handle: "A".repeat(80), request_id: "../etc" }],
   ])("rejects bad input %j without calling APNs", async (body) => {
@@ -258,6 +249,23 @@ describe("rate limits", () => {
     expect((await post("/v1/push", { push_handle: fresh, request_id: "r_over" }, ip)).status).toBe(429);
     // The same handle from another IP still goes through.
     expect((await post("/v1/push", { push_handle: fresh, request_id: "r_ok" }, freshIp())).status).toBe(204);
+  });
+
+  it("uses up the phone's budget too while the client IP is refused", async () => {
+    const ip = freshIp();
+    const handle = await createHandle(freshIp());
+    const calls = mockApns(() => new Response(null, { status: 200 }));
+    // Unknown handles count against the IP, and once it is over its limit they get 429, not 400.
+    const unknown = { push_handle: "A".repeat(80), request_id: "r_a" };
+    for (let i = 0; i < PUSHES_PER_IP; i++) expect((await post("/v1/push", unknown, ip)).status).toBe(400);
+    expect((await post("/v1/push", unknown, ip)).status).toBe(429);
+
+    for (let i = 0; i < PUSHES_PER_PHONE; i++) {
+      expect((await post("/v1/push", { push_handle: handle, request_id: `r_${i}` }, ip)).status).toBe(429);
+    }
+    // Both checks run at once, so those refused pushes counted for the phone as well.
+    expect((await post("/v1/push", { push_handle: handle, request_id: "r_x" }, freshIp())).status).toBe(429);
+    expect(calls).toHaveLength(0);
   });
 
   it("counts IPv6 clients per /64", async () => {

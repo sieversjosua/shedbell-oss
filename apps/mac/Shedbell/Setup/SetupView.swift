@@ -40,8 +40,6 @@ struct SetupView: View {
         }
         .frame(width: 600, height: 800)
         .background(.background)
-        .onAppear { model.windowAppeared(); model.refreshAgents() }
-        .onDisappear { model.windowDisappeared() }
     }
 
     // MARK: Chrome
@@ -186,7 +184,7 @@ struct SetupView: View {
     private func agentDetail(_ kind: AgentKind, _ status: AgentStatus) -> String {
         switch (kind, status) {
         case (.t3, .inherited(let from)): return "Connected through \(from.joined(separator: " and "))."
-        case (.t3, _): return AgentConnector.t3Installed() ? "Uses the Claude Code and Codex connections above." : "Not installed. Would use the Claude Code and Codex connections above."
+        case (.t3, _): return model.t3Installed ? "Uses the Claude Code and Codex connections above." : "Not installed. Would use the Claude Code and Codex connections above."
         case (_, .notInstalled): return "Not installed on this Mac."
         case (.claudeCode, .notConnected): return "Adds the shedbell MCP server, hooks that ring you when a session waits on you, and a rule in CLAUDE.md (backups are kept)."
         case (.codex, .notConnected): return "Adds [mcp_servers.shedbell] to ~/.codex/config.toml and a rule in AGENTS.md (backups are kept)."
