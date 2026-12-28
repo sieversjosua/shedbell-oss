@@ -105,9 +105,7 @@ impl StayAwake {
             *held = None;
         }
         if needed && held.is_none() {
-            match std::process::Command::new("systemd-inhibit")
-                .args(["--what=idle", "--who=Shedbell", "--why=Human help requested", "--mode=block", "sleep", "infinity"])
-                .spawn() {
+            match while_we_run(&INHIBIT) {
                 Ok(child) => *held = Some(child),
                 Err(e) => eprintln!("[power] cannot inhibit idle: {e}"),
             }
@@ -122,6 +120,19 @@ impl StayAwake {
     pub fn agents_working(&self) -> bool {
         self.agents.load(Ordering::Relaxed)
     }
+}
+
+/// `systemd-inhibit` holds as long as the program it starts runs, and doesn't notice when Shedbell is
+/// gone. `cat` does: it reads from Shedbell until the end.
+#[cfg(any(target_os = "linux", test))]
+const INHIBIT: [&str; 6] =
+    ["systemd-inhibit", "--what=idle", "--who=Shedbell", "--why=Human help requested", "--mode=block", "cat"];
+
+/// Starts a command that reads until the end of its input. The system closes the pipe to it however
+/// this process ends, also when it is killed.
+#[cfg(any(target_os = "linux", test))]
+fn while_we_run(command: &[&str]) -> std::io::Result<std::process::Child> {
+    std::process::Command::new(command[0]).args(&command[1..]).stdin(std::process::Stdio::piped()).spawn()
 }
 
 /// Whether Claude Code or Codex wrote to a session transcript in the last `window`. Both append to
@@ -197,4 +208,54 @@ fn lock_screen_shown() -> bool {
 fn lock_screen_shown() -> bool {
     std::process::Command::new("pgrep").args(["-x", "hyprlock"])
         .status().is_ok_and(|s| s.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// The process `a_killed_shedbell_holds_nothing` kills. Started by hand it does nothing.
+    #[test]
+    #[ignore]
+    fn holder() {
+        if !std::env::args().any(|arg| arg == "hold") {
+            return;
+        }
+        // What `systemd-inhibit` would start, without it: tests never hold the real thing.
+        let started: Vec<_> = INHIBIT[1..].iter().copied().filter(|word| !word.starts_with("--")).collect();
+        let child = while_we_run(&started).unwrap();
+        println!("\nholds {}", child.id());
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_killed_shedbell_holds_nothing() {
+        let mut shedbell = Command::new(std::env::current_exe().unwrap())
+            .args(["power::tests::holder", "--exact", "--ignored", "--nocapture", "--", "hold"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(shedbell.stdout.take().unwrap()).lines().map_while(Result::ok);
+        let held = lines.find_map(|line| line.strip_prefix("holds ")?.parse::<libc::pid_t>().ok());
+        // SAFETY: plain syscall; signal 0 only asks whether the process exists.
+        let runs = |pid| unsafe { libc::kill(pid, 0) } == 0;
+        let ran = held.is_some_and(runs);
+        // SIGKILL: Shedbell gets no chance to clean up.
+        shedbell.kill().unwrap();
+        shedbell.wait().unwrap();
+        let held = held.expect("the helper started it");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runs(held) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let left = runs(held);
+        if left {
+            // SAFETY: plain syscall, on the process the helper started.
+            unsafe { libc::kill(held, libc::SIGKILL) };
+        }
+        assert!(ran && !left, "ran before: {ran}, still there: {left}");
+    }
 }
