@@ -15,6 +15,7 @@ use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::CFString;
 use core_graphics::display::CGDisplay;
 use screencapturekit::prelude::*;
+use screencapturekit::shareable_content::SCShareableContentOptions;
 
 /// A window chosen for a session, with what we need to find it again.
 #[derive(Clone, Debug)]
@@ -76,7 +77,7 @@ impl Source {
 
 /// The display that fully contains `region`, and the region relative to that display.
 fn region_on_display(region: Rect) -> Option<(SCDisplay, CGRect)> {
-    let content = shareable_content().ok()?;
+    let content = shown_content().ok()?;
     let display = content.displays().into_iter().find(|d| {
         let f = d.frame();
         region.x >= f.origin.x
@@ -106,7 +107,7 @@ pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
         Choice::Window(_) => false,
     };
     if screen {
-        let content = shareable_content()?;
+        let content = shown_content()?;
         let display = content.displays().into_iter().next().ok_or("no display")?;
         let f = display.frame();
         let target = Target {
@@ -124,10 +125,13 @@ pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
             .find(|w| w.window_id() == id)
             .ok_or("that window is gone")?,
         Choice::Hints { app, title, recent } => {
-            if let (Some(app), Some(title)) = (app, title) {
-                select_tab(app, title);
+            let mut windows = real_windows()?;
+            if let (Some(app), Some(title)) = (app, title)
+                && select_tab(app, title, &windows)
+            {
+                windows = real_windows()?;
             }
-            resolve(app, title, recent)?
+            resolve(windows, app, title, recent)?
         }
         Choice::Screen => unreachable!("handled above"),
     };
@@ -138,7 +142,7 @@ pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
 /// Capturable, user-facing windows: on screen, normal layer, at least 400 × 300 pt. Browsers also
 /// own small untitled windows (bubbles, popovers) that must never win. Titled first, then front to back.
 fn real_windows() -> Result<Vec<SCWindow>, String> {
-    let content = shareable_content()?;
+    let content = shown_content()?;
     let order = window_order();
     let mut windows: Vec<SCWindow> = content
         .windows()
@@ -155,16 +159,27 @@ fn real_windows() -> Result<Vec<SCWindow>, String> {
     Ok(windows)
 }
 
-/// All on-screen windows, for diagnosing which process shows a dialog (local debug API).
+/// All displays, and the windows on screen without those of the desktop itself. Several times as fast
+/// as `shareable_content`: most windows a Mac has are hidden, and all get described one by one.
+fn shown_content() -> Result<SCShareableContent, String> {
+    content(SCShareableContentOptions::default().with_exclude_desktop_windows(true).with_on_screen_windows_only(true))
+}
+
+/// Every window, also hidden, minimized or on another Space.
+fn shareable_content() -> Result<SCShareableContent, String> {
+    content(SCShareableContentOptions::default())
+}
+
 /// ScreenCaptureKit content, but only once Screen Recording is granted: without the grant every
 /// `SCShareableContent::get` puts the system permission prompt up again (the watcher polls).
-fn shareable_content() -> Result<SCShareableContent, String> {
+fn content(options: SCShareableContentOptions) -> Result<SCShareableContent, String> {
     if !crate::status::permissions().screen_recording {
         return Err("Shedbell on the Mac isn't allowed to record the screen yet. On the Mac: Shedbell menu → Finish Setup → Screen Recording.".into());
     }
-    SCShareableContent::get().map_err(|e| format!("{}: {e}", crate::session::NO_CAPTURE))
+    options.get().map_err(|e| format!("{}: {e}", crate::session::NO_CAPTURE))
 }
 
+/// All on-screen windows, for diagnosing which process shows a dialog (local debug API).
 pub fn list() -> Result<Vec<serde_json::Value>, String> {
     let content = shareable_content()?;
     Ok(content
@@ -204,8 +219,8 @@ pub fn list_real() -> Result<Vec<WindowInfo>, String> {
 /// after its tab) and sometimes not even the app (a login opens in the default browser), so:
 /// app + title match, then a window that appeared or changed around the request (`recent`,
 /// newest first, preferring the hinted app), then the app's frontmost window, then the frontmost.
-pub fn resolve(app: Option<&str>, title: Option<&str>, recent: &[u32]) -> Result<SCWindow, String> {
-    let mut candidates = real_windows()?;
+/// `candidates` as `real_windows` lists them.
+fn resolve(mut candidates: Vec<SCWindow>, app: Option<&str>, title: Option<&str>, recent: &[u32]) -> Result<SCWindow, String> {
     let owner = |w: &SCWindow| w.owning_application().map(|a| a.application_name()).unwrap_or_default();
     let app_matches = |w: &SCWindow| app.is_none_or(|a| owner(w).eq_ignore_ascii_case(a));
     let title_matches = |w: &SCWindow| {
@@ -380,21 +395,21 @@ pub fn raise(target: &Target) -> Result<(), String> {
 /// Browsers keep many pages as tabs of one window, and another agent may have brought its own tab to
 /// the front since the request was made. Selects the tab of `app` whose title contains `title` (a tab
 /// button press, like a click), so the window shows the page the request is about. Nothing happens
-/// when a window already shows a matching page or no tab matches.
-fn select_tab(app: &str, title: &str) {
-    let Ok(windows) = real_windows() else { return };
+/// when a window already shows a matching page or no tab matches. Returns whether it asked the app:
+/// that takes a while, so `windows` may be out of date by then.
+fn select_tab(app: &str, title: &str, windows: &[SCWindow]) -> bool {
     let wanted = title.to_lowercase();
     let mut pids: Vec<i32> = Vec::new();
-    for window in &windows {
+    for window in windows {
         let Some(owner) = window.owning_application().filter(|a| a.application_name().eq_ignore_ascii_case(app)) else { continue };
         if window.title().unwrap_or_default().to_lowercase().contains(&wanted) {
-            return;
+            return false;
         }
         if !pids.contains(&owner.process_id()) {
             pids.push(owner.process_id());
         }
     }
-    for pid in pids {
+    for &pid in &pids {
         // SAFETY: AX calls on an application element we own; returned CF objects are +1 and wrapped.
         unsafe {
             let app_element = AXUIElementCreateApplication(pid);
@@ -421,10 +436,11 @@ fn select_tab(app: &str, title: &str) {
                 println!("[window] selected tab \"{}\" for title {title:?}", tab_title.chars().take(60).collect::<String>());
                 // The window takes on the tab's title a moment later.
                 std::thread::sleep(std::time::Duration::from_millis(250));
-                return;
+                return true;
             }
         }
     }
+    !pids.is_empty()
 }
 
 /// Tab buttons (title lowercased, element) under `element`, skipping web content.
