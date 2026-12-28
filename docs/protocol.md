@@ -138,6 +138,10 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
   cancelled its request) gets `ended` with reason `replaced`. It must not reconnect on its own, or two
   devices take the stream from each other forever; it says "Opened on another device" and offers a
   manual Reconnect.
+- Until the channels are open, both ends send STUN requests and DTLS packets (which carry SCTP) again after
+  30 and 120 ms, for at most 10 s. A lost one would otherwise be repeated only after 1 s (DTLS) or 3 s (SCTP),
+  with a picture on screen that takes no input. Video is not doubled. The other end drops what it already has,
+  so either side can do this alone. The shed takes the channels as open once it has heard something on one.
 - Video or a `tick` arrives every 30 ms, so a viewer takes silence as news: after 1.2 s it stops showing
   the picture as live, after 5 s it connects anew.
 - A `tick` from the shed is the RTP timestamp of the last frame it sent (4 bytes, big-endian), or a single 0
