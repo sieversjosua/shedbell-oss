@@ -135,7 +135,10 @@ struct SessionView: View {
             Text("Approve it on the shed instead, or scan the code with the Camera app on another device.")
         }
         .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
+            UIApplication.shared.isIdleTimerDisabled = session.keepsPhoneAwake
+        }
+        .onChange(of: session.keepsPhoneAwake) { _, awake in
+            UIApplication.shared.isIdleTimerDisabled = awake
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -293,25 +296,34 @@ struct SessionView: View {
         }
     }
 
-    /// Two lines at most: the reason and who asks, or a long reason alone.
+    /// Two lines at most: the reason and who asks, or a long reason alone. Always as tall as two
+    /// lines: a push opens before the reason is known, and another canvas would connect again.
     private var heading: some View {
-        ViewThatFits(in: .horizontal) {
-            VStack(alignment: .leading, spacing: 1) {
-                title.lineLimit(1)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
+        ZStack(alignment: .leading) {
+            Text(" ")
+                .font(Self.titleFont)
+                .lineLimit(barsFloat ? 1 : 2, reservesSpace: true)
+                .hidden()
+            ViewThatFits(in: .horizontal) {
+                VStack(alignment: .leading, spacing: 1) {
+                    title.lineLimit(1)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .lineLimit(1)
+                    }
                 }
+                title.lineLimit(barsFloat ? 1 : 2)
             }
-            title.lineLimit(barsFloat ? 1 : 2)
         }
     }
 
+    private static let titleFont = Font.subheadline.weight(.semibold)
+
     private var title: Text {
         Text(session.isRemote ? session.shed.displayName : session.request?.reason ?? " ")
-            .font(.subheadline.weight(.semibold))
+            .font(Self.titleFont)
     }
 
     private var subtitle: String? {
@@ -623,12 +635,7 @@ struct SessionView: View {
         switch session.phase {
         case .connecting where session.unreachable != nil:
             StatusCard(symbol: "wifi.exclamationmark", message: session.unreachable ?? "") {
-                HStack(spacing: 10) {
-                    ProgressView().controlSize(.small).tint(.black)
-                    Text("Still trying. The session opens by itself.")
-                        .font(.footnote)
-                        .foregroundStyle(Theme.muted)
-                }
+                stillWaiting("Still trying. The session opens by itself.")
             }
         case .connecting where !session.hasVideo, .live where !session.hasVideo:
             VStack(spacing: 14) {
@@ -645,8 +652,12 @@ struct SessionView: View {
             }
         case .shedNeedsAttention(let message):
             StatusCard(symbol: "desktopcomputer.trianglebadge.exclamationmark", title: "\(session.shed.displayName) needs a hand", message: message) {
-                Button("Try Again") { session.connect() }
-                    .buttonStyle(PrimaryButtonStyle(height: 48))
+                if session.waitsForUnlock {
+                    stillWaiting("Opens by itself once it's unlocked.")
+                } else {
+                    Button("Try Again") { session.connect() }
+                        .buttonStyle(PrimaryButtonStyle(height: 48))
+                }
             }
         case .ended(let message) where session.isRemote:
             StatusCard(symbol: "desktopcomputer", message: message) {
@@ -668,6 +679,15 @@ struct SessionView: View {
             }
         default:
             EmptyView()
+        }
+    }
+
+    private func stillWaiting(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small).tint(.black)
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(Theme.muted)
         }
     }
 

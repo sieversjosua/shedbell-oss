@@ -9,11 +9,14 @@ final class FakeShed: ShedService, @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [HelpRequest]
     private var failure: ShedError?
+    private var refusal: ShedError?
     private var delay: Duration
     private var _resolved: [String] = []
     private var _declined: [String] = []
     private var _sudo: SudoRequest?
     private var _sudoAnswers: [PasskeyAnswer] = []
+    private var _finishAttempts = 0
+    private var _finishFailures: [ShedError] = []
     private var _remoteStarts = 0
     private var _lookups = 0
     private var _stream: [StreamEvent]?
@@ -23,12 +26,15 @@ final class FakeShed: ShedService, @unchecked Sendable {
     private var _reports: [Data] = []
     private var _emit: (@Sendable (StreamEvent) -> Void)?
     private let onInbox: (@Sendable (UInt64?) async throws -> InboxSnapshot)?
+    private let onLookup: (@Sendable () -> Void)?
 
     init(
         _ id: String, name: String? = nil, requests: [HelpRequest] = [], failure: ShedError? = nil,
-        delay: Duration = .zero, onInbox: (@Sendable (UInt64?) async throws -> InboxSnapshot)? = nil
+        delay: Duration = .zero, onInbox: (@Sendable (UInt64?) async throws -> InboxSnapshot)? = nil,
+        onLookup: (@Sendable () -> Void)? = nil
     ) {
         self.onInbox = onInbox
+        self.onLookup = onLookup
         self.id = id
         displayName = name ?? id
         self.requests = requests
@@ -45,11 +51,28 @@ final class FakeShed: ShedService, @unchecked Sendable {
         lock.withLock { _sudo = request }
     }
 
+    /// How often Done / Can't fix was sent, failures included.
+    var finishAttempts: Int { lock.withLock { _finishAttempts } }
     var lookups: Int { lock.withLock { _lookups } }
     var remoteStarts: Int { lock.withLock { _remoteStarts } }
 
     func fail(with error: ShedError?) {
         lock.withLock { failure = error }
+    }
+
+    /// The shed answers, but opens no session.
+    func refuse(with error: ShedError?) {
+        lock.withLock { refusal = error }
+    }
+
+    /// The shed knows these from now on.
+    func set(_ requests: [HelpRequest]) {
+        lock.withLock { self.requests = requests }
+    }
+
+    /// The next Done / Can't fix fail like this, one error each; after that they get through.
+    func failFinishes(with errors: ShedError...) {
+        lock.withLock { _finishFailures = errors }
     }
 
     /// Session connections open and then deliver `events`.
@@ -87,12 +110,12 @@ final class FakeShed: ShedService, @unchecked Sendable {
         lock.withLock {
             _emit = emit
             _opens += 1
-            return _stream
+            return refusal == nil ? _stream : nil
         }
     }
 
     /// Session connections that don't open fail like everything else.
-    fileprivate var failing: ShedError? { lock.withLock { failure } }
+    fileprivate var failing: ShedError? { lock.withLock { failure ?? refusal } }
 
     private func answer() async throws -> [HelpRequest] {
         let (delay, failure, requests) = lock.withLock { (self.delay, self.failure, self.requests) }
@@ -108,20 +131,28 @@ final class FakeShed: ShedService, @unchecked Sendable {
 
     func request(id: String) async throws -> HelpRequest {
         lock.withLock { _lookups += 1 }
+        onLookup?()
         guard let request = try await answer().first(where: { $0.id == id }) else { throw ShedError.notFound }
         return request
     }
 
     func resolve(requestID: String, note: String?, answer: String?) async throws {
-        _ = try await self.answer()
+        try await attemptFinish()
         lock.withLock { _resolved.append(requestID) }
     }
 
     func decline(requestID: String, note: String?) async throws {
-        try lock.withLock {
-            if let failure { throw failure }
-            _declined.append(requestID)
+        try await attemptFinish()
+        lock.withLock { _declined.append(requestID) }
+    }
+
+    private func attemptFinish() async throws {
+        let failure = lock.withLock {
+            _finishAttempts += 1
+            return _finishFailures.isEmpty ? nil : _finishFailures.removeFirst()
         }
+        if let failure { throw failure }
+        _ = try await answer()
     }
 
     func sudo(requestID: String) async throws -> SudoRequest {
@@ -191,8 +222,9 @@ private final class FakeTransport: SessionTransport {
     func close() {}
 }
 
-func pending(_ id: String, at seconds: TimeInterval) -> HelpRequest {
-    HelpRequest(id: id, status: .pending, reason: id, createdAt: Date(timeIntervalSince1970: seconds))
+func pending(_ id: String, at seconds: TimeInterval, screenLocked: Bool = false) -> HelpRequest {
+    HelpRequest(
+        id: id, status: .pending, reason: id, createdAt: Date(timeIntervalSince1970: seconds), screenLocked: screenLocked)
 }
 
 func closed(
