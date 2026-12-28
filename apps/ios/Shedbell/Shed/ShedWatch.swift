@@ -114,6 +114,31 @@ struct ShedWatch: Sendable {
         return nil
     }
 
+    /// Loads what a screen shows of a request. Right after a push the network is often still waking up:
+    /// while the shed is out of reach this waits, and loads again as soon as it answers. `onSilent` runs
+    /// as with `answer`; any other error is thrown at once.
+    @MainActor func load<Value: Sendable>(
+        _ requestID: String, from shed: any ShedService, onSilent: @escaping @MainActor (ShedError) -> Void,
+        _ load: () async throws -> Value
+    ) async throws -> Value {
+        let began = now()
+        var failures = 0
+        while true {
+            do {
+                return try await load()
+            } catch let error as ShedError where error == .unreachable || error == .hostNotFound {
+                failures += 1
+                if failures > 1 {
+                    // It answered and was gone again.
+                    if now() - began >= Self.patience { onSilent(error) }
+                    try await sleep(Self.interval)
+                }
+            }
+            let answer = await self.answer(about: requestID, from: shed) { if !Task.isCancelled { onSilent($0) } }
+            guard answer != nil else { throw CancellationError() }
+        }
+    }
+
     /// Another network, Tailscale switched on or off, or the human back in the app.
     @Sendable private static func networkChangesAndReturns() -> AsyncStream<Void> {
         AsyncStream { chance in
