@@ -15,6 +15,7 @@ use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::CFString;
 use core_graphics::display::CGDisplay;
 use screencapturekit::prelude::*;
+use screencapturekit::shareable_content::SCShareableContentOptions;
 
 /// A window chosen for a session, with what we need to find it again.
 #[derive(Clone, Debug)]
@@ -76,7 +77,7 @@ impl Source {
 
 /// The display that fully contains `region`, and the region relative to that display.
 fn region_on_display(region: Rect) -> Option<(SCDisplay, CGRect)> {
-    let content = shareable_content().ok()?;
+    let content = shown_content().ok()?;
     let display = content.displays().into_iter().find(|d| {
         let f = d.frame();
         region.x >= f.origin.x
@@ -106,7 +107,7 @@ pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
         Choice::Window(_) => false,
     };
     if screen {
-        let content = shareable_content()?;
+        let content = shown_content()?;
         let display = content.displays().into_iter().next().ok_or("no display")?;
         let f = display.frame();
         let target = Target {
@@ -124,10 +125,13 @@ pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
             .find(|w| w.window_id() == id)
             .ok_or("that window is gone")?,
         Choice::Hints { app, title, recent } => {
-            if let (Some(app), Some(title)) = (app, title) {
-                select_tab(app, title);
+            let mut windows = real_windows()?;
+            if let (Some(app), Some(title)) = (app, title)
+                && select_tab(app, title, &windows)
+            {
+                windows = real_windows()?;
             }
-            resolve(app, title, recent)?
+            resolve(windows, app, title, recent)?
         }
         Choice::Screen => unreachable!("handled above"),
     };
@@ -138,7 +142,7 @@ pub fn resolve_source(choice: Choice<'_>) -> Result<(Source, Target), String> {
 /// Capturable, user-facing windows: on screen, normal layer, at least 400 × 300 pt. Browsers also
 /// own small untitled windows (bubbles, popovers) that must never win. Titled first, then front to back.
 fn real_windows() -> Result<Vec<SCWindow>, String> {
-    let content = shareable_content()?;
+    let content = shown_content()?;
     let order = window_order();
     let mut windows: Vec<SCWindow> = content
         .windows()
@@ -155,16 +159,27 @@ fn real_windows() -> Result<Vec<SCWindow>, String> {
     Ok(windows)
 }
 
-/// All on-screen windows, for diagnosing which process shows a dialog (local debug API).
+/// All displays, and the windows on screen without those of the desktop itself. Several times as fast
+/// as `shareable_content`: most windows a Mac has are hidden, and all get described one by one.
+fn shown_content() -> Result<SCShareableContent, String> {
+    content(SCShareableContentOptions::default().with_exclude_desktop_windows(true).with_on_screen_windows_only(true))
+}
+
+/// Every window, also hidden, minimized or on another Space.
+fn shareable_content() -> Result<SCShareableContent, String> {
+    content(SCShareableContentOptions::default())
+}
+
 /// ScreenCaptureKit content, but only once Screen Recording is granted: without the grant every
 /// `SCShareableContent::get` puts the system permission prompt up again (the watcher polls).
-fn shareable_content() -> Result<SCShareableContent, String> {
+fn content(options: SCShareableContentOptions) -> Result<SCShareableContent, String> {
     if !crate::status::permissions().screen_recording {
         return Err("Shedbell on the Mac isn't allowed to record the screen yet. On the Mac: Shedbell menu → Finish Setup → Screen Recording.".into());
     }
-    SCShareableContent::get().map_err(|e| format!("screen capture unavailable: {e}"))
+    options.get().map_err(|e| format!("{}: {e}", crate::session::NO_CAPTURE))
 }
 
+/// All on-screen windows, for diagnosing which process shows a dialog (local debug API).
 pub fn list() -> Result<Vec<serde_json::Value>, String> {
     let content = shareable_content()?;
     Ok(content
@@ -204,8 +219,8 @@ pub fn list_real() -> Result<Vec<WindowInfo>, String> {
 /// after its tab) and sometimes not even the app (a login opens in the default browser), so:
 /// app + title match, then a window that appeared or changed around the request (`recent`,
 /// newest first, preferring the hinted app), then the app's frontmost window, then the frontmost.
-pub fn resolve(app: Option<&str>, title: Option<&str>, recent: &[u32]) -> Result<SCWindow, String> {
-    let mut candidates = real_windows()?;
+/// `candidates` as `real_windows` lists them.
+fn resolve(mut candidates: Vec<SCWindow>, app: Option<&str>, title: Option<&str>, recent: &[u32]) -> Result<SCWindow, String> {
     let owner = |w: &SCWindow| w.owning_application().map(|a| a.application_name()).unwrap_or_default();
     let app_matches = |w: &SCWindow| app.is_none_or(|a| owner(w).eq_ignore_ascii_case(a));
     let title_matches = |w: &SCWindow| {
@@ -380,21 +395,21 @@ pub fn raise(target: &Target) -> Result<(), String> {
 /// Browsers keep many pages as tabs of one window, and another agent may have brought its own tab to
 /// the front since the request was made. Selects the tab of `app` whose title contains `title` (a tab
 /// button press, like a click), so the window shows the page the request is about. Nothing happens
-/// when a window already shows a matching page or no tab matches.
-fn select_tab(app: &str, title: &str) {
-    let Ok(windows) = real_windows() else { return };
+/// when a window already shows a matching page or no tab matches. Returns whether it asked the app:
+/// that takes a while, so `windows` may be out of date by then.
+fn select_tab(app: &str, title: &str, windows: &[SCWindow]) -> bool {
     let wanted = title.to_lowercase();
     let mut pids: Vec<i32> = Vec::new();
-    for window in &windows {
+    for window in windows {
         let Some(owner) = window.owning_application().filter(|a| a.application_name().eq_ignore_ascii_case(app)) else { continue };
         if window.title().unwrap_or_default().to_lowercase().contains(&wanted) {
-            return;
+            return false;
         }
         if !pids.contains(&owner.process_id()) {
             pids.push(owner.process_id());
         }
     }
-    for pid in pids {
+    for &pid in &pids {
         // SAFETY: AX calls on an application element we own; returned CF objects are +1 and wrapped.
         unsafe {
             let app_element = AXUIElementCreateApplication(pid);
@@ -421,10 +436,11 @@ fn select_tab(app: &str, title: &str) {
                 println!("[window] selected tab \"{}\" for title {title:?}", tab_title.chars().take(60).collect::<String>());
                 // The window takes on the tab's title a moment later.
                 std::thread::sleep(std::time::Duration::from_millis(250));
-                return;
+                return true;
             }
         }
     }
+    !pids.is_empty()
 }
 
 /// Tab buttons (title lowercased, element) under `element`, skipping web content.
@@ -595,6 +611,20 @@ pub fn popups(target: &Target, overlays: &HashSet<u32>) -> Vec<Popup> {
     popups_in(&shown_windows(), target, overlays, i32::try_from(std::process::id()).unwrap_or(0))
 }
 
+/// Whether another app shows a dialog over `target`, such as a password prompt. The human sees it and
+/// types into it: raising `target` would take the keyboard away, and the rest of a password would go
+/// to the page.
+pub fn dialog_over(target: &Target, overlays: &HashSet<u32>) -> bool {
+    dialog_in(shown_windows(), target, overlays, i32::try_from(std::process::id()).unwrap_or(0))
+}
+
+fn dialog_in(mut windows: Vec<Shown>, target: &Target, overlays: &HashSet<u32>, own_pid: i32) -> bool {
+    /// `kCGCursorWindowLevel`: the mouse pointer is a window too, a new one with each shape.
+    const POINTER: i64 = i32::MAX as i64 - 17;
+    windows.retain(|w| w.id == target.window_id || (w.pid != target.pid && w.layer != POINTER));
+    !popups_in(&windows, target, overlays, own_pid).is_empty()
+}
+
 /// A popup over the target, for the session's capture region and log.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Popup {
@@ -643,23 +673,20 @@ pub fn region_around(frame: Rect, popups: &[Popup]) -> Rect {
     })
 }
 
-/// Chrome puts a tiny helper (observed at 66 × 20 pt) above the active page on layer zero.
-/// Only ignore such windows from the browser itself. Another app or a second browser window
-/// must invalidate the phone's approval.
-pub fn autofill_window_is_front(pid: i32, window_id: u32) -> bool {
-    autofill_front(&shown_windows(), pid, window_id)
+/// Whether the window `window_id` of the app `pid` is the frontmost normal window on screen.
+///
+/// While a window is captured, a tiny helper of its own app (observed at 66 × 20 pt) lies above it on
+/// layer zero. Only ignore such windows from the app itself. Another app or a second window of the
+/// same one is really in front, and must also invalidate the phone's approval of a login.
+pub fn is_front(pid: i32, window_id: u32) -> bool {
+    in_front(&shown_windows(), pid, window_id)
 }
 
-fn autofill_front(windows: &[Shown], pid: i32, window_id: u32) -> bool {
+fn in_front(windows: &[Shown], pid: i32, window_id: u32) -> bool {
     windows.iter()
         .filter(|w| w.layer == 0)
         .find(|w| !(w.pid == pid && w.frame.width < 80.0 && w.frame.height < 30.0))
         .is_some_and(|w| w.pid == pid && w.id == window_id)
-}
-
-/// Whether the window `window_id` is the frontmost normal window on screen.
-pub fn is_front(window_id: u32) -> bool {
-    window_order().first() == Some(&window_id)
 }
 
 /// Ids of normal-layer windows, front to back.
@@ -737,15 +764,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_tiny_browser_helper_can_cover_the_autofill_target() {
+    fn only_a_tiny_helper_of_the_same_app_can_cover_the_front_window() {
         let target = window(100, 7, 0, (0.0, 39.0, 2056.0, 1223.0));
         let helper = window(1, 7, 0, (10.0, 50.0, 66.0, 20.0));
         let foreign = window(2, 8, 0, (10.0, 50.0, 66.0, 20.0));
         let other_tab_window = window(3, 7, 0, (0.0, 39.0, 2056.0, 1223.0));
-        assert!(autofill_front(&[helper.clone(), target.clone()], 7, 100));
-        assert!(!autofill_front(std::slice::from_ref(&helper), 7, 100));
-        assert!(!autofill_front(&[foreign, target.clone()], 7, 100));
-        assert!(!autofill_front(&[helper, other_tab_window, target], 7, 100));
+        assert!(in_front(&[helper.clone(), target.clone()], 7, 100));
+        assert!(!in_front(std::slice::from_ref(&helper), 7, 100));
+        assert!(!in_front(&[foreign, target.clone()], 7, 100));
+        assert!(!in_front(&[helper, other_tab_window, target], 7, 100));
     }
 
     #[test]
@@ -754,6 +781,20 @@ mod tests {
         let autofill = window(2, 60, 3, (300.0, 400.0, 390.0, 207.0));
         let list = [auth_dialog, autofill, window(100, 7, 0, (100.0, 100.0, 1000.0, 800.0))];
         assert_eq!(found(&list, &[]), [1, 2]);
+    }
+
+    #[test]
+    fn a_dialog_of_another_app_keeps_the_keyboard() {
+        let dialog = |over: Shown, overlays: &[u32]| {
+            let target = window(100, 7, 0, (100.0, 100.0, 1000.0, 800.0));
+            dialog_in(vec![over, target], &TARGET, &overlays.iter().copied().collect(), 1)
+        };
+        let prompt = window(1, 50, 1500, (400.0, 300.0, 300.0, 200.0));
+        assert!(dialog(prompt.clone(), &[]));
+        assert!(!dialog(prompt, &[1]), "there all along, and not shown on the phone");
+        assert!(!dialog(window(2, 7, 101, (400.0, 300.0, 300.0, 200.0)), &[]), "its own menu");
+        assert!(!dialog(window(3, 60, 2_147_483_630, (400.0, 300.0, 28.0, 40.0)), &[]), "the mouse pointer");
+        assert!(!dialog(window(4, 60, 1500, (1200.0, 300.0, 300.0, 200.0)), &[]), "beside the window");
     }
 
     #[test]

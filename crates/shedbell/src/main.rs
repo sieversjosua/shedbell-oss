@@ -124,6 +124,13 @@ async fn main() {
         Some("list") => list_requests().await,
         Some("cancel") => cancel_requests(&args[1..]).await,
         Some("hook") => hook::run(&args[1..]).await,
+        #[cfg(target_os = "macos")]
+        Some("clipboard") => {
+            if let Err(e) = clipboard::helper(&args[1..]) {
+                eprintln!("clipboard: {e}");
+                std::process::exit(1);
+            }
+        }
         Some("lan") => lan_command(&args[1..]).await,
         Some("sudo") => sudo_command(&args[1..]).await,
         // A fresh process sees permission changes; a running one keeps what it had at launch.

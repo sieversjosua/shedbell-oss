@@ -8,6 +8,7 @@ license.workspace = true
 axum = "0.8.9"
 base64 = "0.22.1"
 ciborium = "0.2.2"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 getrandom = "0.3.4"
 http-body = "1.1.0"
 jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
@@ -30,8 +31,8 @@ apple-cf = "0.11"
 core-foundation = "0.10.1"
 core-graphics = { version = "0.25", features = ["highsierra"] }
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSRunningApplication", "libc"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSRunningApplication", "NSPasteboard", "NSPasteboardItem", "libc"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
 screencapturekit = { version = "11", features = ["macos_14_0"] }
 str0m = { version = "0.24.1", default-features = false, features = ["apple-crypto"] }
 videotoolbox = "0.21"

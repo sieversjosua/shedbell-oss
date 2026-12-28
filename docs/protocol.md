@@ -39,11 +39,13 @@ change it first, then the code.
 ## Tailnet API (`<shed tailnet IP>:8640`, HTTP; Tailscale encrypts the transport)
 
 Every request is checked with `tailscale whois <remote ip>`: the caller's `UserProfile.LoginName` must
-equal the shed owner's. Others get 403.
+equal the shed owner's. Others get 403. The shed remembers a login for 5 minutes. When `whois` fails or
+names nobody (Tailscale is restarting), the caller gets 403 too. A request a second later asks again;
+if lookups keep failing, the pause grows to three seconds.
 
 | method | path | body | response |
 |---|---|---|---|
-| GET | `/v1/requests` | – | `[Request]` of kind `agent`, newest first, `pending` ones only unless `?all=1` |
+| GET | `/v1/requests` | – | `[Request]` of kind `agent`, newest first: the `pending` ones, with `?all=1` also the 20 closed most recently (all the apps show) |
 | GET | `/v1/changes?after=` | – | `{version}`: long poll for inboxes. Answers once a request was created or closed since version `after`, else after 25 s; at once without `after`. Then fetch `/v1/requests`. |
 | POST | `/v1/remote` | `{app?, title?, device?}` | `Request` of kind `remote` (see "Remote sessions") |
 | GET | `/v1/requests/{id}` | – | `Request` |
@@ -138,6 +140,10 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
   cancelled its request) gets `ended` with reason `replaced`. It must not reconnect on its own, or two
   devices take the stream from each other forever; it says "Opened on another device" and offers a
   manual Reconnect.
+- Until the channels are open, both ends send STUN requests and DTLS packets (which carry SCTP) again after
+  30 and 120 ms, for at most 10 s. A lost one would otherwise be repeated only after 1 s (DTLS) or 3 s (SCTP),
+  with a picture on screen that takes no input. Video is not doubled. The other end drops what it already has,
+  so either side can do this alone. The shed takes the channels as open once it has heard something on one.
 - Video or a `tick` arrives every 30 ms, so a viewer takes silence as news: after 1.2 s it stops showing
   the picture as live, after 5 s it connects anew.
 - A `tick` from the shed is the RTP timestamp of the last frame it sent (4 bytes, big-endian), or a single 0
@@ -153,7 +159,12 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
 - Linux sheds float the target window in that shape for the session (640 × 860 pt without `w`/`h`, `phone_shape=0` in `~/.shedbell/flags` turns it off) and put it back when the last session ends. Browsers are told they are fullscreen meanwhile, so they hide their tabs and toolbar (`hide_browser_bars=0` turns that off).
 - Linux sheds focus a page's login field by themselves when nothing has focus, up to six times per page: the username before a password field, else the password field, else a lone field labelled like a login.
 - Errors: 404 unknown request, 409 request not pending, 422 target window not found / capture failed
-  (body: plain-text reason).
+  (body: plain-text reason). The shed logs the kind of reason, never the text.
+- While the shed's screen is locked, `/session` answers 422, and a pending request carries `screen_locked: true` in
+  `GET /v1/requests/{id}` and `/wait` (left out otherwise, and by older sheds). It is the state at that moment and
+  never journaled. Not in lists or pushes, and never for 1Password and sudo approvals, which need no window. The
+  iPhone app then keeps its card up, asks for the request every 2 s while it is in the foreground, and opens the
+  session once the field is gone.
 
 ### Input messages (data channel `input`, JSON text)
 
@@ -380,11 +391,14 @@ input coordinates map to the region shown.
   (the clipboard watcher then offers the text to the phone), `a` + `cmd` selects all.
 - `text` (and `fill`) is typed one key event per character. `paste` puts `s` on the shed's clipboard and presses
   ⌘V (the shed's previous clipboard is restored shortly after); use it for pasted content, which
-  fields like split one-time-code inputs only accept as a paste. On Linux the shortcut is Ctrl+V, in
-  terminals Ctrl+Shift+V (and `c` + `cmd` Ctrl+Shift+C, since Ctrl+C would interrupt the program there);
-  the pasted text is marked secret for clipboard managers. If the app that owns the previous clipboard doesn't
-  hand it over within 2 s, `s` is typed and the clipboard stays as it is. Over 200 characters or with line
-  breaks it is pasted after 10 s instead, and the clipboard is empty afterwards.
+  fields like split one-time-code inputs only accept as a paste. The pasted text is marked secret for
+  clipboard managers. On a Mac it isn't offered to the person's other devices, and everything that was on the
+  clipboard comes back, or only its text if that is more than 64 MB or its app takes longer than 300 ms to
+  hand it over (its text is waited for without a limit). On Linux the shortcut is Ctrl+V, in
+  terminals Ctrl+Shift+V (and `c` + `cmd` Ctrl+Shift+C, since Ctrl+C would interrupt the program there).
+  Also only on Linux: if the app that owns the previous clipboard doesn't hand it over within 2 s, `s` is
+  typed and the clipboard stays as it is. Over 200 characters or with line breaks it is pasted after 10 s
+  instead, and the clipboard is empty afterwards.
 - A click is `down` then `up` at the same position. `button` is optional (default `left`). The shed
   counts presses within 400 ms and 6 pt as double/triple clicks, so the app just sends two clicks.
 - The video does not include the mouse cursor; the app draws it locally at the position it last sent
@@ -446,6 +460,8 @@ Sheds must not hold the app's APNs key, so pushes go through a small stateless r
   (`request_id` must match `^r_[0-9a-z]{1,32}$`).
 - Rate limits: 20 pushes per phone (all handles of one APNs token) per 10 minutes, 120 pushes per client
   IP (IPv6: per /64) per 10 minutes, the same again for take-backs, 60 `/v1/handles` calls per client IP per 10 minutes.
+  The phone and IP limits are checked at once, so a push or take-back refused for its client IP still
+  counts against the phone.
 - "Token gone" (410) = APNs 410, or reason `BadDeviceToken`, `DeviceTokenNotForTopic`, `ExpiredToken`.
 - Shed config: `~/.shedbell/push.json` `{"relay": "https://push.shedbell.com"}` (default). A shed with
   `~/.shedbell/apns.json` keeps pushing directly (developer and self-hosting mode).
@@ -505,8 +521,10 @@ The shed records what it knows about each request reaching the human, so an agen
 silence:
 
 - `Request` gains `pushed_at` (ms, last successful push), `push_error` (text, last failed push, cleared on
-  success), `seen_at` (ms, last time a phone fetched it: `GET /v1/requests/{id}` or a list that included it
-  while pending), `session_at` (ms, last session start). All optional, `null` until they happen.
+  success), `seen_at` (ms, last time the human opened it while pending: `GET /v1/requests/{id}` or a session
+  start), `session_at` (ms, last session start). All optional, `null` until they happen. Lists don't count
+  as seen, because inboxes poll them with nobody looking. So an app fetches a request by id only once the
+  human opened it.
 - `/v1/status` gains `phone: {last_contact_at, via: "tailnet" | "lan" | null, last_trouble?}`: the last
   authenticated request from any phone (since the daemon started), `lan: {enabled, port, addresses,
   devices, last_contact_at, error?}` (`lan.last_contact_at`: newest `last_seen_at` of the enrolled devices,
@@ -529,7 +547,9 @@ working on it right now"; seen or session started → "the human looked at it N 
 phone registered → "the human was not notified (reason), tell them in your chat"; pushed ≥ 90 s ago and
 never seen → "the notification went out N min ago but the iPhone hasn't opened the request; if it matters
 now, also tell the human in your chat"; otherwise nothing. `request_human` looks after 5 s: if nobody was
-notified, the whole wait is capped at 60 s so the agent hears it soon.
+notified, the whole wait is capped at 60 s so the agent hears it soon. If the screen is locked and no session is
+live on the request, a further sentence says that nobody can open the window from the phone until it's unlocked,
+and that the request stays open. It rings and waits as always.
 
 The 0.2.1 Tailscale warning (and its 60 s wait cap) stays for when the phone has no way in: Tailscale down
 on the shed and the LAN path off, failing, or never used. It is left out when a phone reached the shed
@@ -566,7 +586,7 @@ shedbell://pair?v=1&host=<MagicDNS name>&ip=<tailnet IPv4>&name=<shed display na
 |---|---|---|
 | GET | `/v1/status` | `{version, tailscale: {ok, ip, host, owner, error?}, permissions: {screen_recording, accessibility}, push: {mode: "relay"\|"direct"\|"off", devices}, pending, session_active, session_request, stay_awake: {while_agents, agents_working}, phone, lan}` (`phone`, `lan`, `session_request`: see Phone contact and delivery) |
 | GET | `/v1/pairing` | `{url}`: the pairing URL above |
-| GET | `/v1/requests` | `[Request]`, pending only (`?all=1` for history); same shape as on the tailnet |
+| GET | `/v1/requests` | `[Request]`, pending only (`?all=1` for every closed one the daemon has in memory too); same shape as on the tailnet |
 | GET | `/v1/doctor` | Linux only: `[{name, ok, fix}]`, what `shedbell doctor` prints |
 
 - `/v1/status` always answers, also while Tailscale is down (`tailscale.ok: false` + `error`); `/v1/pairing`
