@@ -245,6 +245,8 @@ async fn create(State(app): Shared, Json(input): Json<CreateRequest>) -> Json<Re
     let silent = input.silent;
     let request = app.store.create(input, Kind::Agent);
     app.awake.set(true);
+    #[cfg(target_os = "macos")]
+    crate::capture::prepare_encoder();
     println!("[api] new request {}: {}{}", request.id, request.reason, if silent { " (silent)" } else { "" });
     if !silent {
         tokio::spawn(ring(app.clone(), request.clone()));

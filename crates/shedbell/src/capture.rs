@@ -353,6 +353,18 @@ fn build_session(shape: Shape, bitrate: i32, software: bool) -> Result<Compressi
         .build()
 }
 
+/// Builds and drops one encoder on a thread of its own, the first time it is called. A process's first
+/// encoder takes about 0.2 s and later ones a few milliseconds, so the first phone need not wait for it.
+/// Nothing depends on it: if it fails, the session builds its encoder as always.
+pub fn prepare_encoder() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("shedbell-prepare".into())
+            .spawn(|| drop(build_session(Shape { width: 1280, height: 720, fps: 60 }, 1_000_000, false)));
+    });
+}
+
 /// A captured frame waiting for the encoder.
 struct Pending {
     surface: IOSurface,
