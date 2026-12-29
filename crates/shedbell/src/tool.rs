@@ -1,4 +1,5 @@
-//! Runs a small command-line tool that may never answer, and reads what it prints.
+//! Runs a small command-line tool that may never answer, and reads what it prints. And ends those that
+//! would run on without Shedbell.
 
 use std::io::{Error, ErrorKind, Read, Result};
 use std::os::fd::AsRawFd;
@@ -18,6 +19,25 @@ pub fn output(command: &mut Command, limit: Option<u64>, within: Duration) -> Re
     unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
     let _ = child.wait();
     bytes
+}
+
+/// Lets the system end the program together with Shedbell, also when Shedbell is killed. It goes by the
+/// thread that starts the program, so that has to be one that stays.
+#[cfg(target_os = "linux")]
+pub fn ends_with_us(command: &mut Command) -> &mut Command {
+    let us = std::process::id();
+    let arm = move || {
+        // SAFETY: plain syscalls.
+        let (armed, parent) = unsafe { (libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong), libc::getppid()) };
+        match armed {
+            // Shedbell was killed just before: nobody would end it any more.
+            0 if parent as u32 != us => Err(ErrorKind::BrokenPipe.into()),
+            0 => Ok(()),
+            _ => Err(Error::last_os_error()),
+        }
+    };
+    // SAFETY: `arm` runs in the new process before the program does, and only makes the syscalls above.
+    unsafe { command.pre_exec(arm) }
 }
 
 fn read(mut from: ChildStdout, limit: Option<u64>, deadline: Instant) -> Result<Vec<u8>> {
@@ -45,6 +65,39 @@ fn read(mut from: ChildStdout, limit: Option<u64>, deadline: Instant) -> Result<
         }
     }
     Ok(bytes)
+}
+
+/// Kills a Shedbell that holds a program, and says whether the program is still there afterwards.
+/// `holder` is an ignored test: given the word "hold", it starts the program, prints "holds" and its
+/// process id, and waits.
+#[cfg(test)]
+pub fn outlives_shedbell(holder: &str) -> bool {
+    use std::io::{BufRead, BufReader};
+    let mut shedbell = Command::new(std::env::current_exe().unwrap())
+        .args([holder, "--exact", "--ignored", "--nocapture", "--", "hold"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(shedbell.stdout.take().unwrap()).lines().map_while(Result::ok);
+    let held = lines.find_map(|line| line.strip_prefix("holds ")?.parse::<libc::pid_t>().ok());
+    // SAFETY: plain syscall; signal 0 only asks whether the process exists.
+    let runs = |pid| unsafe { libc::kill(pid, 0) } == 0;
+    let ran = held.is_some_and(runs);
+    // SIGKILL: Shedbell gets no chance to clean up.
+    shedbell.kill().unwrap();
+    shedbell.wait().unwrap();
+    let held = held.expect("the holder started it");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runs(held) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let left = runs(held);
+    if left {
+        // SAFETY: plain syscall, on the process the holder started.
+        unsafe { libc::kill(held, libc::SIGKILL) };
+    }
+    assert!(ran, "it never ran");
+    left
 }
 
 #[cfg(test)]
