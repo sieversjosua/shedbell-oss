@@ -225,14 +225,61 @@ impl Capture {
 
     /// Points the running stream at another filter and crop of the same output size: no gap in the
     /// video, no new encoder, no keyframe. Blocks; call off the media loop.
+    ///
+    /// The crop and the filter change one after the other, and the picture in between is wrong: the
+    /// page shifted, or on the way back the whole screen. So the encoder waits (see `Hold`).
     pub fn retarget(&self) -> impl FnOnce(&SCContentFilter, Option<CGRect>) -> Result<(), String> + Send + 'static {
-        let (stream, config) = (self.stream.clone(), self.config);
+        let (stream, config, pipeline) = (self.stream.clone(), self.config, self.pipeline.clone());
         move |filter, crop| {
             let configuration = stream_configuration(&CaptureConfig { crop, ..config });
-            stream.update_configuration(&configuration).map_err(|e| e.to_string())?;
-            stream.update_content_filter(filter).map_err(|e| e.to_string())
+            pipeline
+                .switch(|| stream.update_configuration(&configuration).and_then(|()| stream.update_content_filter(filter)))
+                .map_err(|e| e.to_string())
         }
     }
+}
+
+/// Keeps pictures from the encoder while the stream is pointed elsewhere. They still go into the
+/// slot, so the newest one is never lost: on a still page none may follow it.
+#[derive(Clone, Copy, Default)]
+enum Hold {
+    #[default]
+    Off,
+    /// The stream is changing: what arrives may be wrong.
+    Switching,
+    /// It has changed: the next picture shown from then on is right. If none comes within
+    /// `NEXT_PICTURE`, the last one was.
+    Since(Instant),
+}
+
+impl Hold {
+    /// The next picture came at most 19 ms after the change.
+    const NEXT_PICTURE: Duration = Duration::from_millis(30);
+
+    /// `shown`: when the picture was on the screen. One from before the change can arrive after it.
+    fn picture_arrived(&mut self, shown: Instant) {
+        if matches!(self, Self::Since(change) if shown >= *change) {
+            *self = Self::Off;
+        }
+    }
+
+    /// How long the encoder still has to leave the slot alone, unless something changes before.
+    fn left(self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::Off => None,
+            Self::Switching => Some(REFRESH_POLL),
+            Self::Since(change) => {
+                Some((change + Self::NEXT_PICTURE).saturating_duration_since(now)).filter(|left| !left.is_zero())
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    /// Newest captured frame not yet encoded.
+    next: Option<Pending>,
+    hold: Hold,
 }
 
 /// Encoder state plus the one-slot mailbox between the capture callback and the encoder thread.
@@ -240,8 +287,7 @@ struct Pipeline {
     state: Mutex<EncoderState>,
     stats: Arc<Stats>,
     frames: UnboundedSender<Frame>,
-    /// Newest captured frame not yet encoded.
-    slot: Mutex<Option<Pending>>,
+    slot: Mutex<Slot>,
     ready: std::sync::Condvar,
     stop: AtomicBool,
     /// When the running encode call started (ms since `epoch`, plus one); 0 while idle.
@@ -297,13 +343,7 @@ pub fn start(
             // Hand the frame to the encoder thread and return at once: a busy encoder must never
             // stall capture. One slot, newest wins: drop before encoding rather than queue
             // (stale frames only add latency; Sill measured the same rule).
-            let pending = Pending { surface, pts: sample.presentation_timestamp(), captured, capture_us };
-            let mut slot = handler.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.replace(pending).is_some() {
-                handler.stats.mailbox_drops.fetch_add(1, Ordering::Relaxed);
-            }
-            drop(slot);
-            handler.ready.notify_one();
+            handler.deliver(Pending { surface, pts: sample.presentation_timestamp(), captured, capture_us });
         },
         SCStreamOutputType::Screen,
     )?;
@@ -365,12 +405,25 @@ pub fn prepare_encoder() {
     });
 }
 
+/// Presentation times must keep increasing: advances `pts` by the wall time since `at`.
+fn moved_to_now(pts: CMTime, at: Instant) -> (CMTime, Instant) {
+    let now = Instant::now();
+    (pts.add(CMTime::from_seconds(now.duration_since(at).as_secs_f64(), 1_000_000_000)), now)
+}
+
 /// A captured frame waiting for the encoder.
 struct Pending {
     surface: IOSurface,
     pts: CMTime,
     captured: Instant,
     capture_us: u64,
+}
+
+impl Pending {
+    /// When this was on the screen. `capture_us` is the time since then.
+    fn shown(&self) -> Instant {
+        self.captured.checked_sub(Duration::from_micros(self.capture_us)).unwrap_or(self.captured)
+    }
 }
 
 impl Pipeline {
@@ -409,12 +462,35 @@ impl Pipeline {
             }),
             stats,
             frames,
-            slot: Mutex::new(None),
+            slot: Mutex::default(),
             ready: std::sync::Condvar::new(),
             stop: AtomicBool::new(false),
             busy_since: AtomicU64::new(0),
             epoch: Instant::now(),
         })
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn deliver(&self, picture: Pending) {
+        let mut slot = self.slot();
+        slot.hold.picture_arrived(picture.shown());
+        if slot.next.replace(picture).is_some() {
+            self.stats.mailbox_drops.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(slot);
+        self.ready.notify_one();
+    }
+
+    /// Runs `change`, which points the stream elsewhere, and keeps wrong pictures from the encoder.
+    fn switch<E>(&self, change: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        self.slot().hold = Hold::Switching;
+        let done = change();
+        self.slot().hold = if done.is_ok() { Hold::Since(Instant::now()) } else { Hold::Off };
+        self.ready.notify_one();
+        done
     }
 
     fn encoder_hung(&self) -> Option<Duration> {
@@ -437,22 +513,28 @@ impl Pipeline {
         let started = Instant::now();
         while !self.stop.load(Ordering::Relaxed) {
             let next = {
-                let mut slot = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if slot.is_none() {
+                let mut slot = self.slot();
+                let held = slot.hold.left(Instant::now());
+                if slot.next.is_none() || held.is_some() {
                     slot = self
                         .ready
-                        .wait_timeout(slot, REFRESH_POLL)
+                        .wait_timeout(slot, held.unwrap_or(REFRESH_POLL))
                         .map(|(guard, _)| guard)
                         .unwrap_or_else(|poisoned| poisoned.into_inner().0);
                 }
-                slot.take()
+                if slot.hold.left(Instant::now()).is_some() { None } else { slot.next.take() }
             };
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match next {
                 Some(Pending { surface, pts, captured, capture_us }) => {
                     // A held frame starts the video timeline now. Handshake time must not
                     // count toward the encoder watchdog or keyframe spacing.
-                    let captured = captured.max(started);
+                    let mut captured = captured.max(started);
+                    let mut pts = pts;
+                    // A keyframe answered during a hold is later than the picture that was held.
+                    if state.last_encoded.is_some_and(|t| t > captured) {
+                        (pts, captured) = moved_to_now(pts, captured);
+                    }
                     state.follow_target(self.stats.target_bitrate.load(Ordering::Relaxed));
                     let same = state.sent.shows(&surface);
                     let repeat = state.last_encoded.is_none_or(|t| captured.duration_since(t) >= REPEAT_EVERY);
@@ -476,9 +558,7 @@ impl Pipeline {
                         continue;
                     }
                     let Some((surface, pts, at)) = state.last_surface.take() else { continue };
-                    // Presentation times must keep increasing; advance by the wall time since capture.
-                    let now = Instant::now();
-                    let pts = pts.add(CMTime::from_seconds(now.duration_since(at).as_secs_f64(), 1_000_000_000));
+                    let (pts, now) = moved_to_now(pts, at);
                     let same = state.sent.shows(&surface);
                     let size = self.encode(&mut state, &surface, pts, now, 0);
                     state.sent.encoded(&surface, same, size);
@@ -761,8 +841,7 @@ mod tests {
                 let pending =
                     Pending { surface, pts: CMTime::new(self.next_pts, 60), captured: Instant::now(), capture_us: 0 };
                 self.next_pts += 1;
-                *self.pipeline.slot.lock().unwrap() = Some(pending);
-                self.pipeline.ready.notify_one();
+                self.pipeline.deliver(pending);
                 std::thread::sleep(Duration::from_millis(16));
                 while let Ok(frame) = self.frames.try_recv() {
                     frames += 1;
@@ -786,10 +865,7 @@ mod tests {
     async fn static_window_saves_its_only_frame_for_the_connected_viewer() {
         let (mut h, begin) = Harness::waiting();
         let surface = IOSurface::create(SHAPE.width as usize, SHAPE.height as usize, BGRA, 4).unwrap();
-        *h.pipeline.slot.lock().unwrap() = Some(Pending {
-            surface, pts: CMTime::new(0, 60), captured: Instant::now(), capture_us: 0,
-        });
-        h.pipeline.ready.notify_one();
+        h.pipeline.deliver(Pending { surface, pts: CMTime::new(0, 60), captured: Instant::now(), capture_us: 0 });
         let early = tokio::time::timeout(Duration::from_millis(80), h.frames.recv()).await;
         assert!(early.is_err(), "frame sent before the connection was ready");
 
@@ -813,6 +889,49 @@ mod tests {
         encoder.join().unwrap();
     }
 
+    #[test]
+    fn a_hold_ends_with_the_next_picture_or_after_a_moment() {
+        let change = Instant::now() + Duration::from_secs(1);
+        let (earlier, end) = (change - Duration::from_millis(1), change + Hold::NEXT_PICTURE);
+        let mut hold = Hold::Switching;
+        hold.picture_arrived(change);
+        assert!(hold.left(change).is_some(), "a picture during the switch may be wrong");
+        hold = Hold::Since(change);
+        hold.picture_arrived(earlier);
+        assert_eq!(hold.left(change), Some(Hold::NEXT_PICTURE), "a late picture from before the change may be wrong");
+        assert!(hold.left(end).is_none(), "nothing followed: the last picture was right");
+        hold.picture_arrived(change);
+        assert!(hold.left(change).is_none(), "the next picture is right");
+    }
+
+    #[test]
+    fn the_last_picture_during_a_switch_is_not_lost() {
+        let mut h = Harness::start();
+        h.run_for(Duration::from_millis(400));
+        for change in [Ok(()), Err(())] {
+            let surface = IOSurface::create(SHAPE.width as usize, SHAPE.height as usize, BGRA, 4).unwrap();
+            let captured = Instant::now();
+            // Taken before the keyframe that is answered below.
+            let pts = CMTime::new(h.next_pts, 60);
+            h.next_pts += 120;
+            while h.frames.try_recv().is_ok() {}
+            let done = h.pipeline.switch(|| {
+                h.pipeline.deliver(Pending { surface, pts, captured, capture_us: 0 });
+                h.stats.force_keyframe.store(true, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(400));
+                let sent: Vec<_> = std::iter::from_fn(|| h.frames.try_recv().ok()).collect();
+                assert!(sent.iter().any(|f| f.keyframe), "no keyframe while the picture was held");
+                assert_eq!(h.pipeline.slot().next.as_ref().map(|p| p.captured), Some(captured), "not held");
+                change
+            });
+            assert_eq!(done, change);
+            let after = next_frame(&mut h);
+            assert!(after.captured > captured, "a time before the keyframe");
+            assert!(h.pipeline.slot().next.is_none());
+        }
+        h.stop();
+    }
+
     /// The next frame, however long the encoder takes: a virtual Mac's needs a while for its first.
     fn next_frame(h: &mut Harness) -> Frame {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -834,10 +953,8 @@ mod tests {
     fn show(h: &mut Harness) -> Instant {
         let surface = IOSurface::create(SHAPE.width as usize, SHAPE.height as usize, BGRA, 4).unwrap();
         let captured = Instant::now();
-        *h.pipeline.slot.lock().unwrap() =
-            Some(Pending { surface, pts: CMTime::new(h.next_pts, 60), captured, capture_us: 0 });
+        h.pipeline.deliver(Pending { surface, pts: CMTime::new(h.next_pts, 60), captured, capture_us: 0 });
         h.next_pts += 1;
-        h.pipeline.ready.notify_one();
         captured
     }
 
@@ -971,14 +1088,13 @@ mod tests {
             // Two take turns, so that no picture is recognised by its surface.
             let surfaces = [picture(), picture()];
             for i in 0..times {
-                *self.pipeline.slot.lock().unwrap() = Some(Pending {
+                self.pipeline.deliver(Pending {
                     surface: surfaces[i % 2].clone(),
                     pts: CMTime::new(self.next_pts, 60),
                     captured: Instant::now(),
                     capture_us: 0,
                 });
                 self.next_pts += 1;
-                self.pipeline.ready.notify_one();
                 std::thread::sleep(Duration::from_millis(16));
             }
             std::thread::sleep(Duration::from_millis(30));
@@ -1158,14 +1274,13 @@ mod tests {
         fn redraw(&mut self, phone: &mut Phone, picture: &[IOSurface; 2], time: Duration) {
             let until = Instant::now() + time;
             while Instant::now() < until {
-                *self.pipeline.slot.lock().unwrap() = Some(Pending {
+                self.pipeline.deliver(Pending {
                     surface: picture[self.next_pts as usize % 2].clone(),
                     pts: CMTime::new(self.next_pts, 60),
                     captured: Instant::now(),
                     capture_us: 0,
                 });
                 self.next_pts += 1;
-                self.pipeline.ready.notify_one();
                 phone.run(self, Duration::from_millis(16));
             }
         }
