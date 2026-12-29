@@ -164,6 +164,16 @@ impl Sessions {
         let turn = self.asked.fetch_add(1, Relaxed);
         let (app, title) = (request.app.clone(), request.title.clone());
         let recent = self.watcher.changed_since(request.created_at.saturating_sub(RECENT_BEFORE_REQUEST_MS));
+        // str0m tests its cryptography for each connection, which takes about 30 ms on a Mac. That needs
+        // nothing from the window, so it happens during the search.
+        let building = tokio::task::spawn_blocking(|| {
+            RtcConfig::new()
+                .clear_codecs()
+                .enable_h264(true)
+                .enable_bwe(Some(Bitrate::bps(INITIAL_ESTIMATE)))
+                .set_stats_interval(Some(Duration::from_secs(1)))
+                .build(Instant::now())
+        });
         let lease = window::SessionLease::new();
         // A task of its own holds the lease until the pick is done: if the phone gives up
         // meanwhile, the blocking work still finishes and may shape a window, which the lease
@@ -176,12 +186,7 @@ impl Sessions {
         });
         let (lease, (source, target)) = picking.await.map_err(|e| e.to_string())?.map_err(StartError::no_window)?;
 
-        let mut rtc = RtcConfig::new()
-            .clear_codecs()
-            .enable_h264(true)
-            .enable_bwe(Some(Bitrate::bps(INITIAL_ESTIMATE)))
-            .set_stats_interval(Some(Duration::from_secs(1)))
-            .build(Instant::now());
+        let mut rtc = building.await.map_err(|e| e.to_string())?;
         let socket = bind_udp(host, ports).await?;
         // Wi-Fi sends interactive video ahead of downloads, with shorter waits between bursts.
         if let Err(e) = socket2::SockRef::from(&socket).set_tos_v4(INTERACTIVE_VIDEO) {
