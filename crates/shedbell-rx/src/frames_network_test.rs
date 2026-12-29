@@ -67,12 +67,18 @@ struct Net {
     by_time: HashMap<u32, usize>,
     last_keyframe: Option<u64>,
     keyframe: bool,
+    /// How large every changed picture is; random without it.
+    size: Option<u64>,
+    /// This packet gets lost the first time.
+    lost: Option<u64>,
     // The phone.
     first_got: Option<u64>,
     newest: u64,
     got: HashSet<u64>,
     missing: BTreeMap<u64, u8>,
     asked: Option<u64>,
+    /// How often it asked for a keyframe.
+    asks: usize,
     zero: Option<i64>,
     /// When each frame showed, and which.
     shown: Vec<(u64, usize)>,
@@ -87,9 +93,22 @@ impl Net {
             twice: dice.pick(&[0, 3]), dark: false, clean: false, packets: vec![],
             // Often about to start over.
             first_seq: dice.pick(&[0, 65_000, 65_530, 32_700]), first_time: dice.pick(&[0, u32::MAX - 90_000, u32::MAX - 5]),
-            sent: vec![], by_time: HashMap::new(), last_keyframe: None, keyframe: true, first_got: None, newest: 0,
-            got: HashSet::new(), missing: BTreeMap::new(), asked: None, zero: None, shown: vec![], dice,
+            sent: vec![], by_time: HashMap::new(), last_keyframe: None, keyframe: true, size: None, lost: None, first_got: None, newest: 0,
+            got: HashSet::new(), missing: BTreeMap::new(), asked: None, asks: 0, zero: None, shown: vec![], dice,
         }
+    }
+
+    /// A fine network with a page that moves already.
+    fn moving(trip: u64, size: u64) -> Self {
+        let mut net = Self { trip, loss: 0, late: 0, twice: 0, size: Some(size), ..Self::new(1) };
+        net.stream(300, 17);
+        assert_eq!(net.asks, 0);
+        net
+    }
+
+    /// How long after `since` a picture showed that was sent then or later.
+    fn back(&self, since: u64) -> Option<u64> {
+        self.shown.iter().find(|(_, at)| self.sent[*at].ms + 17 >= since).map(|(ms, _)| ms.saturating_sub(since))
     }
 
     fn at(&self, ms: u64) -> Instant {
@@ -107,7 +126,7 @@ impl Net {
 
     fn send(&mut self, seq: u64) {
         for _ in 0..1 + u8::from(self.chance(self.twice)) {
-            if self.dark || self.chance(self.loss) {
+            if self.dark || self.lost.take_if(|lost| *lost == seq).is_some() || self.chance(self.loss) {
                 continue;
             }
             let late = if self.chance(self.late) { 1 + self.dice.roll(30) } else { 0 };
@@ -129,9 +148,9 @@ impl Net {
             encoded.extend(unit(&mut self.dice, 0x68, 4));
         }
         // Up to four slices; from one packet to about 300.
-        for _ in 0..self.dice.pick(&[1, 1, 1, 4]) {
+        for _ in 0..if self.size.is_some() { 1 } else { self.dice.pick(&[1, 1, 1, 4]) } {
             let most = if keyframe { self.dice.pick(&[500, 60_000, 340_000]) } else { self.dice.pick(&[300, 5000, 5000, 40_000]) };
-            let size = 1 + self.dice.roll(most);
+            let size = self.size.filter(|_| !keyframe).unwrap_or(1 + self.dice.roll(most));
             encoded.extend(unit(&mut self.dice, if keyframe { 0x65 } else { 0x41 }, size));
         }
         let mut payloads = H264Packetizer::default().packetize(1150, &encoded).unwrap();
@@ -216,6 +235,7 @@ impl Net {
         self.missing.retain(|seq, asked| *seq >= from && *asked < 5);
         let wanted: Vec<u64> = self.missing.keys().copied().collect();
         self.missing.values_mut().for_each(|asked| *asked += 1);
+        wanted.iter().for_each(|seq| self.frames.asked(self.first_seq.wrapping_add(*seq as u16)));
         if !wanted.is_empty() && !self.dark && !self.chance(self.loss) {
             self.later(self.trip / 2, Event::RepairWanted(wanted));
         }
@@ -224,6 +244,7 @@ impl Net {
     fn ask(&mut self) {
         if self.asked.is_none_or(|at| self.now - at >= 500) {
             self.asked = Some(self.now);
+            self.asks += 1;
             if !self.dark && !self.chance(self.loss) {
                 self.later(self.trip / 2, Event::KeyframeWanted);
             }
@@ -277,6 +298,50 @@ fn whatever_the_network_does_the_picture_is_right_and_comes_back() {
         skipped += net.sent.len() - net.shown.len();
     }
     println!("{SEEDS} networks: {shown} frames right, {skipped} never shown, slowest return {slowest} ms");
+}
+
+/// However many packets a dropout takes: either all get repaired, or a keyframe is asked for at once.
+#[test]
+fn no_length_of_a_dropout_freezes_the_picture_for_long() {
+    let mut slow = vec![];
+    for size in [4000, 20_000, 40_000] {
+        for trip in [30, 300] {
+            for dark in (20..=500).step_by(10) {
+                let mut net = Net::moving(trip, size);
+                net.dark = true;
+                net.stream(net.now + dark, 17);
+                net.dark = false;
+                let (since, before) = (net.now, net.asks);
+                net.stream(since + 2 * trip + 200, 17);
+                let back = net.back(since).unwrap_or(u64::MAX);
+                // The way here, the wait for the next request of either kind, and the way there and back.
+                if back > trip / 2 + 17 + 33 + trip + 60 {
+                    slow.push(format!("{size} bytes, {trip} ms round trip, {dark} ms dropout: {back} ms"));
+                }
+                assert!(net.asks <= before + 1, "one keyframe is enough");
+            }
+        }
+    }
+    assert!(slow.is_empty(), "{} are slow:\n{}", slow.len(), slow.join("\n"));
+}
+
+/// The repair comes long after 100 newer packets, but it comes.
+#[test]
+fn a_lost_packet_that_was_asked_for_needs_no_keyframe() {
+    for size in [4000, 20_000, 40_000] {
+        for trip in [100, 300] {
+            for skip in (0..60).step_by(3) {
+                let mut net = Net::moving(trip, size);
+                let since = net.now;
+                net.lost = Some(net.packets.len() as u64 + skip);
+                net.stream(since + 2 * trip + 200, 17);
+                net.run_until(net.now + trip);
+                assert!(net.lost.is_none());
+                assert_eq!(net.asks, 0, "{size} bytes, {trip} ms round trip, packet {skip}");
+                assert_eq!(net.shown.len(), net.sent.len(), "every picture showed");
+            }
+        }
+    }
 }
 
 /// Packets come only from the shed, but a bug there must not take the app down.
