@@ -22,6 +22,7 @@ use str0m::channel::ChannelId;
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::rtp::RawPacket;
+use str0m::rtp::rtcp::Rtcp;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
 use echo::Echo;
@@ -367,6 +368,13 @@ fn run(
                         disconnected_at = None;
                     }
                     Event::RawPacket(raw) => {
+                        if let RawPacket::RtcpTx(Rtcp::Nack(nack)) = &*raw {
+                            for entry in nack.reports.iter() {
+                                // A packet, and which of the 16 after it.
+                                let after = (1..=16).filter(|n| entry.blp >> (n - 1) & 1 == 1);
+                                std::iter::once(0).chain(after).for_each(|n| frames.asked(entry.pid.wrapping_add(n)));
+                            }
+                        }
                         if let Some(packet) = video_packet(&mut rtc, mid, *raw) {
                             frames.push(packet);
                         }

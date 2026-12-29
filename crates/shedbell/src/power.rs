@@ -213,9 +213,6 @@ fn lock_screen_shown() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
 
     /// The process `a_killed_shedbell_holds_nothing` kills. Started by hand it does nothing.
     #[test]
@@ -228,34 +225,11 @@ mod tests {
         let started: Vec<_> = INHIBIT[1..].iter().copied().filter(|word| !word.starts_with("--")).collect();
         let child = while_we_run(&started).unwrap();
         println!("\nholds {}", child.id());
-        std::thread::sleep(Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
     #[test]
     fn a_killed_shedbell_holds_nothing() {
-        let mut shedbell = Command::new(std::env::current_exe().unwrap())
-            .args(["power::tests::holder", "--exact", "--ignored", "--nocapture", "--", "hold"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(shedbell.stdout.take().unwrap()).lines().map_while(Result::ok);
-        let held = lines.find_map(|line| line.strip_prefix("holds ")?.parse::<libc::pid_t>().ok());
-        // SAFETY: plain syscall; signal 0 only asks whether the process exists.
-        let runs = |pid| unsafe { libc::kill(pid, 0) } == 0;
-        let ran = held.is_some_and(runs);
-        // SIGKILL: Shedbell gets no chance to clean up.
-        shedbell.kill().unwrap();
-        shedbell.wait().unwrap();
-        let held = held.expect("the helper started it");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while runs(held) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let left = runs(held);
-        if left {
-            // SAFETY: plain syscall, on the process the helper started.
-            unsafe { libc::kill(held, libc::SIGKILL) };
-        }
-        assert!(ran && !left, "ran before: {ran}, still there: {left}");
+        assert!(!crate::tool::outlives_shedbell("power::tests::holder"));
     }
 }

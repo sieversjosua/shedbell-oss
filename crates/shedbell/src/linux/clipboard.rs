@@ -247,9 +247,11 @@ pub fn watch(alive: impl Fn() -> bool + Send + 'static, changed: impl Fn(Option<
     let spawned = std::thread::Builder::new().name("clipboard-watch".into()).spawn(move || {
         // It reports the current selection first.
         expect_own(&read());
-        let child = Command::new("wl-paste")
-            .args(["--watch", "sh", "-c", "timeout 2 cat >/dev/null; echo"])
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+        let mut command = Command::new("wl-paste");
+        command.args(["--watch", "sh", "-c", "timeout 2 cat >/dev/null; echo"])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // It only listens to the desktop, and would not notice that Shedbell is gone.
+        let child = tool::ends_with_us(&mut command).spawn();
         let mut child = match child {
             Ok(child) => child,
             Err(e) => return println!("[clipboard] could not start watcher: {e}"),

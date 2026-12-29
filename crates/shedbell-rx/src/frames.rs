@@ -3,12 +3,12 @@
 //! link, a long one leaves the picture frozen for that long after every outage. Here nothing that
 //! may still arrive is given up, and a complete keyframe shows at once, whatever is missing before it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use crate::h264::{self, Unpacked};
 
-/// str0m asks again only for what is missing among the last 100 packets.
+/// str0m asks again only for what is missing among the last 100 packets, and only every 33 ms.
 const REPAIRABLE: i64 = 100;
 /// Repairs take a round trip, another 33 ms for each request that gets lost on the way, and on a full
 /// link the wait in its queue. A keyframe asked for too early only makes that queue longer.
@@ -48,6 +48,11 @@ pub struct Frames {
     waiting: BTreeMap<i64, Packet>,
     /// Number and time of the newest packet so far, counted on where RTP's own start over.
     newest: Option<(i64, i64)>,
+    /// Missing packets that str0m hasn't asked for yet, but still can.
+    unasked: BTreeSet<i64>,
+    /// The newest packet that it can't ask for any more and never did. Others may still be on their way,
+    /// also long after they left its reach.
+    lost: Option<i64>,
     /// The packet the next frame starts with; None until a keyframe begins.
     next: Option<i64>,
     /// RTP time of the last frame shown, and when the last packet arrived.
@@ -71,7 +76,13 @@ impl Frames {
         if seq >= last_seq {
             let time = last_time + i64::from(packet.time.wrapping_sub(last_time as u32) as i32);
             self.newest = Some((seq, time));
+            let reach = seq - REPAIRABLE;
+            self.unasked.extend((last_seq + 1).max(reach)..seq);
+            let beyond = self.unasked.range(..reach).next_back().copied();
+            self.lost = self.lost.max(beyond).max((last_seq + 1 < reach).then_some(reach - 1));
+            self.unasked = self.unasked.split_off(&reach);
         }
+        self.unasked.remove(&seq);
         // A repeat brings nothing new and must not look like it: the shed also sends those to measure the link.
         if self.next.is_some_and(|next| seq < next) || self.waiting.contains_key(&seq) {
             return;
@@ -85,6 +96,13 @@ impl Frames {
         self.waiting.insert(seq, packet);
         if self.next.is_none() && begins {
             self.skip_to(seq);
+        }
+    }
+
+    /// str0m asked the shed to send this packet again.
+    pub fn asked(&mut self, seq: u16) {
+        if let Some((newest, _)) = self.newest {
+            self.unasked.remove(&(newest + i64::from(seq.wrapping_sub(newest as u16) as i16)));
         }
     }
 
@@ -112,10 +130,13 @@ impl Frames {
         };
         let older = |packet: &Packet, than| now.saturating_duration_since(packet.arrived) >= than;
         let hopeless = if let Some(next) = self.next {
+            // Many, although all were asked for: the link is full and drops the repairs too.
             let missing = last + 1 - next - self.waiting.len() as i64;
             // The packet after the gap: the gap shows since it is here.
             let after = self.waiting.iter().zip(next..).find(|((seq, _), expected)| *seq != expected);
-            missing > REPAIRABLE || after.is_some_and(|((_, packet), _)| older(packet, REPAIR_TIME))
+            missing > REPAIRABLE
+                || self.lost.is_some_and(|lost| lost >= next)
+                || after.is_some_and(|((_, packet), _)| older(packet, REPAIR_TIME))
         } else {
             // Without the start of a keyframe nothing can be shown, and str0m neither asks for it again
             // nor takes it late: for all it knows, the first packet it got was the first one sent.
