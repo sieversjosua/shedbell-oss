@@ -15,6 +15,7 @@ typedef struct SbClient SbClient;
 #define SB_STATE_MESSAGE 4       // JSON message from the shed on `input`; `detail` is the JSON, e.g. {"t":"clipboard","len":46}
 #define SB_STATE_QUIET 5         // nothing from the shed for a moment: the picture is old
 #define SB_STATE_HEARD 6         // the shed is back after SB_STATE_QUIET
+#define SB_STATE_ANSWERED 7      // what came of sb_client_express: {"status":…,"text":…}; 200 open, 0 no answer (text: for /session?instead=), else refused
 
 // rtp_ms: sender capture clock (ms, arbitrary origin). received_ms: local wall clock (ms since epoch)
 // when the frame's first packet arrived. `data` is one Annex B H.264 access unit, valid only during the call.
@@ -25,6 +26,10 @@ typedef void (*SbStateCallback)(void *ctx, int32_t state, const char *detail);
 // (free with sb_string_free); POST it to /v1/requests/{id}/session, then pass the answer to sb_client_start.
 SbClient *sb_client_new(const char *server_host, void *ctx, SbFrameCallback on_frame, SbStateCallback on_state, char **offer_out);
 bool sb_client_start(SbClient *client, const char *answer_json);
+// Instead of sb_client_new and sb_client_start: opens the session with one UDP packet to `port` (docs/protocol.md,
+// "Express opening"). request_json: {"req":"r_…","w":402,"h":700,"density":3,"app":"…"}. SB_STATE_ANSWERED follows;
+// unless its status is 200, the client is done and only needs sb_client_free. Null on failure.
+SbClient *sb_client_express(const char *server_host, uint16_t port, const char *request_json, void *ctx, SbFrameCallback on_frame, SbStateCallback on_state);
 // json: one input message from docs/protocol.md. Queued until the channel is open.
 bool sb_client_send_input(SbClient *client, const char *json);
 void sb_client_free(SbClient *client);

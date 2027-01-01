@@ -743,7 +743,7 @@ fn shape(c: &Client, monitors: Option<&[Monitor]>) -> Result<(), String> {
     dispatch(&format!("hl.dsp.window.move({{x={x},y={y},{window}}})"))?;
     let started = Instant::now();
     loop {
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(2));
         let now = clients()?.into_iter().find(|n| n.address == c.address).ok_or("window is gone")?;
         if fits(&now) {
             println!("[window] shaped to {width}x{height} for the viewer");

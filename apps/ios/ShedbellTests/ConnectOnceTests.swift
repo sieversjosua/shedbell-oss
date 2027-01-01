@@ -25,6 +25,20 @@ final class ConnectOnceTests: XCTestCase {
         }
     }
 
+    /// The picture ends the questions whether the shed is there; the title and what the agent asks for still come.
+    func testTheRequestLoadsEvenIfThePictureIsFaster() async throws {
+        let shed = FakeShed("a", requests: [request(short)], delay: .milliseconds(50))
+        let session = SessionController(route: SessionRoute(id: "r_1", shed: shed), shed: shed)
+        defer { session.stop() }
+        session.start(viewport: CGSize(width: 402, height: 705))
+        session.didShowFirstFrame()
+        XCTAssertEqual(session.phase, .live)
+        XCTAssertNil(session.request)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while session.request == nil, .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(session.request?.reason, short)
+    }
+
     func testTheCanvasDoesNotDependOnTheTitle() async throws {
         for screen in Screen.all {
             let stage = try Stage(screen)

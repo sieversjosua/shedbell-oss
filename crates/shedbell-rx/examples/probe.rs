@@ -3,6 +3,7 @@
 //! Env: PROBE_PORT (default 8640), PROBE_DELAY_MS (wait before input), PROBE_INPUT=0 (send no input, e.g. against your own
 //! Mac), PROBE_HOLD_MS (keep the session open, e.g. to watch for `clipboard` messages),
 //! PROBE_MESSAGES (input to send instead of the default, one JSON message per line),
+//! PROBE_EXPRESS=1 (the express opening instead of the HTTP one),
 //! PROBE_GAP_MS (pause after each message, default 200),
 //! PROBE_VIEW (`402x780`: the viewer's free area in points),
 //! PROBE_LATENCY (`<count>:<message>`: times message → visible change on a page that repaints fully
@@ -12,13 +13,13 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use shedbell_rx::{sb_client_free, sb_client_new, sb_client_send_input, sb_client_start, sb_string_free};
+use shedbell_rx::{sb_client_express, sb_client_free, sb_client_new, sb_client_send_input, sb_client_start, sb_string_free};
 
-static STATE: AtomicI32 = AtomicI32::new(0);
+static READY: AtomicBool = AtomicBool::new(false);
 static FRAMES: AtomicUsize = AtomicUsize::new(0);
 static DUMP: OnceLock<Option<std::fs::File>> = OnceLock::new();
 static STARTED: OnceLock<Instant> = OnceLock::new();
@@ -93,11 +94,14 @@ unsafe fn measure_latency(client: *mut shedbell_rx::SbClient, count: usize, mess
 extern "C" fn on_state(_: *mut c_void, state: i32, detail: *const c_char) {
     let detail = unsafe { CStr::from_ptr(detail) }.to_string_lossy();
     println!("state {state} {detail}");
-    STATE.store(state, Ordering::Relaxed);
+    if state == 2 {
+        READY.store(true, Ordering::Relaxed);
+        println!("ready after {} ms", STARTED.get().map_or(0, |t| t.elapsed().as_millis()));
+    }
 }
 
 fn post(host: &str, path: &str, body: &str) -> String {
-    let mut s = TcpStream::connect((host, std::env::var("PROBE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8640))).expect("connect");
+    let mut s = TcpStream::connect((host, port())).expect("connect");
     write!(s, "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
@@ -110,18 +114,10 @@ fn main() {
     let (host, id) = (&args[1], &args[2]);
     let c_host = CString::new(host.as_str()).unwrap();
     STARTED.get_or_init(Instant::now);
-    let mut offer: *mut c_char = std::ptr::null_mut();
-    let client = unsafe { sb_client_new(c_host.as_ptr(), std::ptr::null_mut(), on_frame, on_state, &mut offer) };
-    assert!(!client.is_null(), "client");
-    let offer_json = unsafe { CStr::from_ptr(offer) }.to_string_lossy().into_owned();
-    unsafe { sb_string_free(offer) };
-    let view = std::env::var("PROBE_VIEW").ok().and_then(|v| v.split_once('x').map(|(w, h)| format!("?w={w}&h={h}")));
-    let answer = post(host, &format!("/v1/requests/{id}/session{}", view.filter(|v| v.len() > 7).unwrap_or_default()), &offer_json);
-    println!("answer: {}", &answer[..answer.len().min(160)]);
-    let answer = CString::new(answer).unwrap();
-    assert!(unsafe { sb_client_start(client, answer.as_ptr()) }, "start");
+    let view = std::env::var("PROBE_VIEW").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))));
+    let client = if std::env::var_os("PROBE_EXPRESS").is_some() { open_express(&c_host, id, view) } else { open(&c_host, id, view) };
     for _ in 0..100 {
-        if STATE.load(Ordering::Relaxed) == 2 { break; }
+        if READY.load(Ordering::Relaxed) { break; }
         std::thread::sleep(Duration::from_millis(50));
     }
     println!("frames so far {}", FRAMES.load(Ordering::Relaxed));
@@ -155,4 +151,34 @@ fn main() {
     std::thread::sleep(Duration::from_millis(hold));
     println!("frames total {}", FRAMES.load(Ordering::Relaxed));
     unsafe { sb_client_free(client) };
+}
+
+fn port() -> u16 {
+    std::env::var("PROBE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8640)
+}
+
+fn open_express(host: &CStr, id: &str, view: Option<(u32, u32)>) -> *mut shedbell_rx::SbClient {
+    let mut request = serde_json::json!({ "req": id, "app": "probe" });
+    if let Some((w, h)) = view {
+        request["w"] = w.into();
+        request["h"] = h.into();
+    }
+    let request = CString::new(request.to_string()).unwrap();
+    let client = unsafe { sb_client_express(host.as_ptr(), port(), request.as_ptr(), std::ptr::null_mut(), on_frame, on_state) };
+    assert!(!client.is_null(), "client");
+    client
+}
+
+fn open(c_host: &CStr, id: &str, view: Option<(u32, u32)>) -> *mut shedbell_rx::SbClient {
+    let host = c_host.to_str().unwrap();
+    let mut offer: *mut c_char = std::ptr::null_mut();
+    let client = unsafe { sb_client_new(c_host.as_ptr(), std::ptr::null_mut(), on_frame, on_state, &mut offer) };
+    assert!(!client.is_null(), "client");
+    let offer_json = unsafe { CStr::from_ptr(offer) }.to_string_lossy().into_owned();
+    unsafe { sb_string_free(offer) };
+    let answer = post(host, &format!("/v1/requests/{id}/session{}", view.map(|(w, h)| format!("?w={w}&h={h}")).unwrap_or_default()), &offer_json);
+    println!("answer: {}", &answer[..answer.len().min(160)]);
+    let answer = CString::new(answer).unwrap();
+    assert!(unsafe { sb_client_start(client, answer.as_ptr()) }, "start");
+    client
 }

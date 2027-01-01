@@ -2,8 +2,8 @@
 //! when there is little to do, so the one frame that answers a click took 5 to 7 ms to encode
 //! instead of 2.5, and the browser drew it more slowly too.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::screencopy::Shared;
@@ -23,8 +23,64 @@ const ENCODE_FOR: Duration = Duration::from_secs(60);
 const DRAW_FOR: Duration = Duration::from_secs(2);
 const LOOK: Duration = Duration::from_millis(4);
 
-/// Until the capture stops.
+/// How long a session may take to get from its beginning to its capture with the GPU up for it.
+const EARLY_FOR: Duration = Duration::from_secs(1);
+
+/// What `early` got ready.
+struct Early {
+    node: String,
+    encoder: Option<Encoder>,
+    shared: Arc<Shared>,
+}
+
+static EARLY: Mutex<Option<Early>> = Mutex::new(None);
+/// The GPU of the last capture.
+static NODE: Mutex<Option<String>> = Mutex::new(None);
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A session begins: gets the GPU going and an encoder open while the window is still being arranged. At
+/// rest the first picture takes 8 ms to encode instead of 3.
+pub fn early() {
+    let Some(node) = lock(&NODE).clone() else { return };
+    std::thread::spawn(move || {
+        let Ok(encoder) = Encoder::open(&node) else { return };
+        let shared = Arc::new(Shared::new());
+        if encoder.is_amd() {
+            tick(&node, &Arc::default(), &shared);
+        }
+        let stop = shared.clone();
+        *lock(&EARLY) = Some(Early { node, encoder: Some(encoder), shared });
+        std::thread::sleep(EARLY_FOR);
+        let mut early = lock(&EARLY);
+        if early.as_ref().is_some_and(|e| Arc::ptr_eq(&e.shared, &stop)) {
+            *early = None;
+        }
+    });
+}
+
+impl Drop for Early {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Relaxed);
+    }
+}
+
+/// An encoder on this GPU: the one `early` opened, or a new one.
+pub fn encoder(node: &str) -> Result<Encoder, String> {
+    *lock(&NODE) = Some(node.to_owned());
+    let ready = lock(&EARLY).as_mut().filter(|early| early.node == node).and_then(|early| early.encoder.take());
+    ready.map_or_else(|| Encoder::open(node), Ok)
+}
+
+/// Until the capture stops. Takes over from `early`.
 pub fn keep(node: &str, stats: &Arc<Stats>, shared: &Arc<Shared>) {
+    tick(node, stats, shared);
+    *lock(&EARLY) = None;
+}
+
+fn tick(node: &str, stats: &Arc<Stats>, shared: &Arc<Shared>) {
     for _ in 0..ENCODERS {
         let (node, stats, shared) = (node.to_owned(), stats.clone(), shared.clone());
         std::thread::spawn(move || {

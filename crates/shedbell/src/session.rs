@@ -2,7 +2,7 @@
 //! and can switch it to another window (or the whole screen) without reconnecting.
 
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::change::{SdpAnswer, SdpOffer};
-use str0m::channel::{ChannelConfig, ChannelId, Reliability};
+use str0m::channel::{ChannelConfig, ChannelId, Reliability, SctpInitData};
 use str0m::format::Codec;
 use str0m::media::{MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::capture::{self, Capture, CaptureConfig, Frame};
 use crate::echo::Echo;
+use crate::express;
 use crate::input::Injector;
 use crate::protocol::{InputMessage, Request, TargetChoice};
 use crate::stats::Stats;
@@ -146,34 +147,82 @@ impl<T: Into<String>> From<T> for StartError {
     }
 }
 
+/// How the phone asks for a session.
+pub enum Opening {
+    /// Over HTTP. Video goes out from `host`, on a port from `ports` (the LAN's fixed range, so a firewall
+    /// can allow it) or any port.
+    Offer { offer: SdpOffer, host: IpAddr, ports: Option<RangeInclusive<u16>> },
+    /// With a single packet (see hello.rs).
+    Express(Express),
+}
+
+pub struct Express {
+    pub secret: express::Secret,
+    /// The phone knows its port.
+    pub socket: UdpSocket,
+    pub phone: SocketAddr,
+    pub init: SctpInitData,
+}
+
+/// The connection to the phone.
+struct Connection {
+    rtc: Rtc,
+    socket: UdpSocket,
+    /// Else they follow from what the phone offered.
+    video: Option<(Mid, Pt)>,
+    tick: Tick,
+    shortcut: Option<express::Shortcut>,
+    answer: Option<SdpAnswer>,
+}
+
+impl Connection {
+    /// Ready for `opening`, on another thread: str0m tests its cryptography for each connection, which takes
+    /// about 30 ms on a Mac.
+    async fn new(opening: Opening) -> Result<Self, String> {
+        let config = RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_bwe(Some(Bitrate::bps(INITIAL_ESTIMATE)))
+            .set_stats_interval(Some(Duration::from_secs(1)));
+        match opening {
+            Opening::Offer { offer, host, ports } => {
+                let mut rtc = blocking(move || config.build(Instant::now())).await?;
+                let socket = bind_udp(host, ports).await?;
+                let local = socket.local_addr().map_err(|e| e.to_string())?;
+                rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
+                let answer = Some(rtc.sdp_api().accept_offer(offer).map_err(|e| e.to_string())?);
+                Ok(Self { rtc, socket, video: None, tick: Tick::default(), shortcut: None, answer })
+            }
+            Opening::Express(Express { secret, socket, phone, init }) => {
+                let local = socket.local_addr().map_err(|e| e.to_string())?;
+                let open = move || express::open(config, express::Side::Shed, &secret, local, phone, init);
+                let express::Opened { rtc, video, tick, shortcut, .. } = blocking(open).await??;
+                let tick = Tick { channel: Some(tick), replaced: true };
+                Ok(Self { rtc, socket, video: Some(video), tick, shortcut: Some(shortcut), answer: None })
+            }
+        }
+    }
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())
+}
+
 impl Sessions {
     pub fn new(watcher: Arc<WindowWatcher>) -> Self {
         Self { current: Mutex::new(None), asked: AtomicU64::new(0), watcher }
     }
 
-    /// Starts streaming the request's window to the phone that sent `offer`, replacing any
-    /// running session. Video goes out from `host`, on a port from `ports` (the LAN's fixed range,
-    /// so a firewall can allow it) or any port.
-    pub async fn start(
-        &self,
-        request: &Request,
-        offer: SdpOffer,
-        host: IpAddr,
-        ports: Option<RangeInclusive<u16>>,
-    ) -> Result<SdpAnswer, StartError> {
+    /// Starts streaming the request's window to the phone behind `opening`, replacing any running
+    /// session. Returns the answer to an offer.
+    pub async fn start(&self, request: &Request, opening: Opening) -> Result<Option<SdpAnswer>, StartError> {
         let turn = self.asked.fetch_add(1, Relaxed);
         let (app, title) = (request.app.clone(), request.title.clone());
         let recent = self.watcher.changed_since(request.created_at.saturating_sub(RECENT_BEFORE_REQUEST_MS));
-        // str0m tests its cryptography for each connection, which takes about 30 ms on a Mac. That needs
-        // nothing from the window, so it happens during the search.
-        let building = tokio::task::spawn_blocking(|| {
-            RtcConfig::new()
-                .clear_codecs()
-                .enable_h264(true)
-                .enable_bwe(Some(Bitrate::bps(INITIAL_ESTIMATE)))
-                .set_stats_interval(Some(Duration::from_secs(1)))
-                .build(Instant::now())
-        });
+        // That needs nothing from the window, so it happens during the search.
+        let building = tokio::spawn(Connection::new(opening));
+        #[cfg(target_os = "linux")]
+        crate::awake::early();
         let lease = window::SessionLease::new();
         // A task of its own holds the lease until the pick is done: if the phone gives up
         // meanwhile, the blocking work still finishes and may shape a window, which the lease
@@ -186,16 +235,12 @@ impl Sessions {
         });
         let (lease, (source, target)) = picking.await.map_err(|e| e.to_string())?.map_err(StartError::no_window)?;
 
-        let mut rtc = building.await.map_err(|e| e.to_string())?;
-        let socket = bind_udp(host, ports).await?;
+        let Connection { rtc, socket, video, tick, shortcut, answer } = building.await.map_err(|e| e.to_string())??;
         // Wi-Fi sends interactive video ahead of downloads, with shorter waits between bursts.
         if let Err(e) = socket2::SockRef::from(&socket).set_tos_v4(INTERACTIVE_VIDEO) {
             println!("[net] could not mark the video for Wi-Fi: {e}");
         }
         crate::net::mark_interactive_video(&socket);
-        let local = socket.local_addr().map_err(|e| e.to_string())?;
-        rtc.add_local_candidate(Candidate::host(local, "udp").map_err(|e| e.to_string())?);
-        let answer = rtc.sdp_api().accept_offer(offer).map_err(|e| e.to_string())?;
 
         let stats = Arc::new(Stats::default());
         let (frame_tx, frame_rx) = mpsc::unbounded_channel();
@@ -237,8 +282,9 @@ impl Sessions {
         let overlays = Arc::new(tokio::task::spawn_blocking(window::resident_overlays).await.unwrap_or_default());
         let peer = Peer {
             rtc,
+            shortcut,
             socket: Arc::new(socket),
-            video: None,
+            video,
             input: None,
             connected: false,
             awaiting_keyframe: true,
@@ -251,7 +297,7 @@ impl Sessions {
             capture,
             frame_tx,
             target,
-            tick: Tick::default(),
+            tick,
             disconnected_at: None,
             source,
             region,
@@ -779,6 +825,7 @@ impl Trust {
 
 struct Peer {
     rtc: Rtc,
+    shortcut: Option<express::Shortcut>,
     socket: Arc<UdpSocket>,
     video: Option<(Mid, Pt)>,
     input: Option<str0m::channel::ChannelId>,
@@ -1217,6 +1264,9 @@ impl Peer {
                     return Ok(self.echo.next().map_or(at, |echo| echo.min(at)));
                 }
                 Output::Transmit(t) => {
+                    if self.shortcut.as_ref().is_some_and(|shortcut| shortcut.take(&mut self.rtc, &t.contents)) {
+                        continue;
+                    }
                     let _ = self.socket.send_to(&t.contents, t.destination).await;
                     if self.small_leaving {
                         self.echo.add(Instant::now(), t.destination, &t.contents);
@@ -1255,9 +1305,13 @@ impl Peer {
         if matches!(event, Event::ChannelData(_)) {
             self.echo.opened();
         }
+        if let (Some(shortcut), Event::IceConnectionStateChange(state)) = (&mut self.shortcut, &event) {
+            shortcut.follow(*state);
+        }
         let stats = &self.stats;
         match event {
-            Event::MediaAdded(added) => {
+            // An express session has it from the start.
+            Event::MediaAdded(added) if self.video.is_none() => {
                 let writer = self.rtc.writer(added.mid).ok_or("no writer for mid")?;
                 let pt = writer
                     .payload_params()

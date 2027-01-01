@@ -21,7 +21,8 @@ extension SessionTransport {
     func prepare(playout: PlayoutBuffer, onEvent: @escaping @Sendable (StreamEvent) -> Void) {}
 }
 
-/// A real shed: WebRTC through the Rust receive core, set up via `POST /v1/requests/{id}/session`.
+/// A real shed: WebRTC through the Rust receive core. Set up with a single packet if the shed can do that
+/// (see `Express`), or else via `POST /v1/requests/{id}/session`.
 @MainActor
 final class WebRTCTransport: SessionTransport {
     private let client: ShedClient
@@ -52,25 +53,60 @@ final class WebRTCTransport: SessionTransport {
         let (client, requestID, viewport, line, log) = (client, requestID, viewport, line, log)
         setup = Task.detached(priority: .userInitiated) {
             let began = ContinuousClock.now
-            let (connection, offer) = try await Self.offer(to: client.host, playout: playout, onEvent: onEvent)
+            var instead: String?
+            if Express.shared.isOpen(to: client.host), let request = Self.request(requestID, viewport: viewport) {
+                let (connection, answers) = try await Self.resolving {
+                    try StreamConnection.express(host: client.host, request: request, playout: playout, onEvent: onEvent)
+                } discard: { $0.connection.close() }
+                guard line.take(connection) else { throw CancellationError() }
+                let answer = await answers.first { _ in true }
+                try Task.checkCancellation()
+                if let refusal = answer?.refusal { throw refusal }
+                // Without an answer, the core reported the reason through `onEvent`.
+                guard let key = answer?.unansweredKey else {
+                    if answer != nil { Express.shared.worked(with: client.host) }
+                    log.info("express answer in \((ContinuousClock.now - began).milliseconds) ms")
+                    return
+                }
+                log.info("no express answer in \((ContinuousClock.now - began).milliseconds) ms")
+                instead = key
+            }
+            let (connection, offer) = try await Self.resolving {
+                try StreamConnection.open(host: client.host, playout: playout, onEvent: onEvent)
+            } discard: { $0.connection.close() }
             guard line.take(connection) else { throw CancellationError() }
             let offered = ContinuousClock.now
-            let answer = try await client.openSession(requestID: requestID, offer: offer, viewport: viewport)
+            let answer = try await client.openSession(
+                requestID: requestID, offer: offer, viewport: viewport, instead: instead)
             try Task.checkCancellation()
+            if instead != nil { Express.shared.wasSilent(client.host, thenAnsweredIn: .now - offered) }
             log.info("offer in \((offered - began).milliseconds) ms, answer in \((ContinuousClock.now - offered).milliseconds) ms")
             // On failure the core reports the reason through `onEvent`.
             connection.start(answer: answer)
         }
     }
 
-    private nonisolated static func offer(
-        to host: String, playout: PlayoutBuffer, onEvent: @escaping @Sendable (StreamEvent) -> Void
-    ) async throws -> (StreamConnection, String) {
-        // sb_client_new resolves the host, which can block.
-        let opening = Task.detached(priority: .userInitiated) {
-            try StreamConnection.open(host: host, playout: playout, onEvent: onEvent)
+    /// What the packet asks for.
+    private nonisolated static func request(_ id: String, viewport: Viewport?) -> String? {
+        struct Request: Encodable {
+            let req: String
+            let w, h: Int?
+            let density: Double?
+            let app: String
         }
-        let opened = try await withThrowingTaskGroup(of: (StreamConnection, String)?.self) { group in
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let request = Request(
+            req: id, w: viewport.map { Int($0.size.width) }, h: viewport.map { Int($0.size.height) },
+            density: viewport?.roundedDensity, app: "Shedbell/\(build)")
+        return (try? JSONEncoder().encode(request)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// `open` resolves the shed's name, which can block.
+    private nonisolated static func resolving<Opened: Sendable>(
+        _ open: @escaping @Sendable () throws -> Opened, discard: @escaping @Sendable (Opened) -> Void
+    ) async throws -> Opened {
+        let opening = Task.detached(priority: .userInitiated) { try open() }
+        let opened = try await withThrowingTaskGroup(of: Opened?.self) { group in
             group.addTask { try await opening.value }
             group.addTask {
                 try await Task.sleep(for: resolveTimeout)
@@ -82,7 +118,7 @@ final class WebRTCTransport: SessionTransport {
         }
         guard let opened else {
             // The blocked call can't be interrupted; close what it opens if it ever returns.
-            Task.detached { try? await opening.value.0.close() }
+            Task.detached { if let late = try? await opening.value { discard(late) } }
             throw ShedError.unreachable
         }
         return opened
@@ -108,11 +144,12 @@ final class WebRTCTransport: SessionTransport {
 
         /// False, and `connection` closed, if the session was closed meanwhile.
         func take(_ connection: StreamConnection) -> Bool {
-            let taken = lock.withLock {
+            let (taken, old) = lock.withLock {
+                let old = current
                 if !closed { current = connection }
-                return !closed
+                return (!closed, closed ? connection : old)
             }
-            if !taken { connection.close() }
+            old?.close()
             return taken
         }
 

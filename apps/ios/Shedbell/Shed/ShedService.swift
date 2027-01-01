@@ -12,6 +12,9 @@ struct Viewport: Equatable, Sendable {
     let size: CGSize
     /// Pixels of this screen per such point: how sharp the picture can get.
     let density: CGFloat
+
+    /// As the shed gets it.
+    var roundedDensity: Double { (Double(density) * 1000).rounded() / 1000 }
 }
 
 /// The shed as the app uses it: requests, a request's clipboard and windows, and live sessions.

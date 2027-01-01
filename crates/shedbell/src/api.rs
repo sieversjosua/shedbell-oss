@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use str0m::change::{SdpAnswer, SdpOffer};
 use crate::lan::{Conn, Lan, LanEnrollment, LanInfo, Via};
 use crate::protocol::{CreateRequest, Device, Finish, Kind, RemoteStart, Request, Status, TargetChoice, now_ms};
 use crate::push::{Push, Wanted};
-use crate::session::Sessions;
+use crate::session::{Opening, Sessions};
 use crate::status::PhoneContact;
 use crate::store::{self, Store};
 use crate::tailscale::Tailscale;
@@ -39,9 +40,23 @@ pub struct App {
     pub tailscale: Tailscale,
     pub lan: Arc<Lan>,
     pub phone: Mutex<PhoneContact>,
+    /// The express opening (see hello.rs).
+    pub express: crate::hello::Desk,
 }
 
 impl App {
+    /// Whether the tailnet device at `peer` is the shed owner's. If so, the phone was in contact.
+    pub async fn owner_calls(&self, peer: IpAddr) -> bool {
+        let (login, owner) = (self.tailscale.whois(peer).await, self.tailscale.owner());
+        let own = login.is_some() && login == owner;
+        if own {
+            self.contact(Via::Tailnet);
+        } else {
+            println!("[api] refused {peer} ({:?})", (login, owner));
+        }
+        own
+    }
+
     /// A phone made an authenticated request.
     fn contact(&self, via: Via) {
         let mut phone = self.phone.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -86,6 +101,7 @@ pub fn tailnet(app: Arc<App>) -> Router {
         .route("/v1/requests/{id}/1password", get(approval).post(approve))
         .route("/v1/lan/enroll", post(enroll))
         .layer(middleware::from_fn_with_state(app.clone(), lan_header))
+        .layer(middleware::from_fn_with_state(app.clone(), express_header))
         .layer(middleware::from_fn_with_state(app.clone(), owner_only))
         .with_state(app)
 }
@@ -122,17 +138,16 @@ fn phone_routes() -> Router<Arc<App>> {
 
 /// Only the shed owner's own devices may see or control anything.
 async fn owner_only(State(app): Shared, ConnectInfo(conn): ConnectInfo<Conn>, request: HttpRequest, next: Next) -> Response {
-    let peer = conn.peer.ip();
-    match (app.tailscale.whois(peer).await, app.tailscale.owner()) {
-        (Some(login), Some(owner)) if login == owner => {
-            app.contact(Via::Tailnet);
-            next.run(request).await
-        }
-        other => {
-            println!("[api] refused {peer} ({other:?})");
-            StatusCode::FORBIDDEN.into_response()
-        }
+    if app.owner_calls(conn.peer.ip()).await { next.run(request).await } else { StatusCode::FORBIDDEN.into_response() }
+}
+
+/// `Shedbell-Express: 1`: phones may open sessions with a single packet (see hello.rs).
+async fn express_header(State(app): Shared, request: HttpRequest, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    if app.express.open.load(Relaxed) && response.status().is_success() {
+        response.headers_mut().insert("shedbell-express", HeaderValue::from_static("1"));
     }
+    response
 }
 
 /// Enrolled devices only, by bearer token; repeated failures from one address get 429.
@@ -486,6 +501,8 @@ struct Viewport {
     h: Option<f64>,
     /// Pixels of the viewer's display per point of `w` and `h`.
     density: Option<f64>,
+    /// The key of an express opening that got no answer.
+    instead: Option<String>,
 }
 
 async fn session(
@@ -496,30 +513,16 @@ async fn session(
     headers: axum::http::HeaderMap,
     Json(offer): Json<SdpOffer>,
 ) -> ApiResult<SdpAnswer> {
-    // "Shedbell/202610270927 CFNetwork/… Darwin/…": which app build is connecting, for support.
-    if let Some(agent) = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()) {
-        println!("[session] app: {}", agent.split(' ').next().unwrap_or(agent));
-    }
+    // "Shedbell/202610270927 CFNetwork/… Darwin/…"
+    let agent = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok());
     if let (Some(width), Some(height)) = (viewport.w, viewport.h) {
         crate::window::prefer_viewport(width, height, viewport.density);
     }
-    let request = app.store.get(&id).ok_or(not_found())?;
-    // Only the kind of reason: the text can name windows.
-    let refused = |why: &str| println!("[session] {} not opened: {why}", request.id);
-    if request.dedicated() {
-        let what = if request.sudo.is_some() { "sudo approval" } else { "1Password approval" };
-        return Err((StatusCode::CONFLICT, format!("This request only supports {what}. Update Shedbell on this iPhone.")));
+    if let Some(key) = &viewport.instead {
+        println!("[express] no answer reached the phone");
+        app.express.void(key);
     }
-    if request.status != Status::Pending {
-        return Err((StatusCode::CONFLICT, format!("request is {:?}", request.status)));
-    }
-    if crate::power::screen_locked() {
-        refused("locked");
-        return Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "The shed's screen is locked. Unlock it (Screen Sharing or in person); Shedbell can't type into the lock screen.".into(),
-        ));
-    }
+    let request = openable(&app, &id, agent.map(|agent| agent.split(' ').next().unwrap_or(agent)))?;
     let (host, ports) = match conn.via {
         Via::Tailnet => {
             let ip = app.tailscale.ip().ok_or((StatusCode::SERVICE_UNAVAILABLE, "Tailscale is down on the shed".to_string()))?;
@@ -528,12 +531,47 @@ async fn session(
         // The address the phone reached us on is one it can send video to.
         Via::Lan => (lan_host(&app, conn.local.ip())?, Some(crate::net::lan_udp_ports())),
     };
-    let answer = app.sessions.start(&request, offer, host, ports).await.map_err(|e| {
-        refused(e.why);
+    let answer = start(&app, &request, Opening::Offer { offer, host, ports }).await?;
+    answer.map(Json).ok_or((StatusCode::INTERNAL_SERVER_ERROR, "no answer".into()))
+}
+
+/// The request with this id, if a session can be opened for it. `agent` is the app build that is
+/// connecting, for support.
+pub fn openable(app: &App, id: &str, agent: Option<&str>) -> Result<Request, (StatusCode, String)> {
+    if let Some(agent) = agent {
+        println!("[session] app: {}", agent.escape_debug());
+    }
+    let request = app.store.get(id).ok_or(not_found())?;
+    if request.dedicated() {
+        let what = if request.sudo.is_some() { "sudo approval" } else { "1Password approval" };
+        return Err((StatusCode::CONFLICT, format!("This request only supports {what}. Update Shedbell on this iPhone.")));
+    }
+    if request.status != Status::Pending {
+        return Err((StatusCode::CONFLICT, format!("request is {:?}", request.status)));
+    }
+    if crate::power::screen_locked() {
+        refused(&request, "locked");
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The shed's screen is locked. Unlock it (Screen Sharing or in person); Shedbell can't type into the lock screen.".into(),
+        ));
+    }
+    Ok(request)
+}
+
+/// Opens the session of an `openable` request.
+pub async fn start(app: &App, request: &Request, opening: Opening) -> Result<Option<SdpAnswer>, (StatusCode, String)> {
+    let answer = app.sessions.start(request, opening).await.map_err(|e| {
+        refused(request, e.why);
         (StatusCode::UNPROCESSABLE_ENTITY, e.text)
     })?;
-    app.store.update(&id, |r| store::mark_session(r, now_ms()));
-    Ok(Json(answer))
+    app.store.update(&request.id, |r| store::mark_session(r, now_ms()));
+    Ok(answer)
+}
+
+/// Only the kind of reason: the text can name windows.
+fn refused(request: &Request, why: &str) {
+    println!("[session] {} not opened: {why}", request.id);
 }
 
 /// The receive core is IPv4-only: a phone that came in over IPv6 gets the shed's best IPv4 address.
@@ -877,6 +915,7 @@ mod lan_tests {
             tailscale: Tailscale::new(),
             lan,
             phone: Mutex::default(),
+            express: Default::default(),
         })
     }
 
@@ -1085,6 +1124,7 @@ mod ring_tests {
             tailscale: Tailscale::new(),
             lan: Arc::new(Lan::load(home.join("lan"), 0)),
             phone: Mutex::default(),
+            express: Default::default(),
         })
     }
 

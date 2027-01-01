@@ -206,8 +206,16 @@ fn lock_screen_shown() -> bool {
 
 #[cfg(target_os = "linux")]
 fn lock_screen_shown() -> bool {
-    std::process::Command::new("pgrep").args(["-x", "hyprlock"])
-        .status().is_ok_and(|s| s.success())
+    #[derive(serde::Deserialize)]
+    struct Lock {
+        locked: bool,
+    }
+    // Starting pgrep takes 25 ms, in every session's way; Hyprland answers in less than one.
+    let told = crate::window::command(&["-j", "locked"]).ok().and_then(|reply| serde_json::from_str::<Lock>(&reply).ok());
+    told.map_or_else(
+        || std::process::Command::new("pgrep").args(["-x", "hyprlock"]).status().is_ok_and(|s| s.success()),
+        |lock| lock.locked,
+    )
 }
 
 #[cfg(test)]
