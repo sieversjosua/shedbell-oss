@@ -265,6 +265,17 @@ final class SessionController: ObservableObject {
         hasVideo = true
         retries.streamUp()
         if phase == .connecting { phase = .live }
+        if request == nil { loadRequest() }
+    }
+
+    /// From a push only the request's ID is known, and the picture can be here before the rest.
+    private func loadRequest() {
+        Task { [weak self, watch] in
+            while let self, self.request == nil, self.phase == .live {
+                await self.refreshRequest()
+                if self.request == nil { try? await watch.sleep(ShedWatch.interval) }
+            }
+        }
     }
 
     /// The canvas of the last session on this display (an iPhone Duo has two, and either can be

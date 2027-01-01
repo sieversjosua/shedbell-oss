@@ -26,9 +26,12 @@ mod focus;
 mod doctor;
 #[path = "../../shedbell-rx/src/echo.rs"]
 mod echo;
+#[path = "../../shedbell-rx/src/express.rs"]
+mod express;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod fido;
+mod hello;
 mod hook;
 #[cfg_attr(target_os = "linux", path = "linux/input.rs")]
 mod input;
@@ -36,6 +39,7 @@ mod input;
 #[path = "linux/keyboard.rs"]
 mod keyboard;
 mod lan;
+mod log;
 mod mcp;
 mod net;
 mod pastes;
@@ -155,6 +159,9 @@ async fn main() {
 }
 
 async fn daemon() {
+    if let Err(e) = log::buffer() {
+        eprintln!("[setup] the log is not buffered: {e}");
+    }
     str0m::crypto::from_feature_flags().install_process_default();
     #[cfg(target_os = "macos")]
     {
@@ -202,6 +209,7 @@ async fn daemon() {
         tailscale,
         lan: Arc::new(lan::Lan::load(push::config_dir().join("lan"), net::lan_port())),
         phone: Default::default(),
+        express: Default::default(),
     });
     write_pid_file();
     tokio::spawn(watch_agents(app.clone()));
@@ -234,6 +242,11 @@ async fn serve_tailnet(app: Arc<api::App>) {
                     println!("[setup] tailnet API listening on {addr} (owner {})", node.owner_login);
                     servers.abort_all();
                     bound = Some(node.ip);
+                    let hello = hello::bind(node.ip, net::tailnet_port()).await;
+                    app.express.open.store(hello.is_some(), std::sync::atomic::Ordering::Relaxed);
+                    if let Some(socket) = hello {
+                        servers.spawn(hello::serve(app.clone(), socket));
+                    }
                     let service = api::tailnet(app.clone()).into_make_service_with_connect_info::<lan::Conn>();
                     servers.spawn(async move {
                         if let Err(e) = axum::serve(listener, service).await {

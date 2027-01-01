@@ -166,6 +166,44 @@ screen) and `agent` set to `device`. The phone then opens it like any other requ
   iPhone app then keeps its card up, asks for the request every 2 s while it is in the foreground, and opens the
   session once the field is gone.
 
+### Express opening (tailnet only)
+
+The way above takes an HTTP request, ICE, DTLS and SCTP: six round trips until the picture, seven until input.
+With one UDP packet each way it is one. The app tries this when the shed's last answers on the tailnet API
+carried `Shedbell-Express: 1`, and uses `/session` when nothing answers within 1.5 s, with `&instead=<key>` so
+that a late `hello` doesn't take the stream from that session. If `/session` then answers within 2 s, the path was
+fine and something blocks UDP: the app doesn't try again for 10 minutes, then 1 hour, 6 hours and a day. Code: `crates/shedbell-rx/src/express.rs`, used by both ends.
+
+Each packet is `SBX1` and JSON, at most 1200 bytes. To UDP port 8640 of the shed's tailnet address the phone
+sends, from the socket the session will use:
+
+`{"t":"hello","req":"r_…","key":"<32 random bytes, hex>","init":"<SCTP INIT, hex>","w":402,"h":700,"density":3,"app":"<build>"}`
+
+again after 30, 90, 200, 400, 700 and 1000 ms until something answers. `w`, `h` and `density` are optional, as on
+`/session`. The shed checks the sender like every tailnet caller (strangers get no answer), takes each `key`
+once, and answers a repeated packet with what it said last:
+
+- `{"t":"welcome","port":51234,"salt":"<16 random bytes, hex>","init":"<SCTP INIT, hex>"}`, at once: the session
+  comes from this UDP port. Again every 300 ms while the window and the encoder are made ready.
+- `{"t":"refused","status":422,"text":"…"}`: statuses and texts as on `/session`, also after a `welcome`.
+
+Then both ends have a WebRTC connection that is already open, and the shed sends the picture at once:
+
+- Secret: SHA-256 over `shedbell express 1\0session\0`, the phone's key and the shed's salt. Everything below
+  comes from the secret in the same way, each with a label of its own.
+- ICE: credentials from the secret, one candidate each (where the packets came from). Each end answers its own
+  first checks itself; the packets have shown that the path works. Later checks are real.
+- In place of DTLS: SCTP packets sealed with AES-128-GCM, one key per direction, behind 12 bytes (`23`, three
+  zeros, a 64-bit number, also the nonce). SRTP is AEAD_AES_128_GCM with keys from the secret.
+- SCTP starts from the two INITs (SNAP). Channels have fixed numbers: `input` 0, `tick` 2 (only this one; the
+  shed opens no second).
+- Instead of SDP: H.264 with payload type 108 (RTX 109), SSRC `5b000001` (RTX `5b000002`), media id `v`, header
+  extensions 2 abs-send-time, 3 transport-wide-cc, 4 mid.
+
+Trust is that of `/session`, whose DTLS fingerprints also travel in plain HTTP: Tailscale encrypts the packets
+and vouches for the sender. A forged sender address isn't enough to type anything, because the salt goes to the
+real owner of the address. The local network has neither, so it always uses `/session`.
+
 ### Input messages (data channel `input`, JSON text)
 
 ```json

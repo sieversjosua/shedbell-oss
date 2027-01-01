@@ -121,6 +121,22 @@ final class StreamConnection: @unchecked Sendable {
         return (connection, offer)
     }
 
+    /// Asks the shed for the session with a single packet. `answer` tells what came of it; without one the
+    /// session is over, and the reason went to `onEvent`. Blocks while resolving `host`; call off the main thread.
+    static func express(
+        host: String, request: String, playout: PlayoutBuffer, onEvent: @escaping @Sendable (StreamEvent) -> Void
+    ) throws -> (connection: StreamConnection, answer: AsyncStream<ExpressAnswer>) {
+        let (answer, answers) = AsyncStream.makeStream(of: ExpressAnswer.self)
+        let sink = StreamSink(playout: playout, onEvent: onEvent, answers: answers)
+        let context = Unmanaged.passRetained(sink)
+        let port = UInt16(clamping: ShedAddress.port)
+        guard let client = sb_client_express(host, port, request, context.toOpaque(), onFrameCallback, onStateCallback) else {
+            context.release()
+            throw StreamSetupError(detail: sink.lastDetail ?? "unknown error")
+        }
+        return (StreamConnection(client: client, context: context), answer)
+    }
+
     /// Applies the shed's SDP answer and starts receiving. On failure the reason arrives via `onEvent`.
     @discardableResult
     func start(answer: String) -> Bool {
@@ -169,10 +185,15 @@ private final class StreamSink {
     private let onEvent: @Sendable (StreamEvent) -> Void
     /// Last disconnect reason; read after a synchronous setup failure.
     private(set) var lastDetail: String?
+    private let answers: AsyncStream<ExpressAnswer>.Continuation?
 
-    init(playout: PlayoutBuffer, onEvent: @escaping @Sendable (StreamEvent) -> Void) {
+    init(
+        playout: PlayoutBuffer, onEvent: @escaping @Sendable (StreamEvent) -> Void,
+        answers: AsyncStream<ExpressAnswer>.Continuation? = nil
+    ) {
         self.playout = playout
         self.onEvent = onEvent
+        self.answers = answers
     }
 
     func receiveFrame(_ data: UnsafeBufferPointer<UInt8>, keyframe: Bool, rtpMs: Double, receivedMs: Double) {
@@ -191,6 +212,10 @@ private final class StreamSink {
         case SB_STATE_DISCONNECTED:
             lastDetail = detail
             onEvent(.disconnected(detail))
+            answers?.finish()
+        case SB_STATE_ANSWERED:
+            if let answer = try? JSONDecoder().decode(ExpressAnswer.self, from: Data(detail.utf8)) { answers?.yield(answer) }
+            answers?.finish()
         case SB_STATE_MESSAGE:
             // Rare (copying, focus moving to another field); never carries typed or copied content.
             guard let message = try? JSONDecoder().decode(ShedMessage.self, from: Data(detail.utf8)) else { return }

@@ -491,6 +491,7 @@ esac
             tailscale: Tailscale { cli: || Some("/nonexistent/tailscale"), ..Tailscale::new() },
             lan: Arc::new(crate::lan::Lan::load(home.join("lan"), 0)),
             phone: Default::default(),
+            express: Default::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -522,6 +523,32 @@ esac
         shed_of(None);
         assert_eq!(status(now, Ok(OWNER)).await, 403);
         assert_eq!(status(now, Err(1)).await, 403, "nobody is not the owner of nothing");
+
+        // The same people ask with a packet (see hello.rs).
+        let desk = crate::hello::bind(addr.ip(), 0).await.unwrap();
+        let phone = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        phone.connect(desk.local_addr().unwrap()).await.unwrap();
+        let express = tokio::spawn(crate::hello::serve(app.clone(), desk));
+        let ask = |key: u8, login: &'static str| {
+            let (slot, phone) = (app.tailscale.whois_slot(addr.ip()), &phone);
+            async move {
+                *slot.lock().await = Some((Instant::now(), Ok(login.to_string())));
+                let hello = serde_json::json!({"t": "hello", "req": "r_gone", "key": format!("{key:02x}").repeat(32), "init": "00"});
+                phone.send(&crate::express::pack(&hello.to_string()).unwrap()).await.unwrap();
+                let mut buf = [0; 1500];
+                let n = tokio::time::timeout(Duration::from_millis(400), phone.recv(&mut buf)).await.ok()?.unwrap();
+                let answer: serde_json::Value = serde_json::from_str(crate::express::unpack(&buf[..n])?).unwrap();
+                answer["status"].as_u64()
+            }
+        };
+        shed_of(Some(OWNER));
+        assert_eq!(ask(1, "guest").await, None, "strangers don't learn that anybody listens");
+        app.express.void(&"02".repeat(32));
+        assert_eq!(ask(2, OWNER).await, None, "the phone went another way");
+        assert_eq!(ask(3, OWNER).await, Some(404), "no such request");
+        assert_eq!(ask(3, OWNER).await, Some(404), "told again");
+
+        express.abort();
 
         server.abort();
         std::fs::remove_dir_all(home).ok();

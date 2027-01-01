@@ -13,6 +13,17 @@ enum ShedError: LocalizedError, Equatable {
     /// The shed's Shedbell predates remote sessions.
     case remoteUnsupported
 
+    /// An answer other than success, in the shed's words.
+    static func refused(status: Int, text: String) -> ShedError {
+        switch status {
+        case 403: return .forbidden
+        case 404: return .notFound
+        default:
+            let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .server(status: status, message: text.isEmpty ? nil : text)
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .invalidAddress:
@@ -109,12 +120,14 @@ struct ShedClient: Sendable {
     #endif
 
     /// Posts the SDP offer and returns the answer JSON verbatim. Starting capture can take a moment.
-    func openSession(requestID: String, offer: String, viewport: Viewport?) async throws -> String {
-        var path = "/v1/requests/\(escape(requestID))/session"
+    /// `instead`: the key of an express opening that got no answer.
+    func openSession(requestID: String, offer: String, viewport: Viewport?, instead: String? = nil) async throws -> String {
+        var query: [String] = []
         if let viewport {
-            path += "?w=\(Int(viewport.size.width))&h=\(Int(viewport.size.height))"
-            path += "&density=\((Double(viewport.density) * 1000).rounded() / 1000)"
+            query = ["w=\(Int(viewport.size.width))", "h=\(Int(viewport.size.height))", "density=\(viewport.roundedDensity)"]
         }
+        if let instead { query.append("instead=\(escape(instead))") }
+        let path = "/v1/requests/\(escape(requestID))/session" + (query.isEmpty ? "" : "?" + query.joined(separator: "&"))
         let data = try await perform("POST", path, body: Data(offer.utf8), timeout: 15)
         let answer = String(decoding: data, as: UTF8.self)
         guard !answer.isEmpty else { throw ShedError.badResponse }
@@ -244,13 +257,10 @@ struct ShedClient: Sendable {
         }
         guard let http = response as? HTTPURLResponse else { throw ShedError.badResponse }
         switch http.statusCode {
-        case 200..<300: return (data, http)
-        case 403: throw ShedError.forbidden
-        case 404: throw ShedError.notFound
-        default:
-            let text = String(decoding: data.prefix(300), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw ShedError.server(status: http.statusCode, message: text.isEmpty ? nil : text)
+        case 200..<300:
+            Express.shared.heard(http, from: host)
+            return (data, http)
+        default: throw ShedError.refused(status: http.statusCode, text: String(decoding: data.prefix(300), as: UTF8.self))
         }
     }
 

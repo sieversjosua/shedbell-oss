@@ -39,6 +39,8 @@ targets:
         group: Shared
       - path: ../ios/Shedbell/Inbox/InboxModel.swift
         group: Shared
+      - path: ../ios/Shedbell/Session/Express.swift
+        group: Shared
       - path: ../ios/Shedbell/Session/SessionTransport.swift
         group: Shared
       - path: ../ios/Shedbell/Session/StreamConnection.swift

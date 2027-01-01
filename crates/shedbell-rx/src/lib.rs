@@ -5,8 +5,10 @@
 //! `docs/protocol.md`.
 
 mod echo;
+pub mod express;
 mod frames;
 mod h264;
+mod hello;
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -61,6 +63,10 @@ pub const SB_STATE_MESSAGE: i32 = 4;
 pub const SB_STATE_QUIET: i32 = 5;
 /// The shed is back after `SB_STATE_QUIET`.
 pub const SB_STATE_HEARD: i32 = 6;
+/// How the shed answered `sb_client_express`; `detail` is `{"status":…,"text":…}`. 200: the session is
+/// open. 0: nothing answered, the app has to use the usual way, with `text` as `/session?instead=`. Else the shed refused. Unless it is 200,
+/// nothing more follows.
+pub const SB_STATE_ANSWERED: i32 = 7;
 
 /// `rtp_ms`: sender capture clock in ms (arbitrary origin). `received_ms`: local wall clock when the
 /// frame's first packet arrived.
@@ -135,9 +141,7 @@ pub unsafe extern "C" fn sb_client_new(
     on_state: StateCallback,
     offer_out: *mut *mut c_char,
 ) -> *mut SbClient {
-    static CRYPTO: Once = Once::new();
-    CRYPTO.call_once(|| str0m::crypto::from_feature_flags().install_process_default());
-
+    install_crypto();
     let callbacks = Callbacks { ctx, on_frame, on_state };
     let host = unsafe { CStr::from_ptr(server_host) }.to_string_lossy().into_owned();
     match create(&host, callbacks) {
@@ -168,27 +172,11 @@ fn create(host: &str, callbacks: Callbacks) -> Result<Created, (Callbacks, Strin
 fn try_create(
     host: &str,
 ) -> Result<(Rtc, UdpSocket, SdpPendingOffer, Mid, ChannelId, Arc<Shared>, String), String> {
-    let server_ip: IpAddr = (host, 9)
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {host}: {e}"))?
-        .map(|a| a.ip())
-        .find(IpAddr::is_ipv4)
-        .ok_or_else(|| format!("no IPv4 address for {host}"))?;
-    // Ask the routing table which local address reaches the shed (the tailnet address via the VPN).
-    let probe = UdpSocket::bind(("0.0.0.0", 0)).map_err(|e| e.to_string())?;
-    probe.connect((server_ip, 9)).map_err(|e| e.to_string())?;
-    let local_ip = probe.local_addr().map_err(|e| e.to_string())?.ip();
-    let socket = UdpSocket::bind((local_ip, 0)).map_err(|e| e.to_string())?;
-    mark_interactive_video(&socket);
+    let (_, socket, shared) = plug_in(host)?;
     let local = socket.local_addr().map_err(|e| e.to_string())?;
-    let waker = UdpSocket::bind((local_ip, 0)).map_err(|e| e.to_string())?;
-
-    let mut rtc = RtcConfig::new()
+    let mut rtc = config()
         .clear_codecs()
         .enable_h264(true)
-        // Frames are put together here (see frames.rs), from every packet (see `video_packet`).
-        .set_rtp_mode(true)
-        .enable_raw_packets(true)
         // SNAP skips SCTP's own handshake, so input works two round trips sooner. Sheds answer it by
         // themselves; one that doesn't gets the usual handshake.
         .set_snap_enabled(true)
@@ -206,14 +194,115 @@ fn try_create(
     });
     let (offer, pending) = change.apply().ok_or("empty offer")?;
     let offer = serde_json::to_string(&offer).map_err(|e| e.to_string())?;
+    Ok((rtc, socket, pending, mid, channel, shared, offer))
+}
 
+fn config() -> RtcConfig {
+    // Frames are put together here (see frames.rs), from every packet (see `video_packet`).
+    RtcConfig::new().set_rtp_mode(true).enable_raw_packets(true)
+}
+
+/// The shed's address, and the socket for a session with it.
+fn plug_in(host: &str) -> Result<(IpAddr, UdpSocket, Arc<Shared>), String> {
+    let shed: IpAddr = (host, 9)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host}: {e}"))?
+        .map(|a| a.ip())
+        .find(IpAddr::is_ipv4)
+        .ok_or_else(|| format!("no IPv4 address for {host}"))?;
+    // Ask the routing table which local address reaches the shed (the tailnet address via the VPN).
+    let probe = UdpSocket::bind(("0.0.0.0", 0)).map_err(|e| e.to_string())?;
+    probe.connect((shed, 9)).map_err(|e| e.to_string())?;
+    let local_ip = probe.local_addr().map_err(|e| e.to_string())?.ip();
+    let socket = UdpSocket::bind((local_ip, 0)).map_err(|e| e.to_string())?;
+    mark_interactive_video(&socket);
     let shared = Arc::new(Shared {
         outbox: Mutex::new(VecDeque::new()),
         stop: AtomicBool::new(false),
-        waker,
-        wake_target: local,
+        waker: UdpSocket::bind((local_ip, 0)).map_err(|e| e.to_string())?,
+        wake_target: socket.local_addr().map_err(|e| e.to_string())?,
     });
-    Ok((rtc, socket, pending, mid, channel, shared, offer))
+    Ok((shed, socket, shared))
+}
+
+/// Opens a session with one packet, if the shed offers that (docs/protocol.md, "Express opening").
+/// `request_json` holds `req` and optionally `w`, `h`, `density` and `app`. Returns null if this iPhone
+/// can't even ask, after reporting why. `SB_STATE_ANSWERED` tells what came of it. Don't call
+/// `sb_client_start` on this client.
+///
+/// # Safety
+/// `server_host` and `request_json` must be valid C strings, and `ctx` valid until `sb_client_free` returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sb_client_express(
+    server_host: *const c_char,
+    port: u16,
+    request_json: *const c_char,
+    ctx: *mut c_void,
+    on_frame: FrameCallback,
+    on_state: StateCallback,
+) -> *mut SbClient {
+    install_crypto();
+    let callbacks = Callbacks { ctx, on_frame, on_state };
+    let host = unsafe { CStr::from_ptr(server_host) }.to_string_lossy();
+    let request = serde_json::from_slice(unsafe { CStr::from_ptr(request_json) }.to_bytes()).map_err(|e| e.to_string());
+    let (request, (shed, socket, shared)) = match request.and_then(|request| Ok((request, plug_in(&host)?))) {
+        Ok(ready) => ready,
+        Err(e) => {
+            callbacks.state(SB_STATE_DISCONNECTED, &format!("setup failed: {e}"));
+            return std::ptr::null_mut();
+        }
+    };
+    let shed = SocketAddr::new(shed, port);
+    let client = SbClient { setup: None, shared: shared.clone(), thread: None };
+    let thread = std::thread::spawn(move || {
+        if let Some(detail) = express(&socket, shed, &request, &callbacks, &shared) {
+            callbacks.state(SB_STATE_DISCONNECTED, &detail);
+        }
+    });
+    Box::into_raw(Box::new(SbClient { thread: Some(thread), ..client }))
+}
+
+/// A whole session. Returns why it ended, or None if it never began.
+fn express(
+    socket: &UdpSocket,
+    shed: SocketAddr,
+    request: &serde_json::Value,
+    callbacks: &Callbacks,
+    shared: &Shared,
+) -> Option<String> {
+    let answered = |status: u64, text: &str| {
+        let detail = serde_json::json!({ "status": status, "text": text });
+        callbacks.state(SB_STATE_ANSWERED, &detail.to_string());
+    };
+    let (opened, early) = match hello::ask(config(), socket, shed, request, shared) {
+        Ok(hello::Answer::Open(opened, early)) => (opened, early),
+        Ok(hello::Answer::Refused { status, text }) => {
+            answered(status, &text);
+            return None;
+        }
+        Ok(hello::Answer::Nothing { key }) => {
+            answered(0, &key);
+            return None;
+        }
+        Ok(hello::Answer::Stopped) => return Some("closed".into()),
+        Err(e) => return Some(e),
+    };
+    answered(200, "");
+    let (mid, channel) = (opened.video.0, opened.input);
+    let opening = Opening { shortcut: Some(opened.shortcut), early };
+    Some(run(opened.rtc, socket, mid, channel, opening, callbacks, shared).err().unwrap_or("closed".into()))
+}
+
+/// What an express opening leaves to `run`.
+#[derive(Default)]
+struct Opening {
+    shortcut: Option<express::Shortcut>,
+    early: hello::Early,
+}
+
+fn install_crypto() {
+    static CRYPTO: Once = Once::new();
+    CRYPTO.call_once(|| str0m::crypto::from_feature_flags().install_process_default());
 }
 
 /// Applies the shed's SDP answer and starts the receive thread. Returns false on failure.
@@ -240,7 +329,7 @@ pub unsafe extern "C" fn sb_client_start(client: *mut SbClient, answer_json: *co
     }
     let shared = client.shared.clone();
     client.thread = Some(std::thread::spawn(move || {
-        let detail = match run(rtc, socket, mid, channel, &callbacks, &shared) {
+        let detail = match run(rtc, &socket, mid, channel, Opening::default(), &callbacks, &shared) {
             Ok(()) => "closed".to_string(),
             Err(e) => e,
         };
@@ -267,9 +356,10 @@ pub unsafe extern "C" fn sb_client_send_input(client: *mut SbClient, json: *cons
 
 fn run(
     mut rtc: Rtc,
-    socket: UdpSocket,
+    socket: &UdpSocket,
     mid: Mid,
     channel: ChannelId,
+    mut opening: Opening,
     cb: &Callbacks,
     shared: &Shared,
 ) -> Result<(), String> {
@@ -321,6 +411,9 @@ fn run(
         let timeout = match rtc.poll_output().map_err(|e| e.to_string())? {
             Output::Timeout(t) => t,
             Output::Transmit(t) => {
+                if opening.shortcut.as_ref().is_some_and(|shortcut| shortcut.take(&mut rtc, &t.contents)) {
+                    continue;
+                }
                 let _ = socket.send_to(&t.contents, t.destination);
                 if input_leaving {
                     echo.add(Instant::now(), t.destination, &t.contents);
@@ -329,6 +422,9 @@ fn run(
                 continue;
             }
             Output::Event(event) => {
+                if let (Some(shortcut), Event::IceConnectionStateChange(state)) = (&mut opening.shortcut, &event) {
+                    shortcut.follow(*state);
+                }
                 match event {
                     Event::Connected => {
                         connected = true;
@@ -403,6 +499,13 @@ fn run(
             continue;
         }
         input_leaving = false;
+        if let Some((packet, source)) = opening.early.pop_front() {
+            if let Ok(contents) = packet.as_slice().try_into() {
+                let received = Receive { proto: Protocol::Udp, source, destination: local, contents };
+                let _ = rtc.handle_input(Input::Receive(Instant::now(), received));
+            }
+            continue;
+        }
         // Not zero, which would mean forever.
         let wait = echo.next().map_or(wait, |at| at.saturating_duration_since(now).max(Duration::from_micros(100)).min(wait));
         socket.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;

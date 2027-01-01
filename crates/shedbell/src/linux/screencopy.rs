@@ -246,6 +246,12 @@ pub struct Shared {
     pub epoch: Instant,
 }
 
+impl Shared {
+    pub fn new() -> Self {
+        Self { stop: false.into(), alive_ms: 0.into(), changes: 0.into(), epoch: Instant::now() }
+    }
+}
+
 /// Captures until told to stop. `ready` hears about the first frame, or why there is none.
 pub fn run(job: &Job, stats: &Arc<Stats>, frames: &UnboundedSender<Frame>, shared: &Arc<Shared>, ready: SyncSender<Result<(), String>>) {
     let mut ready = Some(ready);
@@ -289,7 +295,7 @@ fn capture(
 ) -> Result<(), String> {
     let mut screen = Screen::open(&job.output)?;
     let node = render_node(screen.state.device)?;
-    let mut encoder = Encoder::open(&node)?;
+    let mut encoder = crate::awake::encoder(&node)?;
     encoder.configure(job.width, job.height, job.fps)?;
     screen.make_buffers(&mut encoder)?;
     screen.ask(None);
