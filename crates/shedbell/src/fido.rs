@@ -193,6 +193,15 @@ impl SecurityKey {
         Some(question.message.to_string())
     }
 
+    /// Another window is shown: takes back what the iPhone was asked. The browser keeps waiting, and the
+    /// question can be asked again when its window comes back.
+    pub fn withdraw(&mut self) {
+        for question in self.questions.iter_mut().filter(|q| q.asked) {
+            question.asked = false;
+            self.gone.push(question.id);
+        }
+    }
+
     /// Passes the iPhone's answer on. Without a passkey the browser's prompt stays as it is, so the
     /// person can still pick another way there.
     pub fn answer(&mut self, answer: &PasskeyAnswer) -> Vec<Report> {
@@ -494,5 +503,18 @@ mod tests {
         key.receive(&long[0]);
         assert_eq!(message(&key.receive(&long[2])), (ERROR, vec![INVALID_SEQUENCE]));
         assert!(key.receive(&[1, 2]).is_empty());
+    }
+
+    #[test]
+    fn switching_windows_takes_the_question_back() {
+        let mut key = SecurityKey::default();
+        assert!(send(&mut key, CBOR, &get("github.com", vec![], true)).is_none());
+        key.ask(1).unwrap();
+        key.withdraw();
+        assert_eq!(key.take_gone().len(), 1);
+        assert!(key.answer(&answer(1)).is_empty(), "too late");
+        assert_eq!(key.unasked().len(), 1, "can be asked again");
+        assert!(key.ask(1).is_some());
+        assert!(!key.answer(&answer(1)).is_empty());
     }
 }

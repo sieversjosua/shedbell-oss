@@ -165,12 +165,15 @@ impl Bus {
         String::try_from(self.property(app, path, "Name")?).ok()
     }
 
+    /// Left, top, width and height of `path` in its window.
+    fn extents(&self, app: &str, path: &str) -> Option<(i32, i32, i32, i32)> {
+        // 1: relative to the window. Wayland has no other coordinates.
+        self.call::<_, ((i32, i32, i32, i32),)>(app, path, "org.a11y.atspi.Component", "GetExtents", &1_u32).map(|(extents,)| extents)
+    }
+
     /// The middle of `path` in thousandths of its window.
     fn place(&self, app: &str, path: &OwnedObjectPath) -> Option<(u16, u16)> {
-        let extents = |path: &str| -> Option<(i32, i32, i32, i32)> {
-            // 1: relative to the window. Wayland has no other coordinates.
-            self.call::<_, ((i32, i32, i32, i32),)>(app, path, "org.a11y.atspi.Component", "GetExtents", &1_u32).map(|(extents,)| extents)
-        };
+        let extents = |path: &str| self.extents(app, path);
         let window = self.window_of(app, path)?;
         let mut field = extents(path)?;
         if let Some((page, view)) = self.page_of(app, path) {
@@ -443,6 +446,31 @@ fn login_field(fields: &[(u32, String)]) -> Option<usize> {
             LOGIN_LABELS.iter().any(|label| lower.contains(label)) || crate::code_field::asks_for_code(&[name], None)
         }),
     }
+}
+
+/// What an app says about a window of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OwnSize {
+    /// The size the app itself has it in. The desktop may be ahead.
+    Is(i32, i32),
+    /// The app is too busy to answer.
+    Busy,
+    /// Not on the bus, or no window with that title.
+    Unknown,
+}
+
+pub fn own_size(pid: i32, title: &str) -> OwnSize {
+    let Ok(bus) = bus() else { return OwnSize::Unknown };
+    let app = bus.app_of(pid).or_else(|| lock(&bus.apps).get(&pid).cloned());
+    let Some(app) = app else { return OwnSize::Unknown };
+    let Some(windows) = bus.call::<_, Vec<Node>>(&app, ROOT, ACCESSIBLE, "GetChildren", &()) else { return OwnSize::Busy };
+    for (_, window) in windows {
+        let Some(name) = bus.name(&app, &window) else { return OwnSize::Busy };
+        if shows_title(&name, title) {
+            return bus.extents(&app, &window).map_or(OwnSize::Busy, |(_, _, width, height)| OwnSize::Is(width, height));
+        }
+    }
+    OwnSize::Unknown
 }
 
 /// Whether the window titled `title` asks for a passkey of `site`: its dialog names the site ("…your
